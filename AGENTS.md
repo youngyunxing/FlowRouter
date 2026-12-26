@@ -15,12 +15,14 @@
 
 ## 项目概述
 
-**飞流（FlowRouter）**（原名 Nezha / 哪吒的个人 fork，主显示名 `FlowRouter`，中文品牌名「飞流」）是一款面向 AI 编程智能体（Claude Code）的桌面工作台与统一入口：所有需求从统一入口（`⌘K`）进来，**按事分流到会话**（新建 / 唤醒 / 续聊 / 分叉），**按难度分流到模型**（默认两档：基础/快速 DeepSeek 与高级/复杂 Kimi），并在会话之上提供自我记忆（worklog、错误指纹、规则沉淀与 Hook 按需注入、`CLAUDE.md` 托管区块）、能力自给（本机/外部 Skill 与 MCP 发现、G0/G1/G2 安全审计、安装回滚、task 级按需挂载与 AI 生成 Skill）、活文档与 Insights 复盘、多模型协同（Plan → Execute → 交叉 Review，预算不限自动持续执行，总入口在主区域「会话」视图展示与交互）与微信/飞书统一远程入口（含无按钮上一条关联追问自动判断；两端原生直连唯一汇合点 `remote_hub` → 统一入口 Dispatcher，纯文字远程权限审批免卡片回调配置，「设置 → 远程入口」配置与查看状态，见 `docs/dispatcher-prd.md` §9.0）。
+**飞流（FlowRouter）**（源自上游 hanshuaikang/nezha、现为独立开源仓库维护，主显示名 `FlowRouter`，中文品牌名「飞流」）是一款面向 AI 编程智能体（Claude Code）的桌面工作台与统一入口：所有需求从统一入口（`⌘K`）进来，**按事分流到会话**（新建 / 唤醒 / 续聊 / 分叉），**按难度分流到模型**（默认两档：基础/快速 DeepSeek 与高级/复杂 Kimi），并在会话之上提供自我记忆（worklog、错误指纹、规则沉淀与 Hook 按需注入、`CLAUDE.md` 托管区块）、能力自给（本机/外部 Skill 与 MCP 发现、G0/G1/G2 安全审计、安装回滚、task 级按需挂载与 AI 生成 Skill）、活文档与 Insights 复盘、多模型协同（Plan → Execute → 交叉 Review，预算不限自动持续执行，总入口在主区域「会话」视图展示与交互）与微信/飞书统一远程入口（含无按钮上一条关联追问自动判断；两端原生直连唯一汇合点 `remote_hub` → 统一入口 Dispatcher，纯文字远程权限审批免卡片回调配置，「设置 → 远程入口」配置与查看状态，见 `docs/dispatcher-prd.md` §9.0）。
 
 **品牌护栏（红线，不可因改名破坏）**：
 - 主显示名（Dock、菜单栏左上角、窗口标题、`CFBundleName`、`CFBundleDisplayName`、`productName`）= 中文 **`飞流`**；英文品牌名统一为无空格 **`FlowRouter`**（`APP_BRAND_EN = "FlowRouter"`、`brand.nameEn = "FlowRouter"`）；UI 左上角项目栏品牌头为主标「飞流」+ 右侧副标「FlowRouter」并排；界面、洞察导出报告、能力面板、Hook/预设说明内不再出现 `Nezha`/`NeZha` 旧品牌字样（报告标题统一为「飞流（FlowRouter）聚合导出报告」）；
 - **不改的内部兼容标识**：数据目录 `~/.nezha`、bundle identifier `com.hanshutx.nezha`（保护 TCC 授权与钥匙串身份）、crate/库名 `nezha` 与 `nezha_lib`、主二进制 `CFBundleExecutable = nezha`、内部标识 `_nezha_managed` 与 `managedByNezha` JSON 字段名、hook 事件名；安装路径使用 **`/Applications/飞流.app`**（2026-12-26 实测：非本地化 bundle 若磁盘文件名叫 `NeZha.app`，macOS Finder `displayed name` 与 Dock 会显示 `NeZha` 而不是中文；因此 `.app` 目录名本身也必须是 `飞流.app`，且 `/Applications` 下不保留旧 `NeZha.app` 避免重复）。bundle id `com.hanshutx.nezha`、`CFBundleExecutable = nezha`、`~/.nezha` 不变保护 TCC 权限。方式 A 替换后执行 `touch` + `lsregister -f` 刷新 LaunchServices 并用 `osascript` 验证 Finder `displayed name = 飞流`；若用户 Dock 固定的是旧 `NeZha.app` 路径，重开后提示用户把「飞流」重新拖进 Dock（或拖走变问号的旧图标），不擅自重写用户 Dock plist。
 - **应用图标与品牌 Logo 配色（2026-12-25 用户拍板纯色橙底 + 内部全白统一）**：方向 A「汇流分岔」形状不变，**背景为纯色鲜亮橙 `#FF6A00`（不用渐变，避免 8-bit 渐变色带 banding 产生横向条纹，用户反馈渐变有很多行很奇怪后改纯色）**；**内部汇流主干、汇流圆点与三条分支流线及端点全部统一纯白 `#FFFFFF`**。SVG 母版内**禁止放 `<linearGradient>`**（前端与 Rust 品牌测试均断言纯色且无 `<linearGradient>`）。母版 `docs/design/brand-concepts/concept-a.svg` 与 `public/fenliu-logo.svg`、`src/assets/fenliu-logo.svg` 三份 SVG 内容保持一致；`src-tauri/icons/` 下 PNG（32、128、256、512）与 `icon.icns`、`docs/images/logo.png` 均由该母版重新渲染生成，禁止回退旧蓝底。
+
+**GitHub 仓库与远端说明（2026-12-26 起独立仓库）**：正式独立仓库为 `https://github.com/youngyunxing/FlowRouter`（`isFork = false`，保留全部 Git 提交历史、分支与 tags，本地 `origin` 指向该仓库）；原 Fork 仓库 `youngyunxing/nezha` 保留在本地 `old-fork` remote 仅作历史参考（不在未经用户明确指示时修改/删除远端旧仓库）。**默认仍只在本地 commit、不主动 push GitHub**（除非用户本轮明确说发版/推送）；后续正式 GitHub Release 只上传 ARM64 的 `FlowRouter_<版本>_aarch64.dmg`（详见下方发版红线）。
 
 **开源与密钥护栏（公开仓库红线）**：
 - 所有运行时私有配置与凭证一律落用户主目录 **`~/.nezha/`**（0600/0700），绝不写进仓库目录；项目根 `.env` 不被应用用于读取模型/微信/飞书凭证，禁止文档误导用户往 `.env` 塞密钥。

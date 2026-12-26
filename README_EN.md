@@ -10,7 +10,7 @@
 
 ## About
 
-**FlowRouter (飞流)** is an open-source fork of [hanshuaikang/nezha](https://github.com/hanshuaikang/nezha), distributed under GPL-3.0. It builds on native Claude Code terminal sessions with multi-project task management and adds one central idea: **every request enters through one dispatcher, which routes it to the right session, picks an appropriate model tier, mounts only relevant rules and capabilities, and turns mistakes into reusable memory.**
+**FlowRouter (飞流)** is a standalone open-source macOS desktop workspace (independent repository [`youngyunxing/FlowRouter`](https://github.com/youngyunxing/FlowRouter)), evolved from [hanshuaikang/nezha](https://github.com/hanshuaikang/nezha) and distributed under GPL-3.0. It builds on native Claude Code terminal sessions with multi-project task management and adds one central idea: **every request enters through one dispatcher, which routes it to the right session, picks an appropriate model tier, mounts only relevant rules and capabilities, and turns mistakes into reusable memory.**
 
 - Only the display brand changes. The data directory stays `~/.nezha` and the bundle identifier stays `com.hanshutx.nezha`, so existing projects, tasks, rules, and logs remain intact.
 - Focused on macOS (developed and verified on Apple Silicon). Requires Claude Code CLI ≥ 2.1.110 (`node` on `PATH`).
@@ -35,18 +35,20 @@
 - Tuned xterm.js integration with **three-layer protection against duplicate redraws**: frontend `createFitStabilizer` size confirmation + a 300ms Rust PTY resize coalescing gate + two-phase WebGL glyph atlas refresh. Switching tasks or resizing no longer floods scrollback with repeated Claude frames.
 
 <p align="center">
-  <img src="docs/images/workspace.png" alt="Workspace" width="48%" />
-  <img src="docs/images/switch-project.png" alt="Switch Project" width="48%" />
+  <img src="docs/images/flow-collab-session.png" alt="FlowRouter collab hub Markdown session and file auto-locate" width="96%" />
+  <br/>
+  <sub><em>Collab hub conversation in the main Session tab (Markdown-rendered replies, left collapsible collab hub, and automatic session folder location on the right)</em></sub>
+</p>
+
+<p align="center">
+  <img src="docs/images/flow-files-locate.png" alt="Session folder auto-location with related directory badges" width="46%" />
+  &nbsp;&nbsp;
+  <img src="docs/images/flow-unified-session.png" alt="Unified session and reply-continue lock" width="46%" />
 </p>
 
 ### 4. Git, Code Viewing & Session Replay
 - Branches, staged/unstaged diffs, commit history & commit diffs, single-file discard, push/pull, AI commit messages & task names.
 - Visual session JSONL replay, Markdown export, Fork from any task, syntax-highlighted code and Markdown viewers, light/dark/eye-care themes.
-
-<p align="center">
-  <img src="docs/images/git.png" alt="Git Integration" width="48%" />
-  <img src="docs/images/markdown.png" alt="Markdown Preview" width="48%" />
-</p>
 
 ### 5. Self-Memory & Rule Loop (“自主与记忆” panel, Brain icon)
 - **Worklogs**: incremental Markdown summaries generated on task exit, `SessionEnd`, or idle `Stop` debounce (new hook events cancel the timer), with versioned backups; trivial tasks short-circuit locally without model calls.
@@ -90,24 +92,24 @@
 Full setup details (model credentials, WeChat/Feishu onboarding, whitelist auto-lock, backup & uninstall) are in the [**Setup & Configuration Guide (中文)**](./docs/使用与配置指南.md). Short version:
 
 1. **Prerequisites**: macOS, Node 20+ & pnpm 9, Rust stable, and **Claude Code ≥ 2.1.110** working in your terminal (`claude`). Authentication uses whatever makes Claude Code itself work (Anthropic login, `ANTHROPIC_BASE_URL`/`ANTHROPIC_AUTH_TOKEN` in `~/.claude/settings.json`, or CC Switch). **FlowRouter never stores your model API keys** — it only passes `--model` and `CLAUDE_CODE_SUBAGENT_MODEL` to Claude Code.
-2. **Build & run locally**:
+2. **Download prebuilt DMG (ARM64 only)**: grab `FlowRouter_<version>_aarch64.dmg` from [GitHub Releases](https://github.com/youngyunxing/FlowRouter/releases/latest) (Apple Silicon / ARM64 only for public releases; the bundle inside is `飞流.app`, bundled with `flow-tool`). Public builds are pure ad-hoc signed with **no personal certificate identity and no Apple notarization** — on first launch if Gatekeeper blocks it, run `xattr -rd com.apple.quarantine /Applications/飞流.app`.
+3. **Build & run locally**:
    ```bash
    pnpm install
    pnpm tauri dev                     # dev mode
    # or build .app:
    pnpm build && pnpm tauri build --bundles app
    ```
-   Bundles appear at `src-tauri/target/release/bundle/macos/FlowRouter.app` (ad-hoc signed unless you supply your own signing config below). If macOS blocks an unsigned DMG/bundle, run `xattr -rd com.apple.quarantine <path>`.
-3. **Private config lives outside the repo**: all runtime settings and secrets are written under **`~/.nezha/`** (0700 dirs / 0600 files — model policy `models.json`, WeChat `channels/wechat/`, Feishu `channels/feishu/`, remote hub `remote-hub/`). Nothing is stored in the repository, and the app **does not read a project `.env`** for credentials. Reference templates (no real secrets) are in [`docs/examples/`](./docs/examples/). `.gitignore` already excludes `.env*`, `FORK-tools/`, `*.p12` and `*tauri.signing.json`.
-4. **Optional remote entry (Settings → 远程入口)**: the panel only shows first-time forms when a channel is **not yet configured** (otherwise read-only status, zero toggles):
+   Bundles appear at `src-tauri/target/release/bundle/macos/飞流.app` (ad-hoc signed unless you supply your own signing config below). If macOS blocks an unsigned DMG/bundle, run `xattr -rd com.apple.quarantine /Applications/飞流.app`.
+4. **Private config lives outside the repo**: all runtime settings and secrets are written under **`~/.nezha/`** (0700 dirs / 0600 files — model policy `models.json`, WeChat `channels/wechat/`, Feishu `channels/feishu/`, remote hub `remote-hub/`). Nothing is stored in the repository, and the app **does not read a project `.env`** for credentials. Reference templates (no real secrets) are in [`docs/examples/`](./docs/examples/). `.gitignore` already excludes `.env*`, `FORK-tools/`, `*.p12` and `*tauri.signing.json`.
+5. **Optional remote entry (Settings → 远程入口)**: the panel only shows first-time forms when a channel is **not yet configured** (otherwise read-only status, zero toggles):
    - **WeChat**: native iLink long-poll (text, quoted text, voice-to-text, images with CDN AES decryption). Either click “从本机 cc-connect 导入” to copy token + cursor from `~/.cc-connect/config.toml` (read-only on cc-connect — you must then disable that `weixin` platform in cc-connect yourself to avoid two pollers competing), or paste an existing iLink token. With an empty allowlist, a 10-minute owner lock window opens: your first message to the bot automatically becomes the only allowed sender.
    - **Feishu**: native WebSocket (`unifiedHubMode=true`) for your own self-built app bot (`im.message.receive_v1` via long connection, `im:message` + `im:resource` scopes). Plain-text replies only — **no `card.action.trigger` card callback needed**. Within 10 minutes of saving, send the bot one DM and your app-scoped `open_id` is automatically locked in as the sole whitelist entry. Never attach the same `app_id` to two long-connection clients (Feishu load-balances events across connections and messages get split).
 
 ## Smart Permissions (On by Default)
 
-- Default permission mode is **智能放权** (`full_access` label): routine file reads/edits, builds, tests and normal git commands are auto-allowed by a `PreToolUse` hook with no prompts. Only sensitive actions (deleting files with `rm`, `sudo`, `git reset --hard` / `push -f`, `pkill` / `kill -9`, `curl | sh`, writes to `/etc` or `~/.ssh`, etc.) trigger a permission prompt.
-- Reply `允许` (allow), `全部允许` (allow all for session) or `拒绝` (deny) in WeChat/Feishu to approve sensitive prompts in plain text — only while the task is genuinely in `permission_prompt` state. Interactive AI questions (`AskUserQuestion`) are never auto-answered and never accept remote approval keystrokes.
-- Choose `每次询问` (`ask`) in the task permission selector to be asked for everything.
+- Default **Smart Permissions (智能放权, `full_access`)**: Claude launches with `--permission-mode bypassPermissions` and `NEZHA_SMART_PERM=1` — routine non-interactive tools are allowed with zero prompts, and `rm` commands are rewritten by the `PreToolUse` hook to move files into the macOS Trash (`~/.Trash`, never overwritten or permanently deleted; protected system paths refused). Interactive questions (`AskUserQuestion` / `ExitPlanMode`) use native UI.
+- If a non-smart-permission session still shows a genuine `permission_prompt` menu on screen, you can reply `允许` / `拒绝` in WeChat/Feishu — keystrokes are only ever sent when the permission dialog is actually present on screen. Choose `每次询问` (`ask`) in the task permission selector to be asked for everything.
 
 ## Development & Signed Builds
 
@@ -132,7 +134,7 @@ pnpm tauri build --bundles app \
   --config '{"build":{"beforeBuildCommand":"","frontendDist":"/tmp/nezha-signed-dist"}}'
 ```
 
-The produced bundle folder under `src-tauri/target/release/bundle/macos/` is named after `productName` (`FlowRouter.app`). Locate it with `ls -dt src-tauri/target/release/bundle/macos/*.app | head -n 1` and verify:
+The produced bundle folder under `src-tauri/target/release/bundle/macos/` is named after `productName` (`飞流.app`). Locate it with `ls -dt src-tauri/target/release/bundle/macos/*.app | head -n 1` and verify:
 
 ```bash
 app=$(ls -dt src-tauri/target/release/bundle/macos/*.app | head -n 1)
@@ -158,4 +160,4 @@ Install the bundle at `/Applications/飞流.app` (on-disk basename `飞流.app`,
 
 ## License & Credits
 
-Modified from [hanshuaikang/nezha](https://github.com/hanshuaikang/nezha) and distributed under [GPL-3.0](./LICENSE) (see also [`NOTICE`](./NOTICE) for copyright and modification attribution). Redistribution of modified versions must also be under GPL-3.0 with source code and upstream copyright notices preserved. Built on [Tauri](https://github.com/tauri-apps/tauri), [React](https://github.com/facebook/react), [xterm.js](https://github.com/xtermjs/xterm.js), and [Material Icon Theme](https://github.com/material-extensions/vscode-material-icon-theme). Brand name “FlowRouter (飞流)” and Concept A “Converge & Diverge” icon belong to this fork's redesign.
+Modified from [hanshuaikang/nezha](https://github.com/hanshuaikang/nezha) and distributed under [GPL-3.0](./LICENSE) (see also [`NOTICE`](./NOTICE) for copyright and modification attribution). Redistribution of modified versions must also be under GPL-3.0 with source code and upstream copyright notices preserved. Built on [Tauri](https://github.com/tauri-apps/tauri), [React](https://github.com/facebook/react), [xterm.js](https://github.com/xtermjs/xterm.js), and [Material Icon Theme](https://github.com/material-extensions/vscode-material-icon-theme). Maintained as an independent repository at [`youngyunxing/FlowRouter`](https://github.com/youngyunxing/FlowRouter) with full git commit history and GPL-3.0 attribution preserved.

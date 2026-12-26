@@ -2,20 +2,44 @@
   <img src="docs/images/logo.png" alt="FlowRouter Logo" width="128" />
 </p>
 
-<h1 align="center">飞流（FlowRouter）：一个入口进来，按事分流到会话，按难度分流到模型</h1>
+<h1 align="center">飞流（FlowRouter）</h1>
 
 <p align="center">
-  面向 Claude Code 的 AI 编程工作台 · 统一入口 · 两档模型智能分流 · 自我记忆与能力闭环
+  面向 Claude Code 的独立开源 AI 编程工作台 · 统一入口 · 全自动多模型协同 · 两档模型分流 · 微信/飞书远程指挥
+</p>
+
+<p align="center">
+  <a href="https://github.com/youngyunxing/FlowRouter/releases/latest"><strong>下载最新版（macOS Apple Silicon）</strong></a> ·
+  <a href="./docs/使用与配置指南.md">使用与配置指南</a> ·
+  <a href="./README_EN.md">English README</a>
 </p>
 
 ## 关于这个项目
 
-「飞流」（英文 `FlowRouter`，取“飞流汇聚、百川分流”之意）是基于 [hanshuaikang/nezha](https://github.com/hanshuaikang/nezha)（哪吒）扩展的开源 fork，继续以 **GPL-3.0** 分发。它在原生 Claude Code 终端之上提供多项目任务管理，并围绕一个理念扩展：**把需求从统一入口放进来，由系统决定交给哪个会话、用哪档模型、挂载哪些能力与规则，并把每次踩坑沉淀成下次可复用的记忆。**
+「飞流」（英文品牌名 **`FlowRouter`**（无空格），取“飞流汇聚、百川分流”之意）是一款运行在 macOS 上的**独立开源桌面应用**（独立仓库 [`youngyunxing/FlowRouter`](https://github.com/youngyunxing/FlowRouter)，由上游 [hanshuaikang/nezha](https://github.com/hanshuaikang/nezha) 深度演进，遵循 **GPL-3.0** 分发）。它在原生 Claude Code 终端之上提供多项目任务管理与统一调度，核心体验是：**你主要负责说需求，系统按事分流到会话、按难度与职责分流到模型与子 Agent，自动规划、执行、交叉审查、持续迭代直到验收通过；只有真正需要你拍板时才主动推消息找你，并把每次踩坑沉淀成下次可复用的记忆。**
 
 - 品牌名仅改变对外显示名；数据目录仍是 `~/.nezha`，bundle identifier 仍是 `com.hanshutx.nezha`，原有项目、任务、规则与日志完整兼容。
 - 专注 macOS 桌面端（在 Apple Silicon 上开发与验证）；运行前需安装好 Claude Code（≥2.1.110）。
 
-[**使用与配置指南（新手必看）**](./docs/使用与配置指南.md) · [**English README**](./README_EN.md) · [工程规范 `AGENTS.md`](./AGENTS.md) · [状态机定义](./docs/状态机.md) · [许可证](./LICENSE)
+[**使用与配置指南（新手必看）**](./docs/使用与配置指南.md) · [**English README**](./README_EN.md) · [**GitHub Releases**](https://github.com/youngyunxing/FlowRouter/releases) · [工程规范 `AGENTS.md`](./AGENTS.md) · [状态机定义](./docs/状态机.md) · [许可证](./LICENSE)
+
+## 界面预览
+
+<p align="center">
+  <img src="docs/images/flow-collab-session.png" alt="飞流协同总入口 Markdown 会话与多目录文件定位全景" width="96%" />
+  <br/>
+  <sub><em>协同总入口在主区域「会话」里直接对话：总控回复按 Markdown 排版（表格 / 加粗 / 代码），左侧协同手风琴一键收纳子卡片，右侧「文件」面板自动定位本会话最相关目录并给所有关联目录打上数量角标</em></sub>
+</p>
+
+<p align="center">
+  <img src="docs/images/flow-files-locate.png" alt="文件面板自动定位关联目录与彩色角标" width="46%" />
+  &nbsp;&nbsp;
+  <img src="docs/images/flow-unified-session.png" alt="统一会话与回复继续处理" width="46%" />
+  <br/>
+  <sub><em>左：切到「文件」自动定位关联度最高目录（实心「主 N」），其他改动目录浅色数量角标（N）+ 目录/文件双芯片；右：右侧统一会话记录「引用原话 + 回复」脉络与「回复继续处理」连续追问锁</em></sub>
+</p>
+
+> 以上截图均由飞流当前版本真实前端组件渲染生成（演示数据）。
 
 ## 核心能力
 
@@ -42,29 +66,9 @@
 - `Cmd + ↑/↓` 与按钮快速跳到底部/顶部；文件浏览器（切到「文件」面板自动定位当前会话**关联度最高**的目录——按各目录改动文件数排序、并列看最近修改；其他本会话改过的目录自动带**彩色数量角标**并在树里打展开到可见位置，顶部关联目录芯片只跳树、文件芯片一键打开，一键切回项目根目录，自动定位不抢主区会话）、只读代码/Markdown 查看、图片预览。
 - **所有会话选中文字自动复制**：在终端会话、任务「记录」回放、本地会话回放、协同总入口会话或右侧统一会话里用鼠标选中文字，松手即自动复制到剪贴板（拖选中途不写、输入框与按钮不抢、保留选区高亮），共用设置里的「选中自动复制」开关。
 
-<p align="center">
-  <img src="docs/images/workspace.png" alt="多项目工作区" width="48%" />
-  <img src="docs/images/switch-project.png" alt="切换项目" width="48%" />
-</p>
-
-<p align="center">
-  <img src="docs/images/dark.png" alt="暗色主题" width="30%" />
-  <img src="docs/images/light.png" alt="浅色主题" width="30%" />
-  <img src="docs/images/eyecare.png" alt="护眼主题" width="30%" />
-</p>
-
 ### 4. Git 与会话回放
 - 分支切换/创建、暂存/未暂存变更 diff、提交历史与单提交 diff、单文件回滚、推送/拉取；AI 生成 commit message 与任务名（走快速档模型）。
 - 会话结束后可视化回放 JSONL 消息、导出 Markdown、从任意任务 Fork 新会话、在应用内恢复历史会话。
-
-<p align="center">
-  <img src="docs/images/task.png" alt="任务视图" width="90%" />
-</p>
-
-<p align="center">
-  <img src="docs/images/git.png" alt="Git 变更面板" width="48%" />
-  <img src="docs/images/code.png" alt="代码浏览" width="48%" />
-</p>
 
 ### 5. 自我记忆与规则闭环（右侧工具栏 Brain 图标「自主与记忆」）
 - **Worklog 工作记录**：任务退出、会话结束或 Stop 空闲防抖（新事件自动取消计时）后增量生成结构化总结（Markdown 落盘 `~/.nezha/autonomy/worklog/`，保留历史版本）；极简无改动任务本地短路不调模型。
@@ -123,7 +127,7 @@
 详细配置说明（模型 Key、微信/飞书首次接入、白名单本人锁定、文件存放位置、备份卸载）请直接阅读 [**《使用与配置指南》**](./docs/使用与配置指南.md)。最简上手路径：
 
 1. **先装好 Claude Code（≥2.1.110）并确保终端里 `claude` 能正常对话**（官方订阅、`~/.claude/settings.json` 配 `ANTHROPIC_BASE_URL`/`ANTHROPIC_AUTH_TOKEN`、或 CC Switch 三选一均可）。飞流**本身不保存模型 API Key**。
-2. **获取 App**：从 GitHub Release 下载 DMG（CI 默认未做 Apple 公证，首次打开如提示「已损坏」，执行 `xattr -rd com.apple.quarantine /Applications/飞流.app`），或本地运行：
+2. **获取 App**：从 [**GitHub Releases（最新版）**](https://github.com/youngyunxing/FlowRouter/releases/latest) 下载 **`FlowRouter_<版本>_aarch64.dmg`**（本独立仓库正式 Release 只发布 Apple Silicon / ARM64 安装包，包内应用为中文 `飞流.app`，含内置 `flow-tool` sidecar；公开包为无个人证书的纯 `ad-hoc` 签名、未做 Apple 公证，首次打开如提示「无法验证开发者/已损坏」，执行 `xattr -rd com.apple.quarantine /Applications/飞流.app`），或本地构建：
    ```bash
    pnpm install
    pnpm build && pnpm tauri build --bundles app
@@ -139,7 +143,7 @@
 
 ## 开发与构建
 
-本仓库是 macOS（Apple Silicon）优先的个人 fork，上游以 GPL-3.0 分发。Windows、Linux 和移动端支持已移除。`main` 是主线，版本分支按版本号命名，完成后合回 `main`。
+本仓库是 [`youngyunxing/FlowRouter`](https://github.com/youngyunxing/FlowRouter)（飞流独立开源仓库，保留完整 Git 提交历史），面向 macOS（Apple Silicon），遵循上游 GPL-3.0 许可证分发。Windows、Linux 和移动端支持已移除。`main` 是主线，版本分支按版本号命名，完成后合回 `main`。
 
 工程规范与架构入口见 [`AGENTS.md`](./AGENTS.md)，任务状态见 [`docs/状态机.md`](./docs/状态机.md)，Hook 细节见 [`knowledge/references/agent-hooks-support.md`](./knowledge/references/agent-hooks-support.md)。
 
@@ -243,7 +247,7 @@ codesign -d -r- "$app" 2>&1
 
 ## 许可证与鸣谢
 
-本项目基于上游 [hanshuaikang/nezha](https://github.com/hanshuaikang/nezha)，以 [GPL-3.0](./LICENSE) 开源分发。「飞流 / FlowRouter」品牌名与方向 A「汇流分岔」图标设计为本个人 fork 迭代。
+本项目基于上游 [hanshuaikang/nezha](https://github.com/hanshuaikang/nezha)，以 [GPL-3.0](./LICENSE) 开源分发。本仓库以独立的飞流品牌方向持续迭代（不再作为 GitHub Fork 关联展示），同时完整保留上游提交历史与 GPL-3.0 许可证义务。
 
 感谢上游与以下开源项目：
 - [hanshuaikang/nezha](https://github.com/hanshuaikang/nezha) — 原始「哪吒」项目
