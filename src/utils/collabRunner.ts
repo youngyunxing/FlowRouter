@@ -20,6 +20,7 @@ import {
   recoverInterruptedRun,
   resolveParallelAllowedJs,
   resolveResumeStage,
+  collectAutoResumeRunIds,
   sanitizeRunLimitsJs,
   STALL_NO_PROGRESS_MS,
   INPUT_REQUIRED_GRACE_MS,
@@ -34,6 +35,8 @@ import {
   buildParallelWorkerFixPrompt,
   buildAutoContinuePromptForWorker,
   detectPersistentReviewSpin,
+  STALLED_RUNNING_NO_OUTPUT_MS,
+  parseModelSwitchIntent,
   type ProgressSnapshot,
   type TurnEvalState,
 } from "./collabLogic";
@@ -62,6 +65,8 @@ export interface CollabRunnerIO {
   getSessionUsage(sessionPath: string, projectPath: string): Promise<SessionUsage>;
   /** 可选：采样各执行器会话 JSONL 字节/mtime（实质进展看门狗信号；测试可不注入） */
   getTaskProgressSignals?(taskIds: string[]): Promise<Array<{ taskId: string; sessionBytes: number; sessionMtimeMs: number }>>;
+  /** 可选：把「deepseek」「kimi」等目标关键字解析为 models.json 里的基础 modelId（供会话级切模型传 --model） */
+  resolveModelIdForKey?(targetKey: string): Promise<string | null>;
   steerDecide?(args: {
     runId: string;
     objective: string;
@@ -108,6 +113,15 @@ export interface CollabRunnerCallbacks {
   resumeTaskWithPrompt(task: Task, prompt: string): Promise<boolean>;
   /** 可选：给用户追加要求用——活 PTY 安全粘贴、死进程 resume；未注入时回落 resumeTaskWithPrompt。 */
   sendFollowUpToExecutor?(task: Task, prompt: string): Promise<boolean>;
+  /**
+   * 可选：会话级重启/切模型恢复——先 reset_task_process 停掉旧 PTY（防卡 429 的旧进程叠双开），
+   * 再以 targetModelId（缺省沿用 task.modelId）+ --resume 原 sessionId 启动并立即下发 prompt。
+   */
+  restartTaskWithModel?(
+    task: Task,
+    prompt: string,
+    targetModelId?: string | null,
+  ): Promise<{ ok: boolean; modelId?: string; error?: string }>;
   interruptTask?(task: Task): Promise<void>;
   getLatestReplyExcerpt?(task: Task): Promise<string>;
   /** 可选：真正需要本人确认/处理的例外（连续重试失败、自愈无效、等权限确认）主动通知（推送微信/飞书） */
@@ -157,6 +171,8 @@ export class CollabRunner {
   private steerDeliveryRetries = new Map<string, number>();
   private autoFailCounts = new Map<string, number>();
   private stallNudgeCounts = new Map<string, number>();
+  private stalledResumeNotified = new Set<string>();
+  private recentRestartedAt = new Map<string, number>();
   private humanNotifiedKeys = new Set<string>();
   private humanWatchActive = new Set<string>();
   /** 说话取消协同的内存二级确认（runId → 过期时间戳 ms，1 分钟内有效；发其他话或暂停/结束会自动作废） */
@@ -227,7 +243,7 @@ export class CollabRunner {
   }
 
   /** 页面启动加载历史：原进行中或旧非手动暂停（预算/超时/看门狗）自动断点恢复（2026-12-26 拍板无需点「继续」）；仅用户手动暂停保持暂停。 */
-  hydrate(records: CollabRunRecord[]): CollabRunRecord[] {
+  hydrate(records: CollabRunRecord[], opts?: { autoResume?: boolean }): CollabRunRecord[] {
     const now = this.clock.now();
     const recovered = records.map((r) => recoverInterruptedRun(r, now));
     this.emit([...recovered]);
@@ -235,15 +251,8 @@ export class CollabRunner {
       if (r !== records[i]) this.schedulePersist(r);
     });
 
-    const autoIds: string[] = [];
-    for (const r of records) {
-      if (r.stage === "cancelled" || r.stage === "done") continue;
-      if (r.stage === "paused_budget" && isUserManualPause(r.budgetPauseReason)) continue;
-      const wasActive = isCollabActiveStage(r.stage);
-      const wasAutoPaused = r.stage === "paused_budget";
-      if (wasActive || wasAutoPaused) autoIds.push(r.runId);
-    }
-    if (autoIds.length > 0) {
+    const autoIds = collectAutoResumeRunIds(records);
+    if (autoIds.length > 0 && opts?.autoResume !== false) {
       void (async () => {
         await this.clock.sleep(300);
         for (const id of autoIds) {
@@ -365,6 +374,7 @@ export class CollabRunner {
     for (const k of Array.from(this.autoFailCounts.keys())) {
       if (k.startsWith(`${runId}:`)) this.autoFailCounts.delete(k);
     }
+    this.stallNudgeCounts.delete(runId);
 
     const now = this.clock.now();
     const ctrl = Symbol(`${runId}-resume`);
@@ -391,6 +401,7 @@ export class CollabRunner {
           : opts?.auto
             ? "已自动从断点恢复（无需确认），持续执行中…"
             : `从「${cur.pausedFromStage ?? cur.stage}」恢复执行`,
+        executorStartedAt: opts?.auto ? now : r.executorStartedAt,
         stageStartedAt:
           opts?.auto
             ? now
@@ -412,6 +423,9 @@ export class CollabRunner {
     if (!cleanIns) return { ok: false, error: "请先填写要补充的要求。" };
     const cur = this.getRun(runId);
     if (!cur) return { ok: false, error: "找不到这条协同记录。" };
+    if (parseModelSwitchIntent(cleanIns) && this.callbacks.restartTaskWithModel) {
+      return this.steerFromUser(runId, cleanIns);
+    }
     if (isCollabActiveStage(cur.stage)) {
       return { ok: false, error: "协同正在自动推进中；想调整方向请直接用「对协同总入口说」，总控会自动把指令下发给对应子 Agent。" };
     }
@@ -676,6 +690,78 @@ export class CollabRunner {
     return wa?.title || taskId;
   }
 
+  private modelLabelForKey(key: string): string {
+    const k = key.toLowerCase();
+    if (k.includes("deepseek")) return "DeepSeek";
+    if (k.includes("kimi")) return "Kimi";
+    return key;
+  }
+
+  /** 会话 JSONL 超过 8 分钟零落盘变化却显示 running，判为卡在 API 报错/假忙的假 running。 */
+  private async isTaskSessionStalled(taskId: string): Promise<boolean> {
+    if (!this.io.getTaskProgressSignals) return false;
+    try {
+      const sigs = await this.io.getTaskProgressSignals([taskId]);
+      const s = sigs.find((x) => x.taskId === taskId);
+      if (!s || !s.sessionMtimeMs) return false;
+      return this.clock.now() - s.sessionMtimeMs >= STALLED_RUNNING_NO_OUTPUT_MS;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * 编排器会话级切模型恢复：不靠子 Agent 在会话里自己换模型（--model 启动参数写死改不了），
+   * 直接停止旧 PTY 并以目标模型 --resume 原 sessionId 重启下发任务。
+   */
+  private async executeModelSwitchForTask(
+    runId: string,
+    task: Task,
+    instructionBody: string,
+    targetModelKey: string,
+  ): Promise<{ ok: boolean; modelLabel: string; modelId?: string; detail: string }> {
+    const modelLabel = this.modelLabelForKey(targetModelKey);
+    const liveTask = this.callbacks.getTasks().find((t) => t.id === task.id) ?? task;
+    if (liveTask.status === "input_required") {
+      return { ok: false, modelLabel, detail: "子 Agent 正在弹权限/提问菜单，未打扰（请先处理菜单）" };
+    }
+    if (!this.callbacks.restartTaskWithModel || !this.io.resolveModelIdForKey) {
+      return { ok: false, modelLabel, detail: "会话级切模型通道未就绪" };
+    }
+    let modelId: string | null;
+    try {
+      modelId = await this.io.resolveModelIdForKey(targetModelKey);
+    } catch (e) {
+      return { ok: false, modelLabel, detail: `读取模型配置失败：${errText(e).slice(0, 80)}` };
+    }
+    if (!modelId) {
+      return { ok: false, modelLabel, detail: `模型源配置中未找到 ${modelLabel} 模型（请检查模型设置）` };
+    }
+    const prompt =
+      `【编排器已完成会话级模型切换】\n` +
+      `本会话已由飞流编排器停止旧进程并以 ${modelLabel} 模型重新启动（--resume 恢复原会话，上下文与已改代码全部保留；你当前运行的模型就是 ${modelLabel}，无需再自行切换模型或回复「需编排器切模型」）。\n` +
+      `请直接基于当前进度继续完成原任务，要求：\n${instructionBody}`;
+    let res: { ok: boolean; modelId?: string; error?: string };
+    try {
+      res = await this.callbacks.restartTaskWithModel(liveTask, prompt, modelId);
+    } catch (e) {
+      res = { ok: false, error: errText(e) };
+    }
+    const ok = Boolean(res?.ok);
+    const detail = ok ? `已以 ${modelLabel} --resume 重启继续` : (res?.error || "重启会话未就绪").slice(0, 120);
+    if (ok) this.recentRestartedAt.set(liveTask.id, this.clock.now());
+    this.recordLedger(runId, [
+      {
+        taskId: liveTask.id,
+        kind: "steer",
+        instruction: instructionBody,
+        ok,
+        statusNote: ok ? `编排器会话级切换为 ${modelLabel} 并恢复续做` : `切换 ${modelLabel} 未成功：${detail}`,
+      },
+    ]);
+    return { ok, modelLabel, modelId, detail };
+  }
+
   private appendSteerMessage(runId: string, role: "user" | "hub", text: string) {
     this.patch(runId, null, (r) => ({
       ...r,
@@ -724,6 +810,69 @@ export class CollabRunner {
       this.appendSteerMessage(runId, "hub", reply);
       void this.stepRun(runId, ctrl).catch((e) => this.failRun(runId, ctrl, `按总控要求重规划异常：${errText(e)}`));
       return { ok: true, replyText: reply };
+    }
+
+    // 明确换模型意图：由编排器直接做会话级切模型重启（--resume 保留上下文），不走「发文字让子 Agent 自己换模型」，
+    // 也不依赖总控 steerDecide（总控模型本身可能同样因额度 429 失败）。input_required 权限菜单绝不碰。
+    const modelSwitchIntent = parseModelSwitchIntent(instruction);
+    if (modelSwitchIntent && this.callbacks.restartTaskWithModel && this.io.resolveModelIdForKey) {
+      const memberSet = new Set(targetIds);
+      const scopedActive = (cur.activeTargetTaskIds ?? []).filter((id) => memberSet.has(id));
+      const allTasksNow = this.callbacks.getTasks();
+      const preferredIds = (scopedActive.length > 0 ? scopedActive : targetIds).filter((id) => {
+        const t = allTasksNow.find((x) => x.id === id);
+        return t && t.status !== "done";
+      });
+      const finalIds = preferredIds.length > 0 ? preferredIds : targetIds;
+      const okIds: string[] = [];
+      const labelsOk: string[] = [];
+      const problems: string[] = [];
+      for (const id of finalIds) {
+        const t = this.callbacks.getTasks().find((x) => x.id === id);
+        if (!t) continue;
+        const title = this.assignmentTitleFor(cur, id);
+        const sw = await this.executeModelSwitchForTask(runId, t, instruction, modelSwitchIntent.targetModelKey);
+        if (sw.ok) {
+          okIds.push(id);
+          labelsOk.push(`${title}（已切 ${sw.modelLabel}）`);
+        } else {
+          problems.push(`${title}：${sw.detail}`);
+        }
+      }
+      if (okIds.length > 0) {
+        const nowMs = this.clock.now();
+        const ctrl = Symbol(`${runId}-model-switch`);
+        this.ctrlMap.set(runId, ctrl);
+        this.mergeTriggeredRuns.delete(runId);
+        this.stallNudgeCounts.delete(runId);
+        this.autoFailCounts.delete(`${runId}:executing-failed`);
+        for (const k of Array.from(this.humanNotifiedKeys)) {
+          if (k.startsWith(`${runId}:`)) this.humanNotifiedKeys.delete(k);
+        }
+        const modelLabel = this.modelLabelForKey(modelSwitchIntent.targetModelKey);
+        this.patch(runId, ctrl, (r) => ({
+          ...r,
+          stage: "executing",
+          stageStartedAt: nowMs,
+          executorStartedAt: nowMs,
+          budgetPauseReason: null,
+          pausedFromStage: null,
+          error: null,
+          steerEpoch: (r.steerEpoch ?? 0) + 1,
+          pendingSteers: (r.pendingSteers ?? []).filter((p) => !okIds.includes(p.taskId)),
+          activeTargetTaskIds: okIds,
+          statusNote: `已在会话层面切换为 ${modelLabel} 并恢复执行，完成后自动进入审查…`,
+        }));
+        const replyText =
+          `✅ 已直接重启会话完成切模型：${labelsOk.join("、")} 已以 ${modelLabel} 重新启动（--resume 保留全部上下文与已写代码，当前运行模型已是 ${modelLabel}，不再受原模型额度限制），正在继续干活，完成后照常自动审查。` +
+          (problems.length > 0 ? `\n⚠️ 未切换项：${problems.join("；")}` : "");
+        this.appendSteerMessage(runId, "hub", replyText);
+        void this.stepRun(runId, ctrl).catch((e) => this.failRun(runId, ctrl, `切模型后编排异常：${errText(e)}`));
+        return { ok: true, replyText };
+      }
+      const failMsg = `⚠️ 这次没能在会话层面切换模型（未给任何子 Agent 下发文字冒充切换）：${problems.join("；") || "未找到可切换的执行任务"}。`;
+      this.appendSteerMessage(runId, "hub", failMsg);
+      return { ok: false, error: failMsg, replyText: failMsg };
     }
 
     const projects = this.callbacks.getProjects();
@@ -887,6 +1036,7 @@ export class CollabRunner {
     const summary: SteerPumpSummary = { delivered: [], waiting: [], blocked: [], failed: [] };
     const cur0 = this.getRun(runId);
     const snapshot = [...(cur0?.pendingSteers ?? [])];
+    const justSwitchedTaskIds = new Set<string>();
     for (const item of snapshot) {
       const cur = this.getRun(runId);
       if (!cur || cur.stage === "cancelled") return summary;
@@ -899,8 +1049,65 @@ export class CollabRunner {
         continue;
       }
       const label = `${task.name || task.prompt.slice(0, 12)}`;
+      const rkey = `${item.taskId}:${item.createdAt}`;
       if (task.status === "input_required") {
         summary.blocked.push(label);
+        continue;
+      }
+
+      // 队列里积压的换模型指令（含历史落盘的「请先将当前执行模型切换为 DeepSeek…」）：由编排器真正重启会话切模型，绝不只贴文字干等
+      const queueSwitch = parseModelSwitchIntent(item.instruction);
+      if (queueSwitch && this.callbacks.restartTaskWithModel && this.io.resolveModelIdForKey) {
+        // 同一 worker 可能在暂停前重复发过多次「切 DeepSeek 继续」：合并为一次会话重启，
+        // 避免同一 pass 里对同一 session 连续 --resume 两次互相杀进程、抢同一个会话 JSONL。
+        if (justSwitchedTaskIds.has(item.taskId)) {
+          this.steerDeliveryRetries.delete(rkey);
+          this.removePendingSteer(runId, item);
+          continue;
+        }
+        const sw = await this.executeModelSwitchForTask(runId, task, item.instruction, queueSwitch.targetModelKey);
+        if (sw.ok) {
+          justSwitchedTaskIds.add(item.taskId);
+          this.steerDeliveryRetries.delete(rkey);
+          // 同一任务其余重复「换同一目标模型」的队列项一并合并出队
+          const extraSwitchDup = (this.getRun(runId)?.pendingSteers ?? []).filter(
+            (x) => x.taskId === item.taskId && parseModelSwitchIntent(x.instruction)?.targetModelKey === queueSwitch.targetModelKey,
+          );
+          for (const dup of extraSwitchDup) {
+            this.steerDeliveryRetries.delete(`${dup.taskId}:${dup.createdAt}`);
+            this.removePendingSteer(runId, dup);
+          }
+          summary.delivered.push(`${label}（已切 ${sw.modelLabel} 重启续做）`);
+          this.patch(runId, null, (r) => {
+            const active = Array.from(new Set([...(r.activeTargetTaskIds ?? []), item.taskId]));
+            return { ...r, steerEpoch: (r.steerEpoch ?? 0) + 1, activeTargetTaskIds: active };
+          });
+          this.appendSteerMessage(
+            runId,
+            "hub",
+            `✅ 已在会话层面将子 Agent「${this.assignmentTitleFor(cur, item.taskId)}」切换为 ${sw.modelLabel}（已停掉卡住的旧进程并用 --resume 保留上下文继续干活），不再受原模型额度限制。`,
+          );
+        } else {
+          const attempts = (this.steerDeliveryRetries.get(rkey) ?? 0) + 1;
+          this.steerDeliveryRetries.set(rkey, attempts);
+          if (attempts >= 4) {
+            this.steerDeliveryRetries.delete(rkey);
+            this.removePendingSteer(runId, item);
+            summary.failed.push(`${label}（切换 ${sw.modelLabel} 连续 4 次未成功：${sw.detail}）`);
+            this.appendSteerMessage(
+              runId,
+              "hub",
+              `⚠️ 子 Agent「${this.assignmentTitleFor(cur, item.taskId)}」自动切换 ${sw.modelLabel} 连续未成功（${sw.detail}），已移出切换队列；检查模型源后对我说「切到 ${sw.modelLabel} 继续」即可重试。`,
+            );
+            this.patch(runId, null, (r) => {
+              const stillQueued = (r.pendingSteers ?? []).some((x) => x.taskId === item.taskId);
+              const active = (r.activeTargetTaskIds ?? []).filter((id) => id !== item.taskId || stillQueued);
+              return { ...r, activeTargetTaskIds: active };
+            });
+          } else {
+            summary.waiting.push(`${label}（切换 ${sw.modelLabel} 第 ${attempts}/4 次未就绪，稍后自动重试）`);
+          }
+        }
         continue;
       }
 
@@ -922,29 +1129,63 @@ export class CollabRunner {
         }
       }
 
-      if (task.status === "running" || task.status === "pending") {
+      // 本趟刚为该 worker 完成切模型重启：旧普通队列文字别立刻贴进正在启动的 TUI，留给下一轮泵/补扫
+      if (justSwitchedTaskIds.has(item.taskId)) {
+        summary.waiting.push(`${label}（刚完成切模型重启，稍后自动下发）`);
+        continue;
+      }
+
+      // 僵尸 running 解卡：状态是 running 但会话 JSONL 已超 8 分钟零变化（卡在 429/网络报错），不再无限「等本轮自然结束」
+      const stalledRestart =
+        task.status === "running" && item.urgency !== "now" && (await this.isTaskSessionStalled(task.id));
+
+      if ((task.status === "running" || task.status === "pending") && !stalledRestart) {
         summary.waiting.push(label);
         continue;
       }
 
-      const prompt = buildSteerPromptForWorker(cur.objective, item.instruction);
-      const sender = this.callbacks.sendFollowUpToExecutor
-        ? this.callbacks.sendFollowUpToExecutor(task, prompt)
-        : this.callbacks.resumeTaskWithPrompt(task, prompt);
+      const basePrompt = buildSteerPromptForWorker(cur.objective, item.instruction);
+      const prompt = stalledRestart
+        ? `【编排器提示：检测到本会话超过 8 分钟无新输出（疑似卡在模型额度/网络报错），已重启会话恢复】\n\n${basePrompt}`
+        : basePrompt;
+      const sender =
+        stalledRestart && this.callbacks.restartTaskWithModel
+          ? this.callbacks.restartTaskWithModel(task, prompt, null)
+          : Promise.resolve(
+              this.callbacks.sendFollowUpToExecutor
+                ? this.callbacks.sendFollowUpToExecutor(task, prompt)
+                : this.callbacks.resumeTaskWithPrompt(task, prompt),
+            ).then((ok) => ({ ok }));
       let ok: boolean;
       try {
-        ok = await sender;
+        ok = Boolean((await sender)?.ok);
       } catch {
         ok = false;
       }
-      const rkey = `${item.taskId}:${item.createdAt}`;
       if (ok) {
         this.steerDeliveryRetries.delete(rkey);
         this.removePendingSteer(runId, item);
-        summary.delivered.push(label);
+        if (stalledRestart) this.recentRestartedAt.set(item.taskId, this.clock.now());
+        summary.delivered.push(stalledRestart ? `${label}（假 running 已重启恢复下发）` : label);
+        if (stalledRestart && !this.stalledResumeNotified.has(rkey)) {
+          this.stalledResumeNotified.add(rkey);
+          this.appendSteerMessage(
+            runId,
+            "hub",
+            `🔄 检测到子 Agent「${label}」虽显示运行中，但会话已超 8 分钟无新输出（多为模型额度/网络报错挂起），已自动重启会话并补发你的调整指令。`,
+          );
+        }
         this.recordLedger(
           runId,
-          [{ taskId: item.taskId, kind: "steer", instruction: item.instruction, ok: true, statusNote: "总控纠偏指令已送达" }],
+          [
+            {
+              taskId: item.taskId,
+              kind: "steer",
+              instruction: item.instruction,
+              ok: true,
+              statusNote: stalledRestart ? "假 running 自动重启会话并送达指令" : "总控纠偏指令已送达",
+            },
+          ],
           undefined,
         );
         this.patch(runId, null, (r) => {
@@ -1170,6 +1411,12 @@ export class CollabRunner {
         const launched = await this.ensureExecutorsLaunched(runId, ctrl, project);
         if (!launched) return; // 内部已 failRun / pauseRun 或已切换 stage
 
+        // 断点恢复进入 executing 时先立即泵一次队列：积压的换模型/纠偏指令在唤醒与等待前就先处理（不等 2 个 tick）
+        if ((this.getRun(runId)?.pendingSteers ?? []).length > 0) {
+          await this.pumpPendingSteers(runId, false);
+          if (!this.isCurrent(runId, ctrl)) return;
+        }
+
         // 2. 等待本轮全部执行器完成
         const fresh = this.getRun(runId);
         if (!fresh) return;
@@ -1187,9 +1434,14 @@ export class CollabRunner {
         const activeRoundIds = scopedActive.length > 0 ? Array.from(new Set(scopedActive)) : allMemberIds;
         const targetIds = activeRoundIds;
         // 自动唤醒进程已中断（interrupted）的执行子任务（如重启被杀）：发幂等续跑指令，做完汇报、未完接着做，绝不重复拉活进程
+        const nowBeforeWake = this.clock.now();
         const interruptedTasks = this.callbacks
           .getTasks()
-          .filter((t) => targetIds.includes(t.id) && t.status === "interrupted");
+          .filter((t) =>
+            targetIds.includes(t.id) &&
+            t.status === "interrupted" &&
+            nowBeforeWake - (this.recentRestartedAt.get(t.id) ?? 0) >= 60_000,
+          );
         if (interruptedTasks.length > 0) {
           this.patch(runId, ctrl, (r) => ({ ...r, statusNote: `正在自动唤醒 ${interruptedTasks.length} 个已中断的子 Agent 继续执行（无需确认）…` }));
           let resumedAny = false;
@@ -1257,6 +1509,7 @@ export class CollabRunner {
               if (!this.isCurrent(runId, ctrl)) return;
               if (!targetIds.includes(t.id)) continue;
               if (t.status === "running" || t.status === "pending" || t.status === "input_required") continue;
+              if (this.clock.now() - (this.recentRestartedAt.get(t.id) ?? 0) < 60_000) continue;
               try {
                 const ok = await sender(t, this.autoContinuePromptFor(fresh, t));
                 ledgerEntries.push({

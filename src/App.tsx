@@ -98,6 +98,7 @@ import {
   runWithConcurrency,
   selectStartupActiveRestoreTasks,
 } from "./taskStartup";
+import { shouldSkipStartupResume } from "./utils/startupResumeGuard";
 import { applyTaskStatusChange } from "./taskStatus";
 import {
   DARK_THEME_MODE,
@@ -317,6 +318,7 @@ function App() {
   const [projects, setProjects] = useState<Project[]>([]);
   const [tasks, setTasks] = useState<Task[]>([]);
   const [startupTasksReady, setStartupTasksReady] = useState(false);
+  const [startupResumeSettled, setStartupResumeSettled] = useState(false);
   // 终端管理器要在回调里读最新的任务表（判断任务在不在跑、属于哪个项目）
   const tasksRef = useRef<Task[]>([]);
   // 启动自动恢复的任务：恢复期间后端发来的 pending/idle 只是生命周期，不是用户新活动，
@@ -828,6 +830,8 @@ function App() {
       await runWithConcurrency(resumeQueue, 1, async ({ task, project, sessionId }) => {
         const meta = restoreById.get(task.id);
         if (!meta) return;
+        // 若协同编排器/其他通道已对该任务做过外部会话重启（例如切 DeepSeek），绝不用启动快照里的旧模型再 resume 覆盖
+        if (shouldSkipStartupResume(task.id)) return;
         const pendingTask = { ...task, status: "pending" as TaskStatus, attentionRequestedAt: undefined };
         const started = sessionId
           ? await invokeResumeTask(pendingTask, project, sessionId, meta.continuePrompt ?? undefined)
@@ -864,7 +868,9 @@ function App() {
       }
     }
 
-    init().catch(console.error);
+    init()
+      .catch(console.error)
+      .finally(() => setStartupResumeSettled(true));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -2210,6 +2216,7 @@ function App() {
     },
     // 修复轮允许后台窗口自动恢复（全自动闭环），resumeDispatchTask 内部在非桌面通道语义下不抢屏/由 collab banner 展示
     resumeTaskWithPrompt: (task, prompt) => resumeDispatchTask(task, prompt, undefined, true),
+    autoResumeReady: startupResumeSettled,
     jumpToTask: (projectId, taskId) => navigateToDispatchTask(projectId, taskId),
     mergeWorktreesToWorkspace: async ({ projectId, taskIds }) => {
       const r = await invoke<WorkspaceMergeReport>("worktree_merge_to_workspace", { projectId, taskIds });

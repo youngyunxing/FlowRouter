@@ -4,6 +4,8 @@ import { listen } from "@tauri-apps/api/event";
 import type { CollabPlan, CollabReview, CollabRunRecord, Project, SessionUsage, Task } from "../types";
 import { CollabRunner, dispatchRemoteCollabSteer, type CollabStartConfig } from "../utils/collabRunner";
 import { buildBracketedPaste, PASTE_ENTER_DELAY_MS } from "../utils/dispatchExec";
+import { collectAutoResumeRunIds, pickProfileModelIdForKey } from "../utils/collabLogic";
+import { markExternalSessionRestart } from "../utils/startupResumeGuard";
 import { taskSessionPath } from "../types";
 
 export interface UseCollabWorkflowArgs {
@@ -23,6 +25,8 @@ export interface UseCollabWorkflowArgs {
   jumpToTask: (projectId: string, taskId: string) => void;
   /** 协同结束自动把工作区改动合入主项目工作区（不 commit） */
   mergeWorktreesToWorkspace?: (args: { projectId: string; taskIds: string[] }) => Promise<{ summary: string }>;
+  /** App 启动串行恢复队列（resumeQueue）是否已跑完：未跑完时协同只先落状态、延迟自动 resumeRun，避免旧队列覆盖刚切的模型 */
+  autoResumeReady?: boolean;
 }
 
 export function useCollabWorkflow(args: UseCollabWorkflowArgs) {
@@ -65,6 +69,20 @@ export function useCollabWorkflow(args: UseCollabWorkflowArgs) {
             invoke<Array<{ taskId: string; sessionBytes: number; sessionMtimeMs: number }>>("collab_task_progress_signals", {
               taskIds,
             }),
+          resolveModelIdForKey: async (targetKey) => {
+            try {
+              const state = await invoke<{
+                profiles?: Array<{ id: string; label?: string; provider?: string }>;
+                policy?: { tiers?: { fast?: string; standard?: string; deep?: string } };
+              }>("models_get_state");
+              return pickProfileModelIdForKey(state?.profiles ?? [], targetKey, [
+                state?.policy?.tiers?.fast,
+                state?.policy?.tiers?.standard,
+              ]);
+            } catch {
+              return null;
+            }
+          },
           saveRun: async (run) => {
             await invoke("collab_save_run", { run });
           },
@@ -95,6 +113,27 @@ export function useCollabWorkflow(args: UseCollabWorkflowArgs) {
             }
             // 进程已退出/休眠（done/interrupted 等）：走 --resume + initialPrompt 唤醒续聊
             return argsRef.current.resumeTaskWithPrompt(task, prompt);
+          },
+          restartTaskWithModel: async (task, prompt, targetModelId) => {
+            const project = argsRef.current.projects.find((p) => p.id === task.projectId);
+            if (!project) return { ok: false, error: "找不到任务所属项目" };
+            markExternalSessionRestart(task.id);
+            // 用 reset_task_process（而非 cancel_task）停旧 PTY：先摘句柄再 kill，不会触发 cancelled 状态事件或清附件，
+            // 配合后端 spawn_exit_monitor 的 Arc::ptr_eq 校验，旧进程退出绝不会误清新会话句柄。
+            try {
+              await invoke("reset_task_process", { taskId: task.id });
+            } catch {
+              /* 无活进程时 reset 也安全，继续尝试 resume */
+            }
+            await new Promise<void>((resolve) => setTimeout(resolve, 600));
+            const modelId = targetModelId?.trim() || task.modelId || undefined;
+            const nextTask: Task = {
+              ...task,
+              modelId,
+              modelTier: targetModelId && modelId !== task.modelId ? undefined : task.modelTier,
+            };
+            const ok = await argsRef.current.resumeTaskWithPrompt(nextTask, prompt);
+            return { ok, modelId, ...(ok ? {} : { error: "新会话启动未就绪（15 秒超时或终端未挂载）" }) };
           },
           mergeWorktreesToWorkspace: (a) =>
             argsRef.current.mergeWorktreesToWorkspace
@@ -184,12 +223,16 @@ export function useCollabWorkflow(args: UseCollabWorkflowArgs) {
 
   // 首次挂载加载落盘历史（活跃编排中断的会被标为暂停待确认，绝不自动重拉 PTY）
   const [hydrated, setHydrated] = useState(false);
+  const deferredAutoIdsRef = useRef<string[]>([]);
   useEffect(() => {
     let alive = true;
     invoke<CollabRunRecord[]>("collab_list_runs", { limit: 30 })
       .then((list) => {
         if (!alive) return;
-        runner.hydrate(Array.isArray(list) ? list : []);
+        const records = Array.isArray(list) ? list : [];
+        const ready = argsRef.current.autoResumeReady !== false;
+        deferredAutoIdsRef.current = ready ? [] : collectAutoResumeRunIds(records);
+        runner.hydrate(records, { autoResume: ready });
       })
       .catch(() => {})
       .finally(() => {
@@ -199,6 +242,19 @@ export function useCollabWorkflow(args: UseCollabWorkflowArgs) {
       alive = false;
     };
   }, [runner]);
+
+  // App 启动任务恢复队列（resumeQueue 串行 --resume + 等终端安静）跑完后，再触发协同断点自动恢复
+  useEffect(() => {
+    if (args.autoResumeReady === false) return;
+    const ids = deferredAutoIdsRef.current;
+    if (ids.length === 0) return;
+    deferredAutoIdsRef.current = [];
+    for (const id of ids) {
+      const cur = runner.getRun(id);
+      if (!cur || cur.stage !== "paused_budget") continue;
+      runner.resumeRun(id, { auto: true });
+    }
+  }, [args.autoResumeReady, runner]);
 
   const openConfirm = (prompt = "", projectIdHint?: string | null) => {
     setConfirmPrefill({ prompt, projectIdHint: projectIdHint ?? null });

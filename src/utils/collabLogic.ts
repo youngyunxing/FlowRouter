@@ -508,6 +508,17 @@ export function recoverInterruptedRun(run: CollabRunRecord, nowMs: number): Coll
   };
 }
 
+/** 页面启动时哪些 run 需要自动断点恢复（活跃阶段或已被暂停、但非用户手动暂停）。 */
+export function collectAutoResumeRunIds(records: ReadonlyArray<Pick<CollabRunRecord, "runId" | "stage" | "budgetPauseReason">>): string[] {
+  const ids: string[] = [];
+  for (const r of records) {
+    if (r.stage === "cancelled" || r.stage === "done") continue;
+    if (r.stage === "paused_budget" && isUserManualPause(r.budgetPauseReason)) continue;
+    if (isCollabActiveStage(r.stage) || r.stage === "paused_budget") ids.push(r.runId);
+  }
+  return ids;
+}
+
 /** 给定断点 stage 与当前 run 上下文，计算恢复后下一步进入的合法阶段。 */
 export function resolveResumeStage(run: CollabRunRecord): CollabActiveStage {
   const ps = run.pausedFromStage;
@@ -1036,4 +1047,46 @@ export function buildAutoContinuePromptForWorker(
   if (rawScope) extra += `\n职责范围：${rawScope}`;
   if (recentSteers) extra += `\n最近收到的调整要求（若仍适用请继续遵循）：\n${recentSteers}`;
   return base + extra;
+}
+
+
+/** 假 running 判定阈值：会话 JSONL 超过 8 分钟无任何落盘/mtime 变化却标为 running，说明卡在 API 报错/假忙而非正在输出代码 */
+export const STALLED_RUNNING_NO_OUTPUT_MS = 8 * 60 * 1000;
+
+/**
+ * 解析明确的模型切换意图（同时兼容用户口语「切换到 Deepseek。然后继续」与总控改写后队列里的
+ * 「请先将当前执行模型切换为 DeepSeek…」/「停用 Kimi，后续推理改用 DeepSeek」）。
+ * 注意优先检查 DeepSeek：当一句话里同时出现「停用 Kimi + 改用 DeepSeek」时目标是 DeepSeek 而不是 Kimi。
+ * 单纯询问（如「deepseek 额度够吗」）不含切换动词时返回 null，不误触发模型重启。
+ */
+export function parseModelSwitchIntent(text: string): { targetModelKey: string } | null {
+  const t = (text || "").replace(/\s+/g, " ").trim();
+  if (!t) return null;
+  const verb = /切换|切到|切至|改用|换成|替换为|换用|switch\s+to/i;
+  if (/deep\s*seek/i.test(t) && verb.test(t)) return { targetModelKey: "deepseek" };
+  if (/kimi/i.test(t) && verb.test(t)) {
+    // 「停用 Kimi，后续推理用 X」且未指名 DeepSeek 时不误判为切回 Kimi
+    if (/停用\s*Kimi/i.test(t) && !/切换[^。]{0,10}Kimi/i.test(t)) return null;
+    return { targetModelKey: "kimi" };
+  }
+  return null;
+}
+
+/** 根据目标关键字从 models_get_state 的 profiles 中解析真实基础 modelId（去掉 [1m] 后缀，供 task.modelId 使用） */
+export function pickProfileModelIdForKey(
+  profiles: ReadonlyArray<{ id: string; label?: string; provider?: string }>,
+  key: string,
+  preferredIds?: ReadonlyArray<string | undefined | null>,
+): string | null {
+  const k = key.trim().toLowerCase();
+  if (!k) return null;
+  const matches = profiles.filter((p) => {
+    const hay = `${p.id ?? ""} ${p.label ?? ""} ${p.provider ?? ""}`.toLowerCase();
+    return hay.includes(k);
+  });
+  const prefs = (preferredIds ?? []).map((x) => (x ?? "").replace(/\[1m\]$/i, "").trim()).filter(Boolean);
+  const matched =
+    (prefs.length > 0 ? matches.find((p) => prefs.includes(p.id.replace(/\[1m\]$/i, ""))) : undefined) ?? matches[0];
+  if (!matched?.id) return null;
+  return matched.id.replace(/\[1m\]$/i, "");
 }

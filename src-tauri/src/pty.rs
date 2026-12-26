@@ -470,6 +470,8 @@ fn setup_nezha_env(cmd: &mut CommandBuilder, task_id: &str, agent: &str) {
 }
 
 /// 将 PTY master/writer/child 注册到 TaskManager 的三个 HashMap 中。
+type SharedChild = Arc<std::sync::Mutex<Box<dyn portable_pty::Child + Send + Sync>>>;
+
 fn register_pty_handles(
     task_manager: &TaskManager,
     id: &str,
@@ -477,7 +479,18 @@ fn register_pty_handles(
     writer: Box<dyn Write + Send>,
     child: Box<dyn portable_pty::Child + Send + Sync>,
     size: PtySize,
-) -> Result<(), String> {
+) -> Result<SharedChild, String> {
+    // 同一任务重复 run/resume/fork 时，先把旧 PTY 句柄摘下并显式 kill 旧子进程：
+    // 否则旧 claude 进程（例如卡在 429 报错界面）会变成孤儿继续挂在后台（实测同任务叠了两个进程）。
+    let old_child = task_manager.child_handles.lock().remove(id);
+    task_manager.pty_masters.lock().remove(id);
+    task_manager.pty_writers.lock().remove(id);
+    if let Some(old) = old_child {
+        let _ = old.lock().unwrap().kill();
+    }
+    task_manager.cancelled_tasks.lock().remove(id);
+
+    let child_arc: SharedChild = Arc::new(std::sync::Mutex::new(child));
     task_manager
         .pty_masters
         .lock()
@@ -489,12 +502,12 @@ fn register_pty_handles(
     task_manager
         .child_handles
         .lock()
-        .insert(id.to_string(), Arc::new(std::sync::Mutex::new(child)));
+        .insert(id.to_string(), child_arc.clone());
     task_manager
         .pty_sizes
         .lock()
         .insert(id.to_string(), (size.cols, size.rows));
-    Ok(())
+    Ok(child_arc)
 }
 
 #[derive(Clone, Copy)]
@@ -687,19 +700,21 @@ fn spawn_pty_reader(
 }
 
 /// 在后台线程中轮询子进程退出状态，退出后调用 finalize_task_exit。
-fn spawn_exit_monitor(app: AppHandle, task_id: String, project_path: String) {
+fn spawn_exit_monitor(app: AppHandle, task_id: String, project_path: String, child_arc: SharedChild) {
     tokio::task::spawn_blocking(move || loop {
-        let exit_status = {
-            let tm = app.state::<TaskManager>();
-            let child_arc = tm.child_handles.lock().get(&task_id).cloned();
-            if let Some(arc) = child_arc {
-                arc.lock().unwrap().try_wait().ok().flatten()
-            } else {
-                return;
-            }
-        };
+        // 只盯本次启动的这个子进程 Arc，绝不每轮重新按 task_id 查表：
+        // 否则旧 monitor 会改盯新进程，在新进程退出时重复 finalize 并误清新会话句柄/会话映射。
+        let exit_status = { child_arc.lock().unwrap().try_wait().ok().flatten() };
 
         if let Some(status) = exit_status {
+            let still_current = {
+                let tm = app.state::<TaskManager>();
+                let cur = tm.child_handles.lock().get(&task_id).cloned();
+                cur.as_ref().map(|c| Arc::ptr_eq(c, &child_arc)).unwrap_or(false)
+            };
+            if !still_current {
+                return;
+            }
             let exit_ok = status.success();
             let exit_code = if exit_ok {
                 None
@@ -708,6 +723,15 @@ fn spawn_exit_monitor(app: AppHandle, task_id: String, project_path: String) {
             };
             // 等待会话注册完成
             wait_for_session(&app, &task_id);
+            // 等待会话期间若已被新启动替换，同样放弃收尾，避免误删新会话
+            let still_current_after_wait = {
+                let tm = app.state::<TaskManager>();
+                let cur = tm.child_handles.lock().get(&task_id).cloned();
+                cur.as_ref().map(|c| Arc::ptr_eq(c, &child_arc)).unwrap_or(false)
+            };
+            if !still_current_after_wait {
+                return;
+            }
             finalize_task_exit(&app, &task_id, &project_path, exit_ok, exit_code);
             return;
         }
@@ -1352,7 +1376,7 @@ pub async fn run_task(
     drop(pair.slave);
     let reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
     let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
-    register_pty_handles(&task_manager, &task_id, pair.master, writer, child, size)?;
+    let child_arc = register_pty_handles(&task_manager, &task_id, pair.master, writer, child, size)?;
 
     crate::event_watcher::note_status(&task_id, "idle");
     let _ = app.emit(
@@ -1418,7 +1442,7 @@ pub async fn run_task(
         telemetry_project_id_val.as_deref(),
         model_id.as_deref(),
     );
-    spawn_exit_monitor(app, task_id, project_path);
+    spawn_exit_monitor(app, task_id, project_path, child_arc);
 
     Ok(())
 }
@@ -1648,7 +1672,7 @@ pub async fn resume_task(
     drop(pair.slave);
     let reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
     let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
-    register_pty_handles(&task_manager, &task_id, pair.master, writer, child, size)?;
+    let child_arc = register_pty_handles(&task_manager, &task_id, pair.master, writer, child, size)?;
 
     crate::event_watcher::note_status(&task_id, "idle");
     let _ = app.emit(
@@ -1703,7 +1727,7 @@ pub async fn resume_task(
         telemetry_project_id_val.as_deref(),
         model_id.as_deref(),
     );
-    spawn_exit_monitor(app, task_id, project_path);
+    spawn_exit_monitor(app, task_id, project_path, child_arc);
 
     Ok(())
 }
@@ -1771,7 +1795,7 @@ pub async fn fork_task(
         child,
         use_hooks,
     } = spawned;
-    register_pty_handles(&task_manager, &task_id, master, writer, child, size)?;
+    let child_arc = register_pty_handles(&task_manager, &task_id, master, writer, child, size)?;
 
     crate::event_watcher::note_status(&task_id, "idle");
     let _ = app.emit(
@@ -1832,7 +1856,7 @@ pub async fn fork_task(
         telemetry_project_id_val.as_deref(),
         model_id.as_deref(),
     );
-    spawn_exit_monitor(app, task_id, project_path);
+    spawn_exit_monitor(app, task_id, project_path, child_arc);
 
     Ok(())
 }
@@ -2269,5 +2293,92 @@ mod capability_pty_args_tests {
 
         // 全部为空 → 返回空 vec 不改变原行为
         assert!(build_capability_cli_args(&CapabilityPtySelection::default(), Some("/x"), true).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod pty_reregister_tests {
+    use super::*;
+    use std::collections::{HashMap, HashSet};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Debug)]
+    struct MockChild {
+        killed: Arc<AtomicBool>,
+    }
+
+    impl portable_pty::ChildKiller for MockChild {
+        fn kill(&mut self) -> std::io::Result<()> {
+            self.killed.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn clone_killer(&self) -> Box<dyn portable_pty::ChildKiller + Send + Sync> {
+            Box::new(MockChild { killed: self.killed.clone() })
+        }
+    }
+
+    impl portable_pty::Child for MockChild {
+        fn try_wait(&mut self) -> std::io::Result<Option<portable_pty::ExitStatus>> {
+            Ok(None)
+        }
+
+        fn wait(&mut self) -> std::io::Result<portable_pty::ExitStatus> {
+            unimplemented!()
+        }
+
+        fn process_id(&self) -> Option<u32> {
+            None
+        }
+    }
+
+    #[test]
+    fn reregister_same_task_kills_old_child_clears_stale_cancel_and_replaces_arc() {
+        let tm = TaskManager {
+            pty_masters: parking_lot::Mutex::new(HashMap::new()),
+            pty_writers: parking_lot::Mutex::new(HashMap::new()),
+            pty_sizes: parking_lot::Mutex::new(HashMap::new()),
+            child_handles: parking_lot::Mutex::new(HashMap::new()),
+            cancelled_tasks: parking_lot::Mutex::new(HashSet::new()),
+            claude_sessions: parking_lot::Mutex::new(HashMap::new()),
+            claimed_session_paths: parking_lot::Mutex::new(HashSet::new()),
+        };
+        let size = PtySize { rows: 24, cols: 80, pixel_width: 0, pixel_height: 0 };
+        let pair1 = native_pty_system().openpty(size).unwrap();
+        let writer1 = pair1.master.take_writer().unwrap();
+        let killed1 = Arc::new(AtomicBool::new(false));
+        let arc1 = register_pty_handles(
+            &tm,
+            "task_x",
+            pair1.master,
+            writer1,
+            Box::new(MockChild { killed: killed1.clone() }),
+            size,
+        )
+        .unwrap();
+        assert!(!killed1.load(Ordering::SeqCst));
+        // 模拟先前 cancel 留下的标记：重新注册时必须清掉，防新会话被旧取消标记毒化
+        tm.cancelled_tasks.lock().insert("task_x".to_string());
+
+        let pair2 = native_pty_system().openpty(size).unwrap();
+        let writer2 = pair2.master.take_writer().unwrap();
+        let killed2 = Arc::new(AtomicBool::new(false));
+        let arc2 = register_pty_handles(
+            &tm,
+            "task_x",
+            pair2.master,
+            writer2,
+            Box::new(MockChild { killed: killed2.clone() }),
+            size,
+        )
+        .unwrap();
+
+        assert!(killed1.load(Ordering::SeqCst), "重复 resume/run 必须先 kill 旧子进程，防双开");
+        assert!(!killed2.load(Ordering::SeqCst), "新子进程不能被误杀");
+        assert!(!tm.cancelled_tasks.lock().contains("task_x"));
+        assert_eq!(tm.child_handles.lock().len(), 1);
+        assert!(!Arc::ptr_eq(&arc1, &arc2), "旧退出监视器手里的 Arc 必须与新 Arc 不等，从而被 ptr_eq 护栏拦截");
+        let map_arc = tm.child_handles.lock().get("task_x").cloned().unwrap();
+        assert!(Arc::ptr_eq(&map_arc, &arc2));
     }
 }
