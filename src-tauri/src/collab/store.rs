@@ -95,6 +95,7 @@ mod tests {
             pending_steers: vec![],
             worker_assignments: vec![],
             active_target_task_ids: vec![],
+            spin_guard_grace_remaining: 0,
         };
         save_run_in(&dir, &r).unwrap();
         r.updated_at = 500;

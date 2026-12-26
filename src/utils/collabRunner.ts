@@ -20,6 +20,7 @@ import {
   recoverInterruptedRun,
   resolveParallelAllowedJs,
   resolveResumeStage,
+  shouldResumeReviewIntoFixing,
   collectAutoResumeRunIds,
   sanitizeRunLimitsJs,
   STALL_NO_PROGRESS_MS,
@@ -382,8 +383,12 @@ export class CollabRunner {
 
     // 预算不限：不再因预算调 limits；仅把旧记录过小的 maxFixRounds（1/2）抬到至少 10 支持自动持续修复
     const limits = sanitizeRunLimitsJs({ ...cur.limits, maxFixRounds: Math.max(cur.limits.maxFixRounds, 10) });
+    // 人工确认继续：若停在 review 暂停且最近一条审查意见尚未派给子 Agent 修过，直接进入 fixing 派修复，不再原地重审同一份代码
+    const resumeToFixing = !opts?.skipPlanner && shouldResumeReviewIntoFixing(cur);
     let nextStage = resolveResumeStage(cur);
+    if (resumeToFixing) nextStage = "fixing";
     if (opts?.skipPlanner && !cur.plan) nextStage = "executing";
+    const nextGrace = opts?.auto ? (cur.spinGuardGraceRemaining ?? 0) : Math.max(cur.spinGuardGraceRemaining ?? 0, 2);
 
     this.patch(
       runId,
@@ -392,16 +397,19 @@ export class CollabRunner {
         ...r,
         limits,
         stage: nextStage,
+        spinGuardGraceRemaining: nextGrace,
         budgetWindowStartedAt: r.budgetWindowStartedAt || r.startedAt,
         budgetPauseReason: null,
         pausedFromStage: null,
         error: null,
         statusNote: opts?.skipPlanner
           ? "跳过 Planner，直接进入 Executor 执行"
-          : opts?.auto
-            ? "已自动从断点恢复（无需确认），持续执行中…"
-            : `从「${cur.pausedFromStage ?? cur.stage}」恢复执行`,
-        executorStartedAt: opts?.auto ? now : r.executorStartedAt,
+          : resumeToFixing
+            ? "已确认继续：正在把最近一轮审查意见直接派给子 Agent 修复（不再原地重审）…"
+            : opts?.auto
+              ? "已自动从断点恢复（无需确认），持续执行中…"
+              : "已确认继续：正在按你的确认恢复编排推进…",
+        executorStartedAt: opts?.auto ? now : nextStage === "executing" ? now : r.executorStartedAt,
         stageStartedAt:
           opts?.auto
             ? now
@@ -410,6 +418,12 @@ export class CollabRunner {
               : now,
       }),
     );
+    if (!opts?.auto) {
+      const msg = resumeToFixing
+        ? `✅ 已收到你的确认，马上继续干：不再拿同一份没改动的代码重复审查，直接把上一轮 Reviewer 提的未通过问题按分工派给子 Agent 去修；修完自动再审（后续 2 轮审查内暂不触发「原地打转」暂停，给修复推进机会）。`
+        : `✅ 已收到你的确认，已从断点恢复继续执行（后续 2 轮审查内暂不触发「原地打转」暂停）。若还有想强调的要求，直接在下面说即可。`;
+      this.appendSteerMessage(runId, "hub", msg);
+    }
     void this.stepRun(runId, ctrl).catch((e) => this.failRun(runId, ctrl, `恢复编排异常：${errText(e)}`));
     return true;
   }
@@ -853,6 +867,7 @@ export class CollabRunner {
         this.patch(runId, ctrl, (r) => ({
           ...r,
           stage: "executing",
+          spinGuardGraceRemaining: Math.max(r.spinGuardGraceRemaining ?? 0, 2),
           stageStartedAt: nowMs,
           executorStartedAt: nowMs,
           budgetPauseReason: null,
@@ -927,7 +942,17 @@ export class CollabRunner {
     }
     let rawDecision: { replyToUser: string; actions: Array<{ targetTaskId: string; instruction: string; urgency: string }> } | null = null;
     let lastDecideErr = "";
+    const prevStatusNote = curFresh.statusNote;
+    const steerThinkStart = this.clock.now();
     for (let attempt = 1; attempt <= 2; attempt++) {
+      // 仅内存实时更新状态文案（不改 updatedAt、不触发落盘与侧边栏重排），让用户在顶部就能看到总控正在分析/重试，而不是旧的「需要你确认」
+      this.patchLive(runId, null, (r) => ({
+        ...r,
+        statusNote:
+          attempt === 1
+            ? "总控正在理解你的话并安排子 Agent（思考分析中，马上回复）…"
+            : "总控第一次分析未成功，正在自动重试第二次（完成后直接下发并在这里汇报）…",
+      }));
       try {
         rawDecision = await decideFn({
           runId,
@@ -941,11 +966,12 @@ export class CollabRunner {
         });
         break;
       } catch (e) {
-        lastDecideErr = errText(e).slice(0, 120);
+        lastDecideErr = `${errText(e).slice(0, 90)}（本次耗时 ${Math.round((this.clock.now() - steerThinkStart) / 1000)} 秒）`;
       }
     }
     if (!rawDecision) {
-      const msg = `总控意图分析连续 2 次超时或失败（${lastDecideErr}），本次没有给任何子 Agent 写入指令，请稍后重发这句话。`;
+      this.patchLive(runId, null, (r) => ({ ...r, statusNote: prevStatusNote }));
+      const msg = `总控意图分析连续 2 次超时或失败（${lastDecideErr}），本次没有给任何子 Agent 写入指令，请稍后重发这句话（或直接说「切换到 DeepSeek 继续」）。`;
       this.appendSteerMessage(runId, "hub", msg);
       return { ok: false, error: msg, replyText: msg };
     }
@@ -957,6 +983,7 @@ export class CollabRunner {
     const actions = sanitizeSteerActionsJs(rawDecision.actions, latestAllowed);
 
     if (actions.length === 0) {
+      this.patchLive(runId, null, (r) => ({ ...r, statusNote: prevStatusNote }));
       const reply = rawDecision.replyToUser?.trim() || "这是咨询类问题，未给子 Agent 下发新指令。";
       this.appendSteerMessage(runId, "hub", reply);
       return { ok: true, replyText: reply };
@@ -1006,6 +1033,7 @@ export class CollabRunner {
     this.patch(runId, ctrl, (r) => ({
       ...r,
       stage: "executing",
+      spinGuardGraceRemaining: Math.max(r.spinGuardGraceRemaining ?? 0, 2),
       stageStartedAt: now,
       executorStartedAt: now,
       budgetPauseReason: null,
@@ -1850,7 +1878,8 @@ export class CollabRunner {
         const spinningSameFindings =
           !normalized.effectivePass && lastTwo.length === 2 && lastTwo.every((prev) => !prev.effectivePass && reviewFindingsFingerprint(prev) === fp);
         const spinCluster = detectPersistentReviewSpin(lastTwo, normalized);
-        if (spinningSameFindings || spinCluster.spinning) {
+        const graceLeft = curSnapshot.spinGuardGraceRemaining ?? 0;
+        if ((spinningSameFindings || spinCluster.spinning) && graceLeft <= 0) {
           this.patch(runId, ctrl, (cur) => ({ ...withReview(cur) }));
           const reason = spinningSameFindings
             ? `已自动迭代修复 ${curSnapshot.fixRoundsCompleted} 轮，但 Reviewer 指出的 ${normalized.findings.length} 条问题连续 3 次审查完全未改善（疑似原地打转）。请给一句新方向或口径取舍（直接在下方说思路即可自动接着跑，或点「确认后继续尝试」）`
@@ -1861,6 +1890,7 @@ export class CollabRunner {
 
         this.patch(runId, ctrl, (cur) => ({
           ...withReview(cur),
+          spinGuardGraceRemaining: graceLeft > 0 ? graceLeft - 1 : 0,
           stage: "fixing",
           stageStartedAt: this.clock.now(),
           statusNote: decision.note,
@@ -1873,8 +1903,15 @@ export class CollabRunner {
         this.appendSteerMessage(
           runId,
           "hub",
-          `🔍 第 ${curSnapshot.reviews.length} 轮独立审查结果：暂未通过（${highMedCount} 条高/中优先级问题，共 ${normalized.findings.length} 条 findings）。${topIssues ? `\n主要问题：\n${topIssues}${normalized.findings.length > 3 ? "\n• …（其余问题详情在下方审查记录中）" : ""}` : ""}\n我已自动整理修复意见下发给执行子 Agent 继续下一轮修复，修完再审，无需你操作。`,
+          `🔍 第 ${normalized.round || curSnapshot.reviews.length + 1} 轮独立审查结果：暂未通过（${highMedCount} 条高/中优先级问题，共 ${normalized.findings.length} 条 findings）。${topIssues ? `\n主要问题：\n${topIssues}${normalized.findings.length > 3 ? "\n• …（其余问题详情在下方审查记录中）" : ""}` : ""}\n我已自动整理修复意见下发给执行子 Agent 继续下一轮修复，修完再审，无需你操作。`,
         );
+        if ((spinningSameFindings || spinCluster.spinning) && graceLeft > 0) {
+          this.appendSteerMessage(
+            runId,
+            "hub",
+            `🛡️ 按你确认继续的宽限保护（剩余宽限 ${graceLeft} 轮）：本轮与近期卡点仍有同名文件/标识符重合，但我不打断去问你，直接把这轮意见派给子 Agent 继续修代码，修好再审。`,
+          );
+        }
         return this.stepRun(runId, ctrl);
       }
 

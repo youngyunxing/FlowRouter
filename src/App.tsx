@@ -2350,9 +2350,7 @@ function App() {
           navigateToDispatchTask(pid, tid);
         }}
         onCancel={collab.cancelRun}
-        onResume={(id, opts) => {
-          collab.resumeRun(id, opts);
-        }}
+        onResume={(id, opts) => collab.resumeRun(id, opts)}
         onFinishNow={collab.finishRunNow}
         onSubmitFollowUp={collab.submitFollowUp}
         onSteer={collab.steerFromUser}

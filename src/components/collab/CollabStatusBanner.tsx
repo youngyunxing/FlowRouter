@@ -54,7 +54,7 @@ export function CollabStatusBanner({
   onClose: () => void;
   onJumpTask: (projectId: string, taskId: string) => void;
   onCancel: (runId: string) => void;
-  onResume: (runId: string, opts?: { skipPlanner?: boolean }) => void;
+  onResume: (runId: string, opts?: { skipPlanner?: boolean }) => boolean | void | Promise<boolean | void>;
   onFinishNow: (runId: string) => void;
   onSubmitFollowUp?: (runId: string, instruction: string) => Promise<{ ok: boolean; error?: string }>;
   onSteer?: (runId: string, instruction: string) => Promise<{ ok: boolean; error?: string; replyText?: string }>;
@@ -76,6 +76,7 @@ export function CollabStatusBanner({
   const [followupDraft, setFollowupDraft] = useState("");
   const [followupBusy, setFollowupBusy] = useState(false);
   const [followupError, setFollowupError] = useState<string | null>(null);
+  const [resumeBusy, setResumeBusy] = useState(false);
   const steerInputRef = useRef<HTMLTextAreaElement>(null);
   const steerThreadRef = useRef<HTMLDivElement>(null);
   const runIdKey = run?.runId ?? null;
@@ -134,6 +135,7 @@ export function CollabStatusBanner({
     setFollowupDraft("");
     setFollowupBusy(false);
     setFollowupError(null);
+    setResumeBusy(false);
     setShowManualControls(false);
   }, [runIdKey]);
 
@@ -179,6 +181,7 @@ export function CollabStatusBanner({
     setFollowupError(null);
     // 发送即清空输入框（不阻塞在总控/模型回复上）；失败且用户未输入新内容时再退回草稿
     setFollowupDraft("");
+    scrollThreadToBottomNow();
     try {
       const res = await onSubmitFollowUp(run.runId, text);
       if (!res.ok) {
@@ -200,6 +203,8 @@ export function CollabStatusBanner({
     setFollowupError(null);
     // 发送瞬间立即清空输入框：总控裁决/下发在后台跑（你的话即时进入对话流与「总控分析中」气泡），失败再退回草稿
     setFollowupDraft("");
+    // 用户自己刚发了话：无条件滚到底部，确保即使刚才在翻历史也能看到自己的气泡与思考气泡
+    scrollThreadToBottomNow();
     try {
       const res = await onSteer(run.runId, text);
       if (!res.ok) {
@@ -222,14 +227,50 @@ export function CollabStatusBanner({
   };
 
   // ── 主区域「会话」专属精致会话视图（独立于普通内嵌卡片渲染，不显示下拉/手动三按钮/冗长折叠块） ──
+  const handleResumeClick = (opts?: { skipPlanner?: boolean }) => {
+    if (resumeBusy) return;
+    setResumeBusy(true);
+    setFollowupError(null);
+    const finish = (ok?: boolean) => {
+      setResumeBusy(false);
+      if (ok === false) {
+        setFollowupError("当前协同暂时没能从该状态恢复（可能已在推进中或已结束）；可直接在下方发一句你的要求，或刷新后重试。");
+      }
+    };
+    try {
+      scrollThreadToBottomNow();
+      const ret = opts ? onResume(run.runId, opts) : onResume(run.runId);
+      if (ret && typeof (ret as Promise<boolean | void>).then === "function") {
+        void (ret as Promise<boolean | void>).then(
+          (v) => finish(typeof v === "boolean" ? v : undefined),
+          (e: unknown) => {
+            setResumeBusy(false);
+            setFollowupError(e instanceof Error ? e.message : String(e));
+          },
+        );
+      } else {
+        finish(typeof ret === "boolean" ? ret : undefined);
+      }
+    } catch (e) {
+      setResumeBusy(false);
+      setFollowupError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
   if (sessionView) {
     const messages = run.steerMessages ?? [];
-    const statusText = run.error
-      ? `错误：${run.error}`
-      : run.budgetPauseReason
-        ? run.budgetPauseReason
-        : run.statusNote;
-    const statusTone = run.error
+    const statusText = resumeBusy
+      ? "正在恢复协同并下发任务（请稍候，已自动给后续审查 2 轮修复推进机会）…"
+      : followupBusy
+        ? "总控正在理解你的话并安排子 Agent…"
+        : run.error
+          ? `错误：${run.error}`
+          : run.budgetPauseReason
+            ? run.budgetPauseReason
+            : run.statusNote;
+    const statusTone = resumeBusy || followupBusy
+      ? "accent"
+      : run.error
       ? "danger"
       : needsHumanConfirm || questionWaitPaused
         ? "warn"
@@ -351,14 +392,15 @@ export function CollabStatusBanner({
               <button
                 type="button"
                 className="au-btn au-btn-primary"
-                onClick={() => onResume(run.runId)}
+                disabled={resumeBusy}
+                onClick={() => handleResumeClick()}
                 data-testid="collab-resume-btn"
               >
-                {resumeLabel}
+                {resumeBusy ? "恢复中…" : resumeLabel}
               </button>
             )}
             {canSkipPlanner && (
-              <button type="button" className="au-btn" onClick={() => onResume(run.runId, { skipPlanner: true })}>
+              <button type="button" className="au-btn" disabled={resumeBusy} onClick={() => handleResumeClick({ skipPlanner: true })}>
                 跳过 Planner 直接执行
               </button>
             )}
@@ -645,12 +687,12 @@ export function CollabStatusBanner({
       {(showResumeBtn || canSkipPlanner) && (
         <div className="au-chips" data-testid="collab-banner-actions">
           {showResumeBtn && (
-            <button type="button" className="au-btn au-btn-primary" onClick={() => onResume(run.runId)} data-testid="collab-resume-btn">
-              {resumeLabel}
+            <button type="button" className="au-btn au-btn-primary" disabled={resumeBusy} onClick={() => handleResumeClick()} data-testid="collab-resume-btn">
+              {resumeBusy ? "恢复中…" : resumeLabel}
             </button>
           )}
           {canSkipPlanner && (
-            <button type="button" className="au-btn" onClick={() => onResume(run.runId, { skipPlanner: true })}>
+            <button type="button" className="au-btn" disabled={resumeBusy} onClick={() => handleResumeClick({ skipPlanner: true })}>
               跳过 Planner 直接执行
             </button>
           )}

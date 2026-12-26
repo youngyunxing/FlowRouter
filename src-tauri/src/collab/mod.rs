@@ -151,6 +151,8 @@ pub struct CollabRunRecord {
     pub worker_assignments: Vec<CollabWorkerAssignment>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub active_target_task_ids: Vec<String>,
+    #[serde(default)]
+    pub spin_guard_grace_remaining: u32,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -1204,6 +1206,17 @@ fn build_steer_prompt(input: &CollabSteerInput) -> String {
     )
 }
 
+/// 总控意图裁决单次超时（秒）：走 fast 档（DeepSeek）后正常几秒~二十秒返回；90s 封顶避免一次卡满 3 分钟，配合前端最多 2 次尝试。
+pub(crate) const STEER_DECIDE_TIMEOUT_SECS: u64 = 90;
+
+/// 总控「理解并分拣用户指令」选模：走 router（fast 档）而不是 planner（deep 档），避免每句话都在慢的 deep 模型上等一两分钟。
+pub(crate) fn resolve_steer_decide_profile(
+    policy: &crate::model_provider::ModelPolicy,
+    profiles: &[crate::model_provider::ModelProfile],
+) -> Option<crate::model_provider::ModelProfile> {
+    resolve_profile_for_role(policy, "router", profiles, None)
+}
+
 #[tauri::command]
 pub async fn collab_steer_decide(run_id: String, input: CollabSteerInput) -> Result<CollabSteerDecision, String> {
     validate_id_component(&run_id)?;
@@ -1219,12 +1232,12 @@ pub async fn collab_steer_decide(run_id: String, input: CollabSteerInput) -> Res
 
     let (model_arg, model_base_id) = tokio::task::spawn_blocking(|| {
         let f = crate::model_provider::load_models_internal();
-        if let Some(p) = resolve_profile_for_role(&f.policy, "planner", &f.profiles, None) {
+        if let Some(p) = resolve_steer_decide_profile(&f.policy, &f.profiles) {
             let cli = model_cli_arg(&p);
             let base = p.id.clone();
             (cli, Some(base))
         } else {
-            (crate::model_provider::cli_arg_for_model_id(&f.policy.tiers.deep, &f.profiles), Some("deep".to_string()))
+            (crate::model_provider::cli_arg_for_model_id(&f.policy.tiers.fast, &f.profiles), Some(f.policy.tiers.fast.clone()))
         }
     })
     .await
@@ -1236,7 +1249,7 @@ pub async fn collab_steer_decide(run_id: String, input: CollabSteerInput) -> Res
         None,
         None,
         "collab",
-        json!({ "reason": "job", "role": "planner", "modelId": model_base_id, "modelTier": "deep", "jobKind": "collab_steer" }),
+        json!({ "reason": "job", "role": "router", "modelId": model_base_id, "modelTier": "fast", "jobKind": "collab_steer" }),
     );
 
     let prompt = build_steer_prompt(&input);
@@ -1245,7 +1258,7 @@ pub async fn collab_steer_decide(run_id: String, input: CollabSteerInput) -> Res
         project_path: root_canon.to_string_lossy().into_owned(),
         prompt,
         model: model_arg,
-        timeout: Duration::from_secs(180),
+        timeout: Duration::from_secs(STEER_DECIDE_TIMEOUT_SECS),
         json_schema: Some(steer_schema()),
         output_json: true,
         max_budget_usd: Some(1.0),
@@ -1659,6 +1672,7 @@ pub(crate) fn sanitize_run_for_save(mut run: CollabRunRecord) -> Result<CollabRu
         }
     }
     run.active_target_task_ids.truncate(16);
+    run.spin_guard_grace_remaining = run.spin_guard_grace_remaining.min(10);
     Ok(run)
 }
 
@@ -1881,6 +1895,7 @@ mod tests {
             pending_steers: vec![],
             worker_assignments: vec![],
             active_target_task_ids: vec![],
+            spin_guard_grace_remaining: 0,
         };
         let clean = sanitize_run_for_save(r.clone()).unwrap();
         assert!(clean.parallel_workers, "difficulty 4 parallel_workers allowed by system rule on save");
@@ -2191,6 +2206,7 @@ mod steer_tests {
                     .collect(),
             }],
             active_target_task_ids: vec!["t1".into()],
+            spin_guard_grace_remaining: 15,
         };
         let clean = sanitize_run_for_save(r.clone()).unwrap();
         assert_eq!(clean.worker_assignments.len(), 1);
@@ -2198,10 +2214,12 @@ mod steer_tests {
         assert_eq!(clean.worker_assignments[0].history[0].id, "h10");
         assert_eq!(clean.worker_assignments[0].history[0].instruction.chars().count(), 1200);
         assert_eq!(clean.active_target_task_ids, vec!["t1".to_string()]);
+        assert_eq!(clean.spin_guard_grace_remaining, 10, "宽限轮数上限截断到 10");
         // serde camelCase roundtrip 与 TS 字段名对齐
         let js = serde_json::to_value(&clean).unwrap();
         assert!(js.get("workerAssignments").is_some());
         assert!(js.get("activeTargetTaskIds").is_some());
+        assert_eq!(js["spinGuardGraceRemaining"], 10);
         assert_eq!(js["workerAssignments"][0]["taskId"], "t1");
         assert_eq!(js["workerAssignments"][0]["scopePrompt"], "做卡片");
         let back: CollabRunRecord = serde_json::from_value(js).unwrap();
@@ -2217,6 +2235,32 @@ mod steer_tests {
         assert!(legacy.active_target_task_ids.is_empty());
     }
 
+
+    #[test]
+    fn steer_decide_uses_router_fast_tier_not_slow_deep_planner() {
+        assert!(STEER_DECIDE_TIMEOUT_SECS <= 90, "总控裁决单次超时不应超过 90 秒");
+        let mk = |id: &str, provider: &str| crate::model_provider::ModelProfile {
+            id: id.to_string(),
+            label: id.to_string(),
+            provider: provider.to_string(),
+            one_m: true,
+            context_window: None,
+            supports_tools: Some(true),
+            supports_vision: None,
+            cost_tier: None,
+            source: "test".to_string(),
+            verified_at: None,
+            last_probe_error: None,
+        };
+        let profiles = vec![mk("ccs-claude-kimi--k3.2-flash", "kimi"), mk("ccs-claude-ollama--deepseek-v4.1-flash", "ollama")];
+        let mut policy = crate::model_provider::ModelPolicy::default();
+        policy.tiers.fast = "ccs-claude-ollama--deepseek-v4.1-flash".to_string();
+        policy.tiers.deep = "ccs-claude-kimi--k3.2-flash".to_string();
+        policy.roles.router = Some("fast".to_string());
+        policy.roles.planner = Some("deep".to_string());
+        let chosen = resolve_steer_decide_profile(&policy, &profiles).expect("应有可用模型");
+        assert_eq!(chosen.id, "ccs-claude-ollama--deepseek-v4.1-flash", "总控意图裁决应走 DeepSeek fast 档而非 Kimi deep 档");
+    }
 
     #[test]
     fn reviewer_diff_budgets_reserve_worktree_quota_away_from_main_dirty_noise() {

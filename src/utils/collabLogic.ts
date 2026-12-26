@@ -519,6 +519,27 @@ export function collectAutoResumeRunIds(records: ReadonlyArray<Pick<CollabRunRec
   return ids;
 }
 
+/**
+ * 人工点「确认后继续尝试」从 review 暂停恢复时，是否应直接进入 fixing 派发修复而不是重审同一份代码：
+ * 当上一次 pause 发生在 reviewing（如防打转拦停或人工暂停），且最新一条 review 未通过、有 high/medium 意见，
+ * 且本轮 reviewing 开始后（stageStartedAt 之后）尚未向任何 worker 下发过成功 fix 记录 → 直接修这一轮，别再空审。
+ */
+export function shouldResumeReviewIntoFixing(run: CollabRunRecord): boolean {
+  if (run.pausedFromStage !== "reviewing") return false;
+  if (!run.reviews || run.reviews.length === 0) return false;
+  const last = run.reviews[run.reviews.length - 1];
+  if (!last || last.effectivePass) return false;
+  const actionable = last.findings.filter((f) => f.severity === "high" || f.severity === "medium");
+  if (actionable.length === 0) return false;
+  let lastFixAt = 0;
+  for (const wa of run.workerAssignments ?? []) {
+    for (const h of wa.history ?? []) {
+      if (h.kind === "fix" && h.ok && h.createdAt > lastFixAt) lastFixAt = h.createdAt;
+    }
+  }
+  return lastFixAt === 0 || lastFixAt < run.stageStartedAt;
+}
+
 /** 给定断点 stage 与当前 run 上下文，计算恢复后下一步进入的合法阶段。 */
 export function resolveResumeStage(run: CollabRunRecord): CollabActiveStage {
   const ps = run.pausedFromStage;
@@ -586,6 +607,7 @@ export function makeInitialRunRecord(
     steerEpoch: 0,
     steerMessages: [],
     pendingSteers: [],
+    spinGuardGraceRemaining: 0,
   };
 }
 

@@ -1078,6 +1078,8 @@ export interface CollabRunRecord {
   workerAssignments?: CollabWorkerAssignment[];
   /** 当前轮实际收到任务/指令、需要等待完成的目标子 Agent taskId（非空时只等这些；空则默认等全部 worker） */
   activeTargetTaskIds?: string[];
+  /** 人工确认继续/给新口径后剩余的「原地打转」宽限审查轮数（>0 时不判打转暂停并递减，保证先真修代码不秒停） */
+  spinGuardGraceRemaining?: number;
 }
 
 export interface CollabSteerMessage {

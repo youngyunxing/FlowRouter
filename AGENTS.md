@@ -380,6 +380,25 @@ interface Task {
      - `App.tsx` 维护 `startupResumeSettled`（`init()` `finally` 置 true）传给 `useCollabWorkflow({ autoResumeReady })`；`autoResumeReady === false` 时 `runner.hydrate(records, { autoResume: false })` 只恢复落盘状态，待 `autoResumeReady` 变 true 再由专门 `useEffect` 对 `collectAutoResumeRunIds` 中的 `paused_budget` run 调 `resumeRun(id, { auto: true })`（`collectAutoResumeRunIds` 为 `hydrate` 与 Hook 共用纯函数）。
      - `restartTaskWithModel` 同时调用 `markExternalSessionRestart(task.id)`（`src/utils/startupResumeGuard.ts`），`App.tsx` `resumeQueue` 循环内遇到 `shouldSkipStartupResume(task.id)` 直接 `return` 跳过，即使手动指令赶在启动队列前重启也不被覆盖。
 
+### 「确认后继续尝试」按钮与防打转恢复红线 + 总控意图分析走 fast 档（2026-12-27 01:15 用户实证按钮「感觉没用」）
+
+- **线上根因铁证（ML `run_de3b80220ef0rm`）**：20:35:34 第 12 轮 `fix` 下发后，连续跑了第 13、14、15 轮审查（20:56、21:54、22:18 出结果，每次非 pass 都被防打转暂停 `pausedFromStage: "reviewing"`），**三次审查之间没有任何一条 `fix` 台账记录、没有任何指令发给任何子 Agent**（直到 01:04 用户发话才有新指令，中间 22:18→01:03 又空躺 2 小时 45 分）。根因两条叠加：
+  1. 旧 `resumeRun` 直接 `resolveResumeStage(cur)`，对 `pausedFromStage === "reviewing"` 原样恢复成 `"reviewing"` → **不派发最近一轮审查修复意见，直接拿一份没改过的代码重审一遍**；按钮 `onClick` 无任何本地状态、无对话回执，且若用户向上翻历史，智能钉底不滚到底，新审查提示在屏幕外看不见。
+  2. 防打转 `detectPersistentReviewSpin` 只按文件名 basename + 标识符锚点判重——合并后同一批核心文件（`signal_manifest.py`、`verify_signals.py`）的新问题仍含这些文件名，代码一字未改重审必然再报同类锚点 → 审查 2～3 分钟后**原地再次触发同一个防打转暂停**，按钮又原样冒出来，形成「点按钮 → 重审 → 再停回原处」死循环。
+
+- **硬契约（后续改动必守）**：
+  1. **从 `reviewing` 暂停恢复先修不重审**：纯函数 `shouldResumeReviewIntoFixing(run)`（`collabLogic.ts`）：`pausedFromStage === "reviewing"`、最新 `reviews` 非 `effectivePass`、含 high/medium findings，且 `workerAssignments` 中最近一次 `ok` 的 `fix` 台账时间 `< run.stageStartedAt`（或为 0）→ `resumeRun` 的 `nextStage` 改为 `"fixing"`（直接走现有按分工派发最近审查意见逻辑），不再走 `reviewing`。已在本轮 review 后下发过 fix 则不重复派。
+  2. **`spinGuardGraceRemaining` 防打转宽限护栏（TS `CollabRunRecord.spinGuardGraceRemaining?`，Rust `spin_guard_grace_remaining: u32` `#[serde(default)]`，`sanitize_run_for_save` 上限 10）**：
+     - 人工 `resumeRun`（`!opts?.auto`，包括点按钮）与总控恢复执行循环（`ensureExecutingLoopForSteer`、手动切模型分支）写入 `Math.max(cur ?? 0, 2)`；纯 `auto` 断点恢复**只沿用已有宽限、不新增**（宽限只由用户拍板/给口径触发）。
+     - `reviewing` 完成非 `done` 审查时：仅当 `(spinningSameFindings || spinCluster.spinning) && graceLeft <= 0` 才 `pauseForHumanConfirm`；宽限期内（`graceLeft > 0`）不判打转，patch `stage: "fixing"` 时把 `spinGuardGraceRemaining` 递减 1（宽限耗尽自然回到 `0` 并恢复防打转保护），并在宽限压掉打转时写一条 `🛡️` 说明消息告知用户正在继续修而不是忽略问题。
+  3. **按钮/恢复即时可见反馈**：
+     - `resumeRun` 在非 `auto` 成功发起时立刻 `appendSteerMessage` 写 `✅ 已收到你的确认…`（`fixing` 恢复写明「直接把上一轮 Reviewer 未通过问题按分工派给子 Agent 去修」），并清理 `budgetPauseReason`/`pausedFromStage`/`error`。
+     - `App.tsx` `onResume` 必须 `return collab.resumeRun(...)` 返回值（TS 为 `boolean`）；`CollabStatusBanner` `onResume` 类型允许返回 `boolean | void | Promise<boolean | void>`。`handleResumeClick` 用同步优先（同步 `onResume` 立即清 `resumeBusy`）+ Promise `.then/.catch` 处理异步，点击有本地 `resumeBusy` 防连点/按钮文案「恢复中…」，`ret === false` 时写入 `followupError` 显示在 `collab-steer-error`，异常也显示，**绝不静默无反馈**。无 `opts` 调用时必须 `onResume(run.runId)`（不传多余第二参 `undefined`，保持既有测试与回调契约）。
+     - `sessionView` 顶部 `statusText` 优先 `resumeBusy`（「正在恢复协同并下发任务…」）与 `followupBusy`（「总控正在理解你的话并安排子 Agent…」）于 `budgetPauseReason`，避免思考/恢复期间还显示「需要你确认」。
+     - **用户自己点发送（`sendSteer`/`sendFollowup`）或点恢复按钮时，必须调 `scrollThreadToBottomNow()` 无条件滚到底**（智能钉底只约束「后台自动来新汇报」，绝不能让用户看不到自己刚发的气泡和思考气泡）。`doSteerFromUser` 等 `steerDecide` 前后用 `patchLive`（不落盘不改 `updatedAt` 防侧边栏跳动）更新 `statusNote`（第 1 次分析中 / 第 2 次重试中，失败与纯咨询回复恢复 `prevStatusNote`）。
+     - 顺带固定文案 off-by-one：`reviewing` 非通过播报写 `第 ${normalized.round || curSnapshot.reviews.length + 1} 轮独立审查结果`（禁止用 push 前旧长度）。
+  4. **总控意图裁决 `steerDecide` 走 `fast` 档不走 `deep` 档**：`collab_steer_decide` 使用 `resolve_steer_decide_profile`（内部 `resolve_profile_for_role(policy, "router", …)` → `roles.router`/`tiers.fast` = DeepSeek），单次超时 `STEER_DECIDE_TIMEOUT_SECS = 90` 秒（旧版用 `"planner"` → `tiers.deep` = Kimi，单次 63～113s 且 180s 超时导致每句话等 1～2 分钟）。telemetry `model.routed` 的 `role`/`modelTier` 如实写 `"router"`/`"fast"`。
+
 ### 协同总入口「会话」渲染与界面规范（2026-12-26 用户拍板重做美化）
 
 - **用户反馈**：「协同总入口那个会话的渲染总感觉怪怪的，是不是没有渲染正确，是 Markdown 还是什么？协同总入口这个会话界面整体美化一下，让它看起来更舒服、操作更流畅。」
