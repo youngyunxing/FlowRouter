@@ -52,14 +52,12 @@ jobs:
     strategy:
       fail-fast: false
       max-parallel: 1
+      # 后续公开正式版只发 ARM64（Apple Silicon）一个 DMG（2026-12-26 用户拍板），不再构建/上传 x86_64 Intel 包
       matrix:
         include:
           - name: macOS ARM64 (Apple Silicon)
             artifact_name: macos-aarch64
             target: aarch64-apple-darwin
-          - name: macOS x86_64 (Intel)
-            artifact_name: macos-x86_64
-            target: x86_64-apple-darwin
 
     steps:
       - name: Checkout repository

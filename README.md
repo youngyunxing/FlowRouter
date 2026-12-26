@@ -160,16 +160,14 @@ pnpm tauri dev        # 完整桌面开发模式
 - 显示名（`productName`）为 `"飞流"`（Dock/菜单栏显示中文「飞流」，英文品牌名为无空格 `FlowRouter`）；bundle identifier（`com.hanshutx.nezha`）与数据目录 `~/.nezha` 不改。
 - 发版流程（2026-12-26 改造后）：
   1. **同步四处版本号**并跑全量测试（前端 `tsc` / `pnpm lint` / `pnpm test` 与 Rust `RUSTFLAGS="-D warnings" cargo test --all-targets`）；
-  2. **本地审计脚本构建双架构公开包**（推荐快路径，包名统一 `FlowRouter_<版本>_aarch64.dmg` 与 `FlowRouter_<版本>_x64.dmg`，带 `--with-sidecar` 保证 `flow-tool` 随包分发）；
-  3. 创建并推送 annotated tag `v<version>`，用 `gh release create v<version> --title "飞流（FlowRouter）<版本> — …" --notes-file <说明.md> <两个dmg路径>` 发布（标题统一 `飞流（FlowRouter）`、英文品牌无空格）；
+  2. **本地审计脚本构建 ARM64 公开包**（后续公开发版只发 ARM64（Apple Silicon）一个包 `FlowRouter_<版本>_aarch64.dmg`，不再构建/上传 x86_64 Intel 包；带 `--with-sidecar` 保证 `flow-tool` 随包分发）；
+  3. 创建并推送 annotated tag `v<version>`，用 `gh release create v<version> --title "飞流（FlowRouter）<版本> — …" --notes-file <说明.md> <aarch64 dmg路径>` 发布（只上传这一个 ARM64 DMG）（标题统一 `飞流（FlowRouter）`、英文品牌无空格）；
   4. 发布后执行 `gh release download v<version>` **把远端真实附件拉回来复核** SHA-256 与 ad-hoc 签名。
   - 仓库的 `.github/workflows/release-desktop.yml` 已改为**仅 `workflow_dispatch` 手动触发**（推 tag 不会自动触发 CI，避免 CI 与本地上传竞态覆盖远端 Release 资产），需要走 CI 时用 `gh workflow run release-desktop.yml -f tag=v<version>`；CI 同样调用 `scripts/build-adhoc-dmg.sh` 并校验四处版本（含 `Cargo.lock`）一致。**切勿把证书文件或 `FORK-tools/tauri.signing.json` 等含个人证书签名的配置提交进仓库**。
 - **公开 Release 严禁带个人签名信息（红线）**：用本机 `Apple Development` 个人证书签名的安装包包含开发者实名和 Team ID，**只能留在本机自用**（保持完全磁盘访问等 TCC 授权稳定），**绝不传 GitHub**。公开发布包一律为无个人身份的 `ad-hoc` 应用签名 + **未签名的 DMG 镜像**，推荐直接用仓库脚本产出并自检：
   ```bash
   FORBIDDEN_SIGNER_BYTES="你的姓名,你的TeamID" \
     bash scripts/build-adhoc-dmg.sh aarch64-apple-darwin /tmp/release-unsigned --with-sidecar
-  FORBIDDEN_SIGNER_BYTES="你的姓名,你的TeamID" \
-    bash scripts/build-adhoc-dmg.sh x86_64-apple-darwin /tmp/release-unsigned --with-sidecar
   ```
   脚本会强制剥离证书签名并做纯 `ad-hoc` 重签、逐个 Mach-O 校验无 `Authority` 且 `TeamIdentifier=not set`、扫描指定身份字节、校验 `CFBundleExecutable=nezha`，再用 `hdiutil create` 生成不签名的 DMG。上传后建议 `gh release download` 拉回远端文件复核。
 - 持续集成：`checks.yml` 在每次 push / PR 跑前端 ESLint + Vitest + `tsc` 构建、macOS 上的 `cargo test --all-targets`（`-D warnings`）与非阻断的 `cargo audit`。
