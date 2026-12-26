@@ -904,6 +904,7 @@ export function buildParallelWorkerFixPrompt(
   assigned: readonly CollabReviewFinding[],
   totalFindings: number,
   round: number,
+  siblingWorktrees?: ReadonlyArray<{ title: string; worktreePath?: string }>,
 ): string {
   const list = assigned
     .map(
@@ -918,8 +919,102 @@ export function buildParallelWorkerFixPrompt(
     `【你的固定分工】${workerTitle}\n\n` +
     `【总体需求背景】${objective.trim().slice(0, 400)}\n\n` +
     `【分配给你的 Reviewer findings】\n${list || "按审查结论核实并完善你的分工部分"}\n\n` +
-    `请逐条核实并修复真实存在的问题（若某条误报请在最终说明理由），完成后运行与你改动相关的测试验证；改动保留在当前 worktree，不要执行 git push。`
+    `请逐条核实并修复真实存在的问题（若某条误报请在最终说明理由），完成后运行与你改动相关的测试验证；改动保留在当前 worktree，不要执行 git push。\n` +
+    `【项目规则优先级】若某条 Reviewer 意见与项目 CLAUDE.md 中用户已明确拍板的规则冲突（例如项目规则已明确指定截图来源），**以用户项目规则为准**、不要违背用户规则去迎合 Reviewer，并在最终说明中写明该条按项目既有规则保留的理由。` +
+    (siblingWorktrees && siblingWorktrees.length > 0
+      ? `\n【其他并行模块的 worktree（只读参考接口，勿直接改对方文件）】所有并行 worktree 在审查通过后合并回同一项目目录的对应相对路径下：\n${siblingWorktrees
+          .map((w) => `- ${w.title}：${w.worktreePath ?? "（路径未记录）"}`)
+          .join("\n")}\n若分配给你的问题包含统一主编排入口/跨模块整合（如新建 run_daily.py），请在你**自己的 worktree 对应相对路径**下新建该入口并引用合并后的同级模块相对路径；需要核对兄弟模块接口签名时可只读参考上面列出的路径。`
+      : "")
   );
+}
+
+const SPIN_GENERIC_ID_TOKENS = new Set([
+  "default", "should", "would", "could", "there", "their", "where", "which", "result", "return", "returned",
+  "string", "errors", "pytest", "python", "script", "scripts", "module", "review", "issues", "current",
+  "expect", "expected", "assert", "config", "configs", "verify", "failed", "passing", "timeout",
+]);
+
+const FINDING_FILE_RE = /[A-Za-z0-9_-]+\.(?:py|ts|tsx|js|jsx|rs|md|toml|ya?ml|go|sh|java)\b/g;
+const FINDING_ID_RE = /[a-z][a-z0-9_]{4,}/g;
+
+/**
+ * 语义簇防打转检测（2026-12-26 实证旧指纹按前 60 字比对被「换措辞/换文件名顺序」绕过导致连审 20 轮不停）：
+ * - 只统计 high / medium（low 不阻断 effectivePass）；
+ * - 每个 finding 提取「文件名 basename」+「snake_case 参数/函数标识符（如 auto_click_publish、ths_mac）」作为稳定锚点；
+ * - 取最近 2 轮历史审查 + 本次共 3 轮，求三轮共同出现的关键锚点交集；若三轮高/中问题数均未减少，且每轮至少一半高/中问题
+ *   都命中这些共同锚点（且至少 1 个参数/函数标识符或 ≥2 个具体文件名），判为原地打转 → 触发暂停与主动推送请人给方向。
+ */
+export function detectPersistentReviewSpin(
+  prevReviews: readonly CollabReview[],
+  current: CollabReview,
+): { spinning: boolean; recurringLabels: string[]; counts: number[] } {
+  const rounds = [...prevReviews.slice(-2), current];
+  const empty = { spinning: false, recurringLabels: [], counts: [] as number[] };
+  if (rounds.length < 3 || rounds.some((r) => r.effectivePass)) return empty;
+
+  const analyze = (r: CollabReview) => {
+    const hm = r.findings.filter((f) => {
+      const s = String(f.severity ?? "").toLowerCase();
+      return s === "high" || s === "medium";
+    });
+    const perFindingKeys: Set<string>[] = [];
+    const labels = new Map<string, string>();
+    for (const f of hm) {
+      const keys = new Set<string>();
+      const fileSrc = `${f.file ?? ""} ${f.issue ?? ""}`;
+      const files = Array.from(new Set(fileSrc.match(FINDING_FILE_RE) ?? [])).slice(0, 6);
+      for (const fn of files) {
+        const key = `f:${fn.toLowerCase()}`;
+        keys.add(key);
+        if (!labels.has(key)) labels.set(key, fn);
+      }
+      const ids = Array.from(
+        new Set(
+          (`${f.issue ?? ""} ${f.suggestion ?? ""}`.toLowerCase().match(FINDING_ID_RE) ?? []).filter(
+            (w) => (w.includes("_") || w.length >= 9) && !SPIN_GENERIC_ID_TOKENS.has(w),
+          ),
+        ),
+      ).slice(0, 6);
+      for (const id of ids) {
+        const key = `id:${id}`;
+        keys.add(key);
+        if (!labels.has(key)) labels.set(key, id);
+      }
+      perFindingKeys.push(keys);
+    }
+    const unionKeys = new Set<string>();
+    for (const ks of perFindingKeys) for (const k of ks) unionKeys.add(k);
+    return { count: hm.length, perFindingKeys, unionKeys, labels };
+  };
+
+  const [a, b, c] = rounds.map(analyze);
+  const counts = [a.count, b.count, c.count];
+  if (c.count === 0) return { spinning: false, recurringLabels: [], counts };
+  // 计数不降判据用「本轮未降到前两轮最小值以下」：兼容「10→12→11」这种围绕同一核心问题的平台期震荡，
+  // 同时真正收敛（16→12→9，本轮降到前两轮最小值以下）绝不触发
+  const notImproved = c.count >= Math.min(a.count, b.count);
+  if (!notImproved) return { spinning: false, recurringLabels: [], counts };
+
+  const commonKeys = [...a.unionKeys].filter((k) => b.unionKeys.has(k) && c.unionKeys.has(k));
+  const commonIdCount = commonKeys.filter((k) => k.startsWith("id:")).length;
+  const commonFileCount = commonKeys.filter((k) => k.startsWith("f:")).length;
+  const strongAnchor = commonIdCount >= 1 || commonFileCount >= 2;
+  if (!strongAnchor) return { spinning: false, recurringLabels: [], counts };
+
+  const commonSet = new Set(commonKeys);
+  const coveredRatio = (st: ReturnType<typeof analyze>) => {
+    if (st.count === 0) return 0;
+    const covered = st.perFindingKeys.filter((ks) => [...ks].some((k) => commonSet.has(k))).length;
+    return covered / st.count;
+  };
+  const majorityRecurring = [a, b, c].every((st) => coveredRatio(st) >= 0.5);
+  if (!majorityRecurring) return { spinning: false, recurringLabels: [], counts };
+
+  // 展示标签优先放代码标识符（如 auto_click_publish），再放文件名，用户一眼看懂卡在哪
+  const sortedCommon = [...commonKeys].sort((x, y) => (x.startsWith("id:") ? 0 : 1) - (y.startsWith("id:") ? 0 : 1));
+  const recurringLabels = Array.from(new Set(sortedCommon.map((k) => c.labels.get(k) ?? b.labels.get(k) ?? a.labels.get(k) ?? k)));
+  return { spinning: true, recurringLabels: recurringLabels.slice(0, 8), counts };
 }
 
 /** 自愈/轻推/中断续跑提示词：保留原通用续跑指令，并附上该子 Agent 自己的职责分工与最近调整（不只给主目标前 200 字） */

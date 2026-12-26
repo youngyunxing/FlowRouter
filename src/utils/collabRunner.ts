@@ -33,6 +33,7 @@ import {
   assignFixFindingsToWorkers,
   buildParallelWorkerFixPrompt,
   buildAutoContinuePromptForWorker,
+  detectPersistentReviewSpin,
   type ProgressSnapshot,
   type TurnEvalState,
 } from "./collabLogic";
@@ -1372,12 +1373,19 @@ export class CollabRunner {
               ledgerEntries.push({ taskId: group.taskId, kind: "fix", instruction: summaryText, ok: false, statusNote: "子 Agent 任务记录不存在，跳过下发" });
               continue;
             }
+            const siblingWorktrees = curFix.workerTaskIds
+              .filter((id) => id !== group.taskId)
+              .map((id) => {
+                const wtTask = this.callbacks.getTasks().find((t) => t.id === id);
+                return { title: titleById.get(id) || id, worktreePath: wtTask?.worktreePath };
+              });
             const prompt = buildParallelWorkerFixPrompt(
               curFix.objective,
               titleById.get(group.taskId) || task.name || group.taskId,
               group.findings.length > 0 ? group.findings : [{ severity: "high", file: null, issue: lastReview.summary || "按审查总结修复", suggestion: "" }],
               lastReview.findings.length,
               roundNum,
+              siblingWorktrees,
             );
             let delivered = false;
             for (let attempt = 1; attempt <= 5; attempt++) {
@@ -1438,7 +1446,9 @@ export class CollabRunner {
           this.failRun(runId, ctrl, "找不到 Executor 任务记录，无法下发修复");
           return;
         }
-        const fixPrompt = buildFixPrompt(run.objective, lastReview);
+        const fixPrompt =
+          buildFixPrompt(run.objective, lastReview) +
+          "\n\n【口径与边界提醒】若某条 Reviewer 意见与项目 CLAUDE.md 中用户已明确拍板的规则冲突（例如已指定截图/数据来源），**以用户项目规则为准**并在说明中写明理由，不要违背用户规则迎合 Reviewer；代码保留在工作区，不要执行 git commit（Reviewer 已被告知不因未 commit 判失败）。"
         const singleSummary = (lastReview.findings
           .map((f) => `[${f.severity}] ${f.file ? `${f.file}：` : ""}${f.issue}`)
           .join("；") || lastReview.summary || "按审查意见修复").slice(0, 1200);
@@ -1586,14 +1596,13 @@ export class CollabRunner {
         const lastTwo = curSnapshot.reviews.slice(-2);
         const spinningSameFindings =
           !normalized.effectivePass && lastTwo.length === 2 && lastTwo.every((prev) => !prev.effectivePass && reviewFindingsFingerprint(prev) === fp);
-        if (spinningSameFindings) {
+        const spinCluster = detectPersistentReviewSpin(lastTwo, normalized);
+        if (spinningSameFindings || spinCluster.spinning) {
           this.patch(runId, ctrl, (cur) => ({ ...withReview(cur) }));
-          this.pauseForHumanConfirm(
-            runId,
-            ctrl,
-            "reviewing",
-            `已自动迭代修复 ${curSnapshot.fixRoundsCompleted} 轮，但 Reviewer 指出的 ${normalized.findings.length} 条问题连续 3 次审查完全未改善（疑似原地打转）。需要你看一眼 findings 或给一句新方向（直接在下方说思路即可自动接着跑，或点「确认后继续尝试」）`,
-          );
+          const reason = spinningSameFindings
+            ? `已自动迭代修复 ${curSnapshot.fixRoundsCompleted} 轮，但 Reviewer 指出的 ${normalized.findings.length} 条问题连续 3 次审查完全未改善（疑似原地打转）。请给一句新方向或口径取舍（直接在下方说思路即可自动接着跑，或点「确认后继续尝试」）`
+            : `已自动迭代修复 ${curSnapshot.fixRoundsCompleted} 轮，但连续 3 次审查高/中问题数未减少（${spinCluster.counts.join(" → ")}）且持续卡在相同关键点：${spinCluster.recurringLabels.join("、")}（模型在换说法重复同一类问题，疑似原地打转）。请给一句拍板方向或口径（例如明确按哪条规则验收，直接在下方说即可自动接着跑，或点「确认后继续尝试」）`;
+          this.pauseForHumanConfirm(runId, ctrl, "reviewing", reason);
           return;
         }
 

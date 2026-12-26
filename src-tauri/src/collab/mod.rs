@@ -555,6 +555,7 @@ pub(crate) fn build_reviewer_prompt(
     plan_titles: &[String],
     diff_text: &str,
     test_evidence: &str,
+    project_rules: &str,
 ) -> String {
     let criteria_text = acceptance_criteria
         .iter()
@@ -568,22 +569,32 @@ pub(crate) fn build_reviewer_prompt(
         .map(|(i, t)| format!("{}. {}", i + 1, t))
         .collect::<Vec<_>>()
         .join("\n");
+    let rules_section = if project_rules.trim().is_empty() {
+        "（项目 CLAUDE.md 未读到额外规则）".to_string()
+    } else {
+        truncate_chars(project_rules, 7_000).0
+    };
     format!(
         "你是独立的代码验收 Reviewer。你与执行该任务的模型相互独立、只读验收，**不要**也不允许修改任何代码或文件。\n\
-         你只依据下方 5 项客观材料进行判断（你不会看到 Executor 的思维链或自述总结，请独立核实代码差异与测试证据）。\n\n\
+         你只依据下方客观材料进行判断（你不会看到 Executor 的思维链或自述总结，请独立核实代码差异与测试证据）。\n\n\
          【1. 任务原文（原始需求）】\n{}\n\n\
          【2. 验收标准】\n{}\n\n\
          【3. 实施计划摘要】\n{}\n\n\
-         【4. 代码 git diff（含新增未跟踪文本文件，已截断）】\n{}\n\n\
+         【4. 代码 git diff（含新增未跟踪代码文件，已按目录分治限额）】\n{}\n\n\
          【5. 测试与命令事实证据】\n{}\n\n\
-         审查重点：功能是否满足原始需求与验收标准、边界条件/空值/并发安全、是否误改无关逻辑、测试证据是否充分、是否引入明显 bug 或安全风险。\n\
-         输出要求：`verdict` 仅当没有 high/medium 问题且主要验收标准达成时才为 `\"pass\"`，否则为 `\"changes_requested\"`；\
-         `findings` 逐条列出具体可定位的问题（`severity` 取 high|medium|low，`file` 可空，`issue` 具体，`suggestion` 简短修复方向）；`checkedCriteria` 逐条给出验收标准通过与否。",
+         【6. 项目既有规则与用户历史拍板口径（来自项目 CLAUDE.md）】\n{}\n\n\
+         审查优先级与边界（必须遵守）：\n\
+         1. **第 6 节用户历史拍板/项目既有规则优先于第 2 节 Planner 转述的验收字面措辞**：若两者冲突（例如第 6 节已明确指定某截图来源/数据来源，而第 2 节写了另一种），**以第 6 节用户拍板口径为准**——实现遵循用户拍板时**不得据此判 high/medium 失败**（可在 summary 或 checkedCriteria 注明「按用户既有拍板口径核对通过」）。\n\
+         2. **协同不自动 git commit 属正常边界**：本协同按系统规则把代码改动保留在工作区、不自动执行 git commit（是否提交由用户决定），**不得仅因「未执行 git commit / 未提交」就判 high/medium 失败**（只审代码功能、安全与验收口径本身）。\n\
+         3. 并行 worktree 模式下代码在各 Worktree 段中、通过后系统才自动合并，不得以「主目录暂未合并这些文件」单独判失败；合并后各 worktree 文件会落在同一项目相对路径下，因此跨模块相对路径 import 在合并后是成立的（不要因单 worktree 目录内暂时看不到兄弟目录文件就判 import 错误，但引用完全不存在于任何 worktree 的模块仍应指出）。\n\
+         4. 审查重点：功能是否满足原始需求与有效验收标准、边界条件/空值/并发安全、是否误改无关逻辑、测试证据是否充分、是否引入明显 bug 或安全风险。避免每轮提出不同细枝末节的风格性 low 问题；`verdict` 仅当没有 high/medium 问题且主要验收标准（按上述优先级口径）达成时才为 \"pass\"，否则为 \"changes_requested\"；\
+         `findings` 逐条列出具体可定位的问题（`severity` 取 high|medium|low，`file` 填具体文件路径，`issue` 具体并保留涉及的关键函数/配置标识符，`suggestion` 简短修复方向）；`checkedCriteria` 逐条给出验收标准通过与否。",
         truncate_chars(objective, 6000).0,
         truncate_chars(&criteria_text, 3000).0,
         truncate_chars(&plan_text, 2000).0,
         truncate_chars(diff_text, 80_000).0,
         truncate_chars(test_evidence, 16_000).0,
+        rules_section,
     )
 }
 
@@ -591,7 +602,7 @@ pub(crate) fn build_planner_prompt_with_context(objective: &str, max_subtasks: u
     let ctx = if context_brief.trim().is_empty() {
         "（未采集到额外项目画像，按通用工程实践规划）".to_string()
     } else {
-        truncate_chars(context_brief, 4000).0
+        truncate_chars(context_brief, 7_000).0
     };
     format!(
         "你是资深技术方案 Planner。请针对下方任务产出一份简洁、可执行、可验收的实现计划。\n\
@@ -600,11 +611,37 @@ pub(crate) fn build_planner_prompt_with_context(objective: &str, max_subtasks: u
          要求：\n\
          - `goal` 一句话概括目标；`acceptanceCriteria` 给 3–8 条可检验标准；`steps` 给 3–12 个有序执行步骤（含关键文件提示 `filesHint`）。\n\
          - 若任务可拆成相互独立、适合交给不同子会话并行实现的子任务，给 `suggestedSubtasks`（最多 {} 个，各自写明完整可执行 `prompt`）；不适合拆或耦合紧则返回空数组。\n\
-         - `risks` 列出最多 5 个主要风险点。",
+         - `risks` 列出最多 5 个主要风险点；\n\
+         - **验收标准必须遵循项目既有规则与用户历史拍板口径**：若下方项目画像的「项目既有规则」中已有用户明确拍板的口径（例如指定数据来源/截图方式），验收标准直接沿用该口径，绝不写出与之冲突的验收条款。",
         truncate_chars(objective, 10_000).0,
         ctx,
         policy::effective_max_subtasks(max_subtasks)
     )
+}
+
+/// 纯函数：提取项目 CLAUDE.md 中供 Planner/Reviewer 对齐的既有规则摘录（优先完整保留飞流托管规则区 + 非托管正文前段）。
+pub(crate) fn extract_project_rules_excerpt(text: &str) -> String {
+    let mut managed = String::new();
+    if let Some(start) = text.find("<!-- nezha:rules:start") {
+        if let Some(end_rel) = text[start..].find("<!-- nezha:rules:end") {
+            let end_idx = start + end_rel;
+            let tail = &text[end_idx..];
+            let line_end = tail.find('\n').map(|i| end_idx + i).unwrap_or(text.len());
+            managed = text[start..line_end].to_string();
+        }
+    }
+    if managed.is_empty() {
+        return truncate_chars(text, 6_800).0;
+    }
+    let head = text.split("<!-- nezha:rules:start").next().unwrap_or("");
+    let combined = format!("{head}\n{managed}\n");
+    truncate_chars(&combined, 6_800).0
+}
+
+fn read_project_rules_sync(root: &Path) -> String {
+    fs::read_to_string(root.join("CLAUDE.md"))
+        .map(|raw| extract_project_rules_excerpt(&raw))
+        .unwrap_or_default()
 }
 
 fn collect_project_context_brief_sync(root: &Path) -> String {
@@ -635,6 +672,10 @@ fn collect_project_context_brief_sync(root: &Path) -> String {
                 s.push_str(&format!("可用 npm scripts: {}\n", keys.join(", ")));
             }
         }
+    }
+    let rules_excerpt = read_project_rules_sync(root);
+    if !rules_excerpt.trim().is_empty() {
+        s.push_str(&format!("项目既有规则与用户历史拍板口径（CLAUDE.md，必须优先遵循）：\n{}\n", rules_excerpt));
     }
     if let Ok(readme) = fs::read_to_string(root.join("README.md")) {
         s.push_str(&format!("README 摘要：\n{}\n", truncate_chars(&readme, 1500).0));
@@ -737,12 +778,16 @@ async fn collect_git_diff_section(root: &Path, base_ref: Option<&str>, max_chars
     let untracked_list = git_output_bounded(root, &["ls-files", "--others", "--exclude-standard", "-z"], 64_000).await;
 
     let mut section = format!("--- 范围：{label} ---\n[diff --stat]\n{stat}\n[diff]\n{diff}\n");
-    let mut count_files = 0usize;
-    for rel_bytes in untracked_list.split('\0').filter(|s| !s.trim().is_empty()).take(15) {
-        let rel = rel_bytes.trim();
-        if rel.contains("..") || rel.starts_with('/') {
-            continue;
-        }
+    let (code_paths, noise_paths) = classify_untracked_paths(&untracked_list);
+    if !noise_paths.is_empty() {
+        let preview = noise_paths.iter().take(12).cloned().collect::<Vec<_>>().join(", ");
+        section.push_str(&format!(
+            "[未跟踪数据/锁文件（仅列名不展开内容，避免无关 CSV/lock 挤占代码 diff 配额）共 {} 个] {}\n",
+            noise_paths.len(),
+            truncate_chars(&preview, 800).0
+        ));
+    }
+    for rel in code_paths.iter().take(12) {
         let full = root.join(rel);
         let Ok(meta) = fs::metadata(&full) else { continue };
         if !meta.is_file() || meta.len() > 256 * 1024 {
@@ -752,15 +797,66 @@ async fn collect_git_diff_section(root: &Path, base_ref: Option<&str>, max_chars
             if bytes.iter().take(8000).any(|b| *b == 0) {
                 continue; // 二进制文件跳过内容只列路径
             }
-            let txt: String = String::from_utf8_lossy(&bytes).lines().take(80).collect::<Vec<_>>().join("\n");
+            let txt: String = String::from_utf8_lossy(&bytes).lines().take(50).collect::<Vec<_>>().join("\n");
             section.push_str(&format!("[新增文件 {}]\n{}\n", rel, txt));
-            count_files += 1;
-            if count_files >= 15 {
-                break;
-            }
         }
     }
     truncate_chars(&crate::telemetry::redact::redact_text(&section), max_chars).0
+}
+
+pub(crate) fn is_data_noise_path(rel: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    lower.starts_with(".locks/")
+        || lower.ends_with(".lock")
+        || lower.ends_with(".csv")
+        || lower.ends_with(".log")
+        || lower.ends_with(".parquet")
+        || lower.ends_with(".sqlite")
+        || lower.ends_with(".mp4")
+        || lower.ends_with(".png")
+        || lower.ends_with(".jpg")
+}
+
+/// 未跟踪路径分流：返回（优先展示的代码/文本路径（代码扩展名优先），仅列名的数据/锁噪音路径）。
+pub(crate) fn classify_untracked_paths(untracked_nul: &str) -> (Vec<String>, Vec<String>) {
+    let mut code_paths: Vec<String> = Vec::new();
+    let mut noise_paths: Vec<String> = Vec::new();
+    for raw in untracked_nul.split('\0').filter(|s| !s.trim().is_empty()).take(120) {
+        let rel = raw.trim();
+        if rel.contains("..") || rel.starts_with('/') || rel.is_empty() {
+            continue;
+        }
+        if is_data_noise_path(rel) {
+            noise_paths.push(rel.to_string());
+        } else {
+            code_paths.push(rel.to_string());
+        }
+    }
+    let ext_rank = |p: &str| -> u8 {
+        let l = p.to_ascii_lowercase();
+        if l.ends_with(".py") || l.ends_with(".rs") || l.ends_with(".ts") || l.ends_with(".tsx") || l.ends_with(".js") || l.ends_with(".go") || l.ends_with(".sh") {
+            0
+        } else {
+            1
+        }
+    };
+    code_paths.sort_by_key(|p| ext_rank(p));
+    (code_paths, noise_paths)
+}
+
+/// Reviewer diff 配额分配：无 worktree 保持原 80k；有 worktree 时主目录固定 10k，其余 66k 均分给各 worktree（总计 76k，预留前缀说明空间不被 80k 截断）。
+pub(crate) fn reviewer_diff_budgets(root_count: usize) -> Vec<usize> {
+    if root_count == 0 {
+        return Vec::new();
+    }
+    if root_count == 1 {
+        return vec![80_000];
+    }
+    let wt_count = root_count - 1;
+    let per_wt = 66_000 / wt_count;
+    let mut out = vec![10_000usize];
+    out.extend(std::iter::repeat(per_wt).take(wt_count));
+    out
 }
 
 fn known_worktree_paths_for_project(project_id: &str, project_root: &Path) -> Vec<PathBuf> {
@@ -1328,13 +1424,14 @@ pub async fn collab_run_reviewer(
     }
 
     let mut diff_text = String::new();
-    for r in &diff_roots {
+    let budgets = reviewer_diff_budgets(diff_roots.len());
+    if diff_roots.len() > 1 {
+        diff_text.push_str("【并行 Worktree 材料阅读说明】当前为并行多 Worktree 协同：各子 Agent 的实现分别写在下方各个「Worktree …」段里（主目录已单独限额，绝不会挤占 Worktree 代码段配额）。系统会在审查通过后才统一把 worktree 改动合入主工作区，因此「主目录」暂未包含子任务新增文件属于正常流程，**不得仅以「主工作区还没合并/没有这些文件」判不通过**；请逐段核对各 Worktree 的真实代码，把真正属于跨模块入口/配置/规则冲突的问题合并后一次性指出，不要每轮换说法重复同一问题。\n\n");
+    }
+    for (idx, r) in diff_roots.iter().enumerate() {
         let label = if r == &project_root_canon { format!("主目录 {}", r.display()) } else { format!("Worktree {}", r.display()) };
-        let remaining = 80_000usize.saturating_sub(diff_text.chars().count());
-        if remaining < 500 {
-            break;
-        }
-        diff_text.push_str(&collect_git_diff_section(r, input.base_ref.as_deref(), remaining, &label).await);
+        let budget = budgets.get(idx).copied().unwrap_or(10_000);
+        diff_text.push_str(&collect_git_diff_section(r, input.base_ref.as_deref(), budget, &label).await);
         diff_text.push('\n');
     }
 
@@ -1434,7 +1531,13 @@ pub async fn collab_run_reviewer(
 
     let plan_titles: Vec<String> = input.plan_titles.iter().take(20).map(|t| clean_line(t, 160)).filter(|t| !t.is_empty()).collect();
     let criteria: Vec<String> = input.acceptance_criteria.iter().take(12).map(|c| clean_line(c, 250)).filter(|c| !c.is_empty()).collect();
-    let prompt = build_reviewer_prompt(&input.objective, &criteria, &plan_titles, &diff_text, &full_test_evidence);
+    let project_rules = tokio::task::spawn_blocking({
+        let r = project_root_canon.clone();
+        move || read_project_rules_sync(&r)
+    })
+    .await
+    .unwrap_or_default();
+    let prompt = build_reviewer_prompt(&input.objective, &criteria, &plan_titles, &diff_text, &full_test_evidence, &project_rules);
 
     let out = run_headless_assist(HeadlessAssistOpts {
         agent: "claude".to_string(),
@@ -1734,6 +1837,7 @@ mod tests {
             &["定位 session 校验".to_string()],
             "diff --git a/src/auth.rs b/src/auth.rs",
             &evidence,
+            "",
         );
         assert!(prompt.contains("原始需求：修复登录 bug"));
         assert!(prompt.contains("登录成功返回 token"));
@@ -2111,6 +2215,49 @@ mod steer_tests {
         let legacy: CollabRunRecord = serde_json::from_value(old_json).unwrap();
         assert!(legacy.worker_assignments.is_empty());
         assert!(legacy.active_target_task_ids.is_empty());
+    }
+
+
+    #[test]
+    fn reviewer_diff_budgets_reserve_worktree_quota_away_from_main_dirty_noise() {
+        assert_eq!(reviewer_diff_budgets(0), Vec::<usize>::new());
+        assert_eq!(reviewer_diff_budgets(1), vec![80_000]);
+        assert_eq!(reviewer_diff_budgets(3), vec![10_000, 33_000, 33_000]);
+        assert_eq!(reviewer_diff_budgets(4), vec![10_000, 22_000, 22_000, 22_000]);
+        for n in 2..=5 {
+            let b = reviewer_diff_budgets(n);
+            let sum: usize = b.iter().sum();
+            assert_eq!(sum, 76_000);
+            assert!(b[1..].iter().all(|&w| w >= 12_000), "each worktree keeps substantial independent quota");
+        }
+    }
+
+    #[test]
+    fn classify_untracked_paths_isolates_csv_and_lock_noise_from_code_files() {
+        let raw = ".locks/a.lock\0data/nav.csv\0scripts/qmt/run_daily.py\0src/card.ts\0";
+        let (code, noise) = classify_untracked_paths(raw);
+        assert_eq!(code, vec!["scripts/qmt/run_daily.py".to_string(), "src/card.ts".to_string()]);
+        assert_eq!(noise, vec![".locks/a.lock".to_string(), "data/nav.csv".to_string()]);
+        assert!(code.iter().all(|p| !is_data_noise_path(p)));
+    }
+
+    #[test]
+    fn reviewer_and_planner_prompts_prioritize_user_project_rules_over_conflicting_wording() {
+        let claude_md = "# 项目约定\n手工约定行\n<!-- nezha:rules:start:v1 (managed by Nezha; do not edit inside) -->\n## 项目规则\n- [r_abc] 小市值策略收益证明统一用本机同花顺截图（用户拍板）\n<!-- nezha:rules:end:v1 -->\n";
+        let excerpt = extract_project_rules_excerpt(claude_md);
+        assert!(excerpt.contains("统一用本机同花顺截图"));
+        assert!(excerpt.contains("手工约定行"));
+
+        let p = build_reviewer_prompt("需求", &["用 QMT 截图".to_string()], &[], "diff", "ev", &excerpt);
+        assert!(p.contains("【6. 项目既有规则与用户历史拍板口径"));
+        assert!(p.contains("统一用本机同花顺截图"));
+        assert!(p.contains("优先于第 2 节 Planner 转述的验收字面措辞"));
+        assert!(p.contains("不得仅因「未执行 git commit / 未提交」就判 high/medium 失败"));
+        assert!(p.contains("不得以「主目录暂未合并这些文件」单独判失败"));
+
+        let planner_p = build_planner_prompt_with_context("做日报", 3, &excerpt);
+        assert!(planner_p.contains("验收标准必须遵循项目既有规则与用户历史拍板口径"));
+        assert!(planner_p.contains("统一用本机同花顺截图"));
     }
 
 }

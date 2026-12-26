@@ -6,6 +6,7 @@ import {
   summarizeWorkerRecentInstructions,
   assignFixFindingsToWorkers,
   buildAutoContinuePromptForWorker,
+  detectPersistentReviewSpin,
   WORKER_ASSIGNMENT_HISTORY_LIMIT,
   WORKER_ASSIGNMENT_INSTRUCTION_MAX,
 } from "../utils/collabLogic";
@@ -23,6 +24,11 @@ function makePlan3(): CollabPlan {
     ],
     risks: [],
   };
+}
+
+
+function mkReviewBase(pass: boolean): CollabReview {
+  return { verdict: pass ? "pass" : "changes_requested", effectivePass: pass, summary: "", findings: [], checkedCriteria: [], round: 1, durationMs: 10 };
 }
 
 function mkRun(overrides: Partial<CollabRunRecord> = {}): CollabRunRecord {
@@ -139,6 +145,34 @@ describe("子 Agent 分工台账与持续派工纯函数", () => {
     expect(prompt).toContain("如果当前阶段分配给你的工作已经完成");
     expect(prompt).toContain("语速降到 0.9 倍");
     expect(prompt).toContain("负责口播音频与配音合成");
+  });
+
+  test("detectPersistentReviewSpin 认出换说法但卡在相同标识符的死循环，不误伤真正收敛的不同问题", () => {
+    const mk = (pass: boolean, fs: Array<[string, string, string]>) => ({
+      ...mkReviewBase(pass),
+      findings: fs.map(([sev, file, issue]) => ({ severity: sev, file, issue, suggestion: "" })),
+    });
+    // 同一核心 blocker（auto_click_publish）三轮换不同措辞，高/中数 2 -> 2 -> 3 未减少
+    const r1 = mk(false, [["high", "publishers/base.py", "auto_click_publish 默认 True 会自动点击发布"], ["medium", "fetch_qmt.py", "ths_mac 默认截图源"], ["low", "a.py", "风格问题1"], ["low", "b.py", "风格问题2"]]);
+    const r2 = mk(false, [["high", "publishers/xiaohongshu.py", "发布器把 allow_publish 与自动点击发布开启，存在误发风险"], ["medium", "src/fetch.py", "同花顺 ths_mac 与融资口径不一致"], ["low", "c.py", "命名建议"]]);
+    const r3 = mk(false, [["high", "xiaohongshu.py（另见 CLAUDE.md）", "配置项 auto_click_publish 仍为 True 导致绕过人工确认"], ["medium", "fetch_qmt.py", "ths_mac 截图并非指定来源"], ["medium", "CLAUDE.md", "文档规则描述冲突"]]);
+    // 覆盖一下 r2 也带 auto_click_publish 以便 id 锚点三轮交集稳定命中
+    r2.findings[0].issue += "（auto_click_publish）";
+    const det = detectPersistentReviewSpin([r1, r2], r3);
+    expect(det.spinning).toBe(true);
+    expect(det.recurringLabels.some((l) => l.includes("auto_click_publish"))).toBe(true);
+
+    // 收敛中（5 -> 3 -> 1 高/中减少）→ 不算打转
+    const i1 = mk(false, Array.from({ length: 5 }, (_, i) => ["high", `f${i}.py`, `bug_${i}_x 未修复`] as [string, string, string]));
+    const i2 = mk(false, Array.from({ length: 3 }, (_, i) => ["high", `g${i}.py`, `other_bug_${i}_x 未修复`] as [string, string, string]));
+    const i3 = mk(false, [["medium", "z.py", "最后一个小问题 last_z_bug"]]);
+    expect(detectPersistentReviewSpin([i1, i2], i3).spinning).toBe(false);
+
+    // 同一文件不同新 bug（每轮高/中不共享锚点过半）→ 不算打转
+    const n1 = mk(false, [["high", "app.py", "error_alpha_xyz 崩溃"], ["medium", "app.py", "warn_beta_xyz 参数错"], ["medium", "u.py", "u1_unique 问题"]]);
+    const n2 = mk(false, [["high", "app.py", "gamma_timeout_qq 超时"], ["medium", "app.py", "delta_null_ww 空值"], ["medium", "v.py", "v1_unique2 问题"]]);
+    const n3 = mk(false, [["high", "app.py", "zeta_leak_rr 泄漏"], ["medium", "app.py", "eta_race_yy 竞态"], ["medium", "w.py", "w1_unique3 问题"]]);
+    expect(detectPersistentReviewSpin([n1, n2], n3).spinning).toBe(false);
   });
 });
 
@@ -396,6 +430,72 @@ describe("子 Agent 持续派工与台账 Runner 集成", () => {
     expect(w2?.history.some((x) => x.kind === "steer" && x.instruction === "配音语速降到0.9倍" && x.ok)).toBe(true);
     expect((r.activeTargetTaskIds ?? [])).toContain("w2");
     await h.runner.cancelRun("run_legacy_steer");
+  });
+
+
+  test("Reviewer 连续 3 轮换措辞重复同一参数 blocker → 自动暂停、推微信通知并写🔔，用户回一句方向后自动继续到完成", async () => {
+    const mkSpinReview = (issueText: string, extraCount: number) => ({
+      ...mkReviewBase(false),
+      findings: [
+        { severity: "high", file: "publishers/xiaohongshu.py", issue: issueText, suggestion: "改默认值" },
+        { severity: "medium", file: "run_daily.py", issue: `缺统一入口（${issueText.slice(0, 6)}）`, suggestion: "补入口" },
+        ...Array.from({ length: extraCount }, (_, i) => ({ severity: "low", file: `style${i}.py`, issue: `风格${i}`, suggestion: "" })),
+      ],
+    });
+    const reviews = [
+      mkSpinReview("auto_click_publish 默认 True 会自动发布", 0),
+      mkSpinReview("发布器默认开启自动发布（auto_click_publish=True）", 0),
+      mkSpinReview("auto_click_publish 参数未改成 False 存在误发", 1),
+      mkReviewBase(true), // 用户给方向恢复后的第 4 次审查通过
+    ];
+    const steerDecide = vi.fn(async () => ({
+      replyToUser: "已按你的拍板把默认改为不自动发布",
+      actions: [{ targetTaskId: "w1", instruction: "把 auto_click_publish 默认改为 False，并补齐 run_daily.py", urgency: "checkpoint" as const }],
+    }));
+    const h = makeFlowHarness({ reviews, steerDecide });
+    const notifySpy = vi.fn();
+    h.callbacks.notifyHumanNeeded = notifySpy;
+    const runId = h.runner.startRun({
+      projectId: "p1", objective: "做收益内容自动生产", originalPrompt: "做收益内容自动生产",
+      difficulty: 4, limits: {}, parallelWorkers: true, allowVerify: false, permissionMode: "full_access",
+    });
+    // 手动驱动每一轮 executing 的派活目标完成本轮输出，让它依次走到 3 次审查
+    let handledRound = -1;
+    const t0 = Date.now();
+    while (Date.now() - t0 < 8000) {
+      const r = h.runner.getRun(runId)!;
+      if (r.stage === "paused_budget") break;
+      if (r.stage === "executing" && r.fixRoundsCompleted !== handledRound) {
+        await new Promise((res) => setTimeout(res, 10));
+        const cur = h.runner.getRun(runId)!;
+        if (cur.stage === "executing" && cur.fixRoundsCompleted === r.fixRoundsCompleted) {
+          handledRound = cur.fixRoundsCompleted;
+          const ids = cur.activeTargetTaskIds?.length ? cur.activeTargetTaskIds : h.tasks.map((t) => t.id);
+          for (const id of ids) h.setTaskStatus(id, "awaiting_review");
+        }
+      }
+      await new Promise((res) => setTimeout(res, 3));
+    }
+    expect(h.runner.getRun(runId)?.stage).toBe("paused_budget");
+    const pausedRun = h.runner.getRun(runId)!;
+    expect(pausedRun.budgetPauseReason).toContain("连续 3 次审查");
+    expect(pausedRun.budgetPauseReason).toContain("auto_click_publish");
+    expect(notifySpy).toHaveBeenCalledTimes(1);
+    expect(pausedRun.steerMessages?.some((m) => m.text.startsWith("🔔 需要你拍板"))).toBe(true);
+    // 前 3 轮审查只让相关 worker 收到过修复，没有原地无限修到第 4/5 轮才停
+    expect(reviews.length - 4).toBe(0);
+    expect((h.io.runReviewer as ReturnType<typeof vi.fn>).mock.calls.length).toBe(3);
+
+    // 用户在总入口直接给一句方向 → 自动驱动执行（走总控 steer）并审过完成，无需点恢复按钮
+    h.sentPrompts.length = 0;
+    for (const t of h.tasks) h.setTaskStatus(t.id, "idle");
+    const steerRes = await h.runner.steerFromUser(runId, "就按用户安全规则改：默认不自动点发布");
+    expect(steerRes.ok).toBe(true);
+    await new Promise((res) => setTimeout(res, 12));
+    for (const id of h.runner.getRun(runId)?.activeTargetTaskIds ?? []) h.setTaskStatus(id, "awaiting_review");
+    for (const t of h.tasks) if (t.status === "running") h.setTaskStatus(t.id, "awaiting_review");
+    await waitFor(() => h.runner.getRun(runId)?.stage === "done", 4000);
+    await h.runner.cancelRun(runId);
   });
 
 });

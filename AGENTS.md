@@ -347,6 +347,24 @@ interface Task {
   - **并行非活跃追加不再拒绝**：`submitUserFollowUp` 对 `cur.parallelWorkers && cur.workerTaskIds.length > 1` 直接 `return this.steerFromUser(runId, cleanIns)` 走同一套总控分拣、队列下发、台账记录与 `ensureExecutingLoopForSteer` 自动驱动流程（非活跃 `paused_budget`/`done` 也可直接追加自动继续跑）。
 - **4) 自愈/轻推/唤醒带分工**：统一用 `buildAutoContinuePromptForWorker(objective, assignment, taskPrompt)`——保留 `buildAutoContinuePrompt` 原文（保证兼容）并追加 `【你的专属分工档案】`（分工名称 `title`、职责范围 `scopePrompt`（或回落 `task.prompt`）前 600 字、最近 2 条 steer/fix/followup 指令要点），不再只给主目标背景。
 
+### 协同「独立审查中 N 轮不停」死循环根因与防打转红线（2026-12-26 用户实证第 21 轮后修复）
+
+- **用户反馈与现场实证**：用户问「独立审查为什么好久、都 14 轮了？到底审几轮、多久结束？有点卡，想继续给命令但它还有正在干的事」。查本机落盘 `~/.nezha/collab/runs/`：QMT 协同当时已 **19 轮完成、第 20 轮在审**（查询与修复期间继续涨到 **21+ 轮**），Reviewer 模型 `deepseek-v4.1-flash` 单次耗时实测 **43～138 秒**，第 14～19 轮每轮重复同一批核心问题。机器学习中「另一条」并行协同也已修 10 轮、同一批 `deploy/signals.json` 问题反复未消。
+- **四个叠加根因（全部代码/进程实证）**：
+  1. **运行中进程是旧版**（PID `61471`，14:19:20 启动；并行修复按分工分发在 14:50 才装上）：旧 `fixing` 只发 `executorTaskId`（第 1 号抓数据 worker），写发布器 `xiaohongshu.py` 的 worker `…664101` 状态 `done` **近 50 分钟未被唤醒**，`auto_click_publish=True` 永远没人改。
+  2. **Reviewer 不知道用户历史拍板规则（对抗用户规则）**：项目 `CLAUDE.md` 托管规则区有用户早前拍板的 `[r_a940c60c]`「小市值策略每日收益证明统一用本机同花顺截图（QMT 为国信融资账号）」。子 Agent 启动读 `CLAUDE.md` 遵守该规则用 `ths_mac`；Reviewer 输入（原 `build_reviewer_prompt` 5 参）没有项目规则，只按 Planner 写的「QMT 截图」字面验收判它 medium 违规——双方永不可能同时满足。另有项目规则「先提交再部署 commit」与协同「不自动 commit」冲突被反复扣分。
+  3. **Reviewer diff 预算被主目录脏文件吃光、worktree 被跳过**：旧循环所有目录共享 `remaining = 80_000 - diff_text.len()` 且主目录排第一，主目录 30+ 个无关脏文件（单个 CSV 4000+ 行、JSON、`.locks`）吃满 80k 后 `if remaining < 500 break` **直接跳过 3 个 worktree**，Reviewer 实际只看到主目录噪音与文件名清单，所以每轮报「材料中主目录无代码/截断」。未跟踪文件还逐个展开 80 行（15×80 行 CSV 更放大问题）。
+  4. **防打转按 `issue` 前 60 字精确指纹**：Reviewer 每轮换措辞或换文件名顺序（`base.py; CLAUDE.md` ↔ `xiaohongshu.py（另见…）`）指纹就变，`spinningSameFindings` 永远不命中，无轮数上限下一路空转。
+- **本轮根治实现（硬契约，后续改动必守）**：
+  1. **「不设轮数上限」与「卡壳必须及时喊人」并存**：`decideAfterReview` 仍只看 `effectivePass`（不设 `maxFixRounds` 交差上限）；但只要触发原地打转证据就立即 `pauseForHumanConfirm`（已内置 `notifyHumanNeeded` 推微信/飞书 + 对话流 `🔔 需要你拍板` + 用户回话 `steerFromUser` 或点恢复自动继续跑）。
+  2. **Planner 与 Reviewer 强制注入项目规则且用户拍板优先**：
+     - `extract_project_rules_excerpt(text)` 纯函数提取托管规则区（`<!-- nezha:rules:start` 至 `end` 行）+ 非托管头部（总长截断 6800 字）；`collect_project_context_brief_sync` 把规则放在 README 摘要**之前**且 `build_planner_prompt_with_context` 的 `context_brief` 上限提高到 **7000** 字，Planner prompt 明确「验收标准必须遵循项目既有规则与用户历史拍板口径」。
+     - `build_reviewer_prompt` 第 6 参 `project_rules`（由 `read_project_rules_sync` 读项目 `CLAUDE.md`）输出【6. 项目既有规则与用户历史拍板口径】，并在 prompt 尾部硬规则：① **第 6 节用户拍板/项目规则优先于第 2 节验收字面措辞**，遵循用户拍板不得据此判 high/medium 失败；② **协同不自动 git commit 属正常边界，不得仅因未 commit 判 high/medium 失败**；③ 并行 worktree 代码在各 Worktree 段中、通过后系统才自动合并，**不得以「主目录暂未合并」单独判失败**，合并后同级相对路径 import 成立。
+     - Worker 修复提示词（`buildParallelWorkerFixPrompt` 与单执行器 `fixPrompt` 后缀）同样加「Reviewer 意见与项目 CLAUDE.md 用户拍板规则冲突时以用户项目规则为准、写明理由、不 git commit」。
+  3. **diff 配额分治与数据噪音隔离**：纯函数 `reviewer_diff_budgets(root_count)`：`root_count == 1` 返回 `[80_000]`；有 worktree 时返回 `[10_000, per_wt…]`（`per_wt = 66_000 / wt_count`，总计 **76,000**，加上并行说明前缀 < `build_reviewer_prompt` 的 80,000 截断线，**绝不截掉 worktree 段**）。`classify_untracked_paths` 把 `.csv`/`.lock`/`.log`/`.parquet` 及 `.locks/` 等数据/锁文件只列名（截断 800 字）不展开内容，代码文件优先展示（≤12 个 × 50 行）。**严禁回退成共享 remaining 或剩余不足跳过 worktree 的写法。**
+  4. **语义簇防打转 `detectPersistentReviewSpin`**（与旧精确 `reviewFindingsFingerprint` 并存，`任一命中即停`，原因文案保留含「连续 3 次审查」兼容断言）：只算 high/medium；每个 finding 提取文件名 basename（`f:`，从 `file` 和 `issue` 都提取，能抓到「缺失 `run_daily.py`」）与 snake_case/长标识符（`id:`，`auto_click_publish` 等，过滤通用词）；近 3 轮均非通过、且本轮高/中数 **未降到前两轮最小值以下**（`c >= min(a,b)` 兼容平台震荡）、共同锚点有 **≥1 个 `id:` 或 ≥2 个 `f:`**、且三轮中**每一轮至少 50% 高/中问题命中共同锚点** → 判打转暂停并写明具体卡点标识符。真实落盘历史离线回放验证：QMT 21 轮历史会在 **第 7 轮** 拦停（旧逻辑永不拦停），机器学习 10 轮历史会在 **第 3 轮** 拦停。
+  5. **跨模块整合修复参考**：`buildParallelWorkerFixPrompt` 第 6 可选参 `siblingWorktrees` 传其他并行 worker 的 `title + worktreePath`（只读参考接口签名、勿直接改兄弟 worktree 文件；跨模块统一入口在自己 worktree 相对路径新建，合并后同级相对路径自洽）。
+
 ### 协同总入口「会话」渲染与界面规范（2026-12-26 用户拍板重做美化）
 
 - **用户反馈**：「协同总入口那个会话的渲染总感觉怪怪的，是不是没有渲染正确，是 Markdown 还是什么？协同总入口这个会话界面整体美化一下，让它看起来更舒服、操作更流畅。」
