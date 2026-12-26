@@ -399,6 +399,34 @@ interface Task {
      - 顺带固定文案 off-by-one：`reviewing` 非通过播报写 `第 ${normalized.round || curSnapshot.reviews.length + 1} 轮独立审查结果`（禁止用 push 前旧长度）。
   4. **总控意图裁决 `steerDecide` 走 `fast` 档不走 `deep` 档**：`collab_steer_decide` 使用 `resolve_steer_decide_profile`（内部 `resolve_profile_for_role(policy, "router", …)` → `roles.router`/`tiers.fast` = DeepSeek），单次超时 `STEER_DECIDE_TIMEOUT_SECS = 90` 秒（旧版用 `"planner"` → `tiers.deep` = Kimi，单次 63～113s 且 180s 超时导致每句话等 1～2 分钟）。telemetry `model.routed` 的 `role`/`modelTier` 如实写 `"router"`/`"fast"`。
 
+### 协同大幅提速与防返工四件套 A/B/C/D（2026-12-27 01:40 用户拍板「全做，改完只装到磁盘」）
+
+- **背景痛点（实证）**：用户在 Claude Code 直聊（`deepseek-v4.1-flash` fast 档、单轮输入 ~10 万 token、无 Reviewer）很快，而飞流协同首轮要 Planner 3 次 10 分钟、子 Agent 单轮上下文胀到 24～60.7 万 token（JSONL 18～35MB）、Review 15～34 轮（每轮全新失忆进程只认零 high/medium 才 pass）；最致命的是「**审完 pass 才合并**」死锁——Reviewer 因主目录未合并判失败，好不容易 pass 后 3 个 worktree 因重叠文件 `git apply` 原子跳过导致 **0 项合入主工作区**（QMT 第 30/32/34 轮三次 pass 三次合并残缺），加上 30 分钟空闲自动 `/exit` 杀协同 worker 重冷启动、`steerDecide` 用 Kimi deep 回话慢。
+
+- **硬契约（后续改动必守）**：
+  1. **A：先合到独立集成工作区，再审唯一合并版（不再先审碎片、审完才合主目录）**：
+     - 后端 `src-tauri/src/collab_integration.rs`（Tauri 命令 `worktree_sync_integration` / `worktree_merge_integration_to_workspace` 已在 `lib.rs` 注册）：
+       - 集成目录固定 `<project>/.nezha/worktrees/integ-<runAlnum16>`、分支 `nezha/collab-integ-<same>`，**绝不 reset 或写入主工作目录**；状态存 `~/.nezha/worktree-sync/integration-<suffix>.json`（`branch/base_commit/snapshots/pending_merge_task_id`）。
+       - 每个 worker 快照用**临时 `GIT_INDEX_FILE`**（`read-tree HEAD` → `add -A`（尊重 `.gitignore`）→ `write-tree`）+ `git commit-tree -p <上次快照sha或wt_HEAD>` 生成悬空提交（**绝不污染 worker 真实 index/HEAD/分支**）；在集成工作区用原生 `git merge --no-ff --no-verify -m ... <snap>`（ort 三方合并，同文件不同行自动合并成功）依次合并，成功后更新 `state.snapshots[taskId]`。
+       - 遇到冲突即停止后续 merge 保留冲突现场，把 `pending_merge_task_id` 记入 state 并返回 `hasConflicts: true, conflictFiles`；`finalizeOnly: true` 时**先 `git add -A` 清 unmerged stage 再扫残留冲突标记**（`<<<<<<< `/`>>>>>>> `/`=======` 整行），有标记则继续返回冲突，干净才提交 merge（利用提交前取的 `MERGE_HEAD` 回填 `state.snapshots[pending]`，使下轮增量 merge 只合新 delta、已解冲突不重冲突）。
+       - 报告 `baseRef` 始终取**初始 base commit**（不能取 `git diff HEAD` 比较干净分支工作区，否则已 commit 的集成改动 diff 为空！）。
+     - Runner（`stepRun` `executing` 正常完成处，非 `skipReviewOnce` 且 `parallelWorkers && workerTaskIds.length > 1` 且注入了 `io.syncIntegrationWorktree`）：先调 `syncIntegrationWorktree`；`hasConflicts` 时派**单个负责人**（优先 `executorTaskId` 中首个非 `input_required` 成员）到 `integrationPath` 解冲突（只改该集成目录、绝不改主目录或其他 worktree），`activeTargetTaskIds = [resolverId]`、`integrationConflictPending = true`、`integrationConflictRounds` 每次递增，最多 **3 次**解冲突；第 3 次后 `finalizeOnly` 仍冲突则 `pauseForHumanConfirm` 请用户给一句冲突取舍口径（不无限空转）。`wasConflictRound` 完成后调 `finalizeOnly: true`，干净后直接进 `reviewing`。
+     - `buildReviewerInvokeInput` 集成模式（`integrationWorktreePath` 非空且 `parallelWorkers`）：`projectRoot = integrationWorktreePath`、`worktreeRoots = []`、`integrationRoot = true`、`baseRef = integrationBaseRef`、`verifyCwd = integrationWorktreePath`；**但 `sessionCwd` 必须保持 `primaryTask.worktreePath ?? project.path`**（后端 `validate_session_path(sp, session_cwd)` 按此校验会话归属，改成集成目录会导致测试命令事实读取被拒绝！）。
+     - `done` 自动合并：`triggerAutoMerge` 传 `integrationPath`/`runId` → `App.tsx` 走 `worktree_merge_integration_to_workspace`（把唯一集成工作区作为**单个补丁目标**原子 `git apply` 落主工作区、幂等跳过，不动主 HEAD、不 commit），done 对话同时写明 `📂 审查通过的完整合并版本所在集成目录` 供用户直接使用。
+  2. **B：审查档位（默认实用交付档 `pragmatic`，`reviewMode: "strict"` 保留旧严档）**：
+     - 前后端统一 `computeEffectivePassForMode`（Rust `policy.rs` / TS `collabLogic.ts`）：`pragmatic` **只要 findings 里没有 `high` 就通过**（哪怕模型保守写了 `changes_requested` 也按客观 0 high 放行）；`strict` 保持 `verdict === "pass" && all(low)`。旧 `compute_effective_pass` / `computeEffectivePassJs` 严格函数保留供测试与严档调用；`decideAfterReview` 直接采用 `review.effectivePass`。
+     - `pragmatic` pass 时的 medium findings 自动合并写入 `run.deferredReviewNotes`（去重、最近 30 条、单条 ≤300 字，Rust sanitize 同步截断），不触发 `fixing`；done 对话用 `📌` 列出「下轮优化清单」说明不卡本轮交付。后续 Reviewer 输入传 `deferredNotes` 与 `reviewMode`，`build_reviewer_prompt_with_mode` 新增【7. 审查档位、集成口径与用户近期拍板】要求 pragmatic 只把功能/主链路、资金安全/未来函数/造假、安全越权/违背用户拍板判 high，普通细节一律 low，**延期清单与上轮非阻断项严禁重复提**；并注入最近 5 条 `role === "user"` 的 `userRecentSteer`（用户明确说「不做/放到下一步」的事项不得判失败）。`build_reviewer_prompt` 6 参旧签名保留为 `#[cfg(test)]` 包装（非测试代码调用会触发 dead_code）。
+     - Planner `build_planner_prompt_with_context` 约束：`acceptanceCriteria` **3–5 条且本轮本地可验证**，禁写「上线后连续观察 N 天/外部未提供资源才能验/文档美观」，跨模块强耦合优先单执行器 `suggestedSubtasks` 空数组。
+  3. **C：协同子 Agent 默认 `fast` 档 + 修前 `/compact` 减负 + 协同成员豁免空闲 `/exit` + 输出卫生后缀**：
+     - `useCollabWorkflow` `submitNewTask` 在 `input.modelId` 为空时用 `resolveFastDefaultModelId()`（60s 缓存读 `models_get_state` 的 `policy.tiers.fast` profile id）补默认模型；`App.tsx` `handleAutoCollabRequest` 只在用户显式传 `a.modelId` 时覆盖 `run.modelId`（不再沿用路由 `d.modelId` 的 Kimi deep）。
+     - `collabRunner.compactWorkerIfHuge`（阈值 `contextTokens >= 220_000` 且任务 `idle/awaiting_review` 且注入了 `callbacks.compactTaskContext`）：在 `fixing` 并行/单执行器下发修复前 best-effort 调用（失败/异常不阻塞修复下发）；Hook 实现只对该 task 活 PTY 粘贴 `/compact` + 回车（回车前二次核对非 `running/input_required`），最多等 45s 回非 running。
+     - `OUTPUT_HYGIENE_SUFFIX`（`collabLogic.ts`）统一附加到 `buildWorkerPrompt`/`buildFixPrompt`/`buildParallelWorkerFixPrompt`/`buildSteerPromptForWorker`/`buildAutoContinuePrompt`：测试 `-q --tb=short`、长日志重定向只 tail ≤60 行、不刷大 CSV/全量 diff 进会话。
+     - Rust `session_idle.rs`：`should_exempt_from_idle_exit(collab_run_id)` 非空 `collab_run_id` 的协同成员任务在 reaper 中直接跳过并从 `idle_map` 移除（不再 30 分钟自动 `/exit` 杀协同子 Agent）。
+  4. **D：轻指令（试跑/演示/微文案）跑完不强制复审、不自动合并**：
+     - `shouldSkipReviewForInstruction`（`collabLogic.ts`）：含「跑一遍/实跑/试跑/运行一遍/看看效果/演示/重新跑一遍」等且无「重构/重新设计/从零/架构改造/重写模块」，或 ≤60 字的纯名称/标题/配色等改法 → `true`。`doSteerFromUser`（有 actions 入队）与 `submitUserFollowUp` 成功下发时写 `skipReviewOnce`（新指令非轻量自动清回 `false`）。
+     - `stepRun` `executing` 正常完成先查 `skipReviewOnce`：命中则清标记、转 **`stage: "awaiting_instruction"`**（非 `isCollabActiveStage` 阶段：无恢复按钮、不触发 `triggerAutoMerge`、重启 `hydrate`/`recoverInterruptedRun` 不自动重跑），`ctrlMap.delete` 停循环，并拉 `getLatestReplyExcerpt` 在 hub 写本轮实跑摘要，等用户验收后给下一步。`collabStageLabel`、`pickCollabRunForRemoteSteer`、`pickCollabRunForProject` 的 `activeLike` 均已兼容 `awaiting_instruction`；下一条指令走 `steerFromUser`/`ensureExecutingLoopForSteer` 正常恢复执行与审查。
+     - 防永久等待小修：`doPumpPendingSteers` 遇到任务记录不存在的队列项出队时同步从 `activeTargetTaskIds` 剔除；`waitForTasksTurn` 的 `roundIds` 循环遇 `!task` 直接 `continue`，不因已删除任务卡死 `allFinished`。
+
 ### 协同总入口「会话」渲染与界面规范（2026-12-26 用户拍板重做美化）
 
 - **用户反馈**：「协同总入口那个会话的渲染总感觉怪怪的，是不是没有渲染正确，是 Markdown 还是什么？协同总入口这个会话界面整体美化一下，让它看起来更舒服、操作更流畅。」

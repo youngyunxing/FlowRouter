@@ -96,6 +96,13 @@ mod tests {
             worker_assignments: vec![],
             active_target_task_ids: vec![],
             spin_guard_grace_remaining: 0,
+            review_mode: None,
+            deferred_review_notes: vec![],
+            integration_worktree_path: None,
+            integration_base_ref: None,
+            integration_conflict_pending: false,
+            integration_conflict_rounds: 0,
+            skip_review_once: false,
         };
         save_run_in(&dir, &r).unwrap();
         r.updated_at = 500;

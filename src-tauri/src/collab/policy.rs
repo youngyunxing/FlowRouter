@@ -46,6 +46,17 @@ pub(crate) fn compute_effective_pass(verdict: &str, findings: &[CollabReviewFind
     verdict == "pass" && findings.iter().all(|f| f.severity == "low")
 }
 
+/// 审查档位硬复核（2026-12-27 拍板 B 方案）：
+/// - `strict`：沿用旧严格规则（verdict=pass 且全为 low）；
+/// - 默认 `pragmatic`（实用交付档）：只要没有 `high` 阻断项（功能不可用/主链路跑不通、资金交易或安全越权、数据造假/未来函数）即判通过，
+///   普通 medium/low 由上层记入非阻断延期清单，不再卡住交付（即使模型保守写了 changes_requested 也以客观 0 high 事实为准）。
+pub(crate) fn compute_effective_pass_for_mode(verdict: &str, findings: &[CollabReviewFinding], mode: Option<&str>) -> bool {
+    match mode.map(str::trim).unwrap_or("pragmatic") {
+        "strict" => compute_effective_pass(verdict, findings),
+        _ => findings.iter().all(|f| f.severity != "high"),
+    }
+}
+
 /// 预算检查（2026-12-26 用户拍板：预算不限、不设 Token/成本/时间暂停，自动一直做下去）。
 /// 保留函数签名兼容 `collab_check_budget` 命令与旧调用方，恒返回 None 不触发预算暂停。
 pub(crate) fn check_budget_window(
@@ -151,9 +162,16 @@ mod tests {
         };
         assert!(!compute_effective_pass("pass", std::slice::from_ref(&high)), "model pass with high finding must be rejected");
         let low = CollabReviewFinding { severity: "low".into(), ..high.clone() };
-        assert!(compute_effective_pass("pass", &[low]));
+        assert!(compute_effective_pass("pass", std::slice::from_ref(&low)));
         assert!(compute_effective_pass("pass", &[]));
         assert!(!compute_effective_pass("changes_requested", &[]));
+
+        // 实用交付档（pragmatic）：0 high 即过（即使模型保守给 changes_requested 或带 medium/low）；strict 保持旧硬门槛
+        let med = CollabReviewFinding { severity: "medium".into(), file: None, issue: "m".into(), suggestion: None };
+        assert!(compute_effective_pass_for_mode("changes_requested", std::slice::from_ref(&med), None));
+        assert!(compute_effective_pass_for_mode("changes_requested", &[low], Some("pragmatic")));
+        assert!(!compute_effective_pass_for_mode("pass", std::slice::from_ref(&high), Some("pragmatic")));
+        assert!(!compute_effective_pass_for_mode("pass", std::slice::from_ref(&med), Some("strict")));
     }
 
     #[test]

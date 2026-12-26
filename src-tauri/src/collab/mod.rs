@@ -153,6 +153,20 @@ pub struct CollabRunRecord {
     pub active_target_task_ids: Vec<String>,
     #[serde(default)]
     pub spin_guard_grace_remaining: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deferred_review_notes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integration_worktree_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integration_base_ref: Option<String>,
+    #[serde(default)]
+    pub integration_conflict_pending: bool,
+    #[serde(default)]
+    pub integration_conflict_rounds: u32,
+    #[serde(default)]
+    pub skip_review_once: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -237,6 +251,14 @@ pub struct ReviewerInput {
     pub base_ref: Option<String>,
     #[serde(default)]
     pub round: u32,
+    #[serde(default)]
+    pub review_mode: Option<String>,
+    #[serde(default)]
+    pub deferred_notes: Vec<String>,
+    #[serde(default)]
+    pub user_recent_steer: String,
+    #[serde(default)]
+    pub integration_root: bool,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -551,6 +573,7 @@ pub(crate) fn facts_to_test_evidence(
     s
 }
 
+#[cfg(test)]
 pub(crate) fn build_reviewer_prompt(
     objective: &str,
     acceptance_criteria: &[String],
@@ -559,6 +582,22 @@ pub(crate) fn build_reviewer_prompt(
     test_evidence: &str,
     project_rules: &str,
 ) -> String {
+    build_reviewer_prompt_with_mode(objective, acceptance_criteria, plan_titles, diff_text, test_evidence, project_rules, None, &[], "", false)
+}
+
+pub(crate) fn build_reviewer_prompt_with_mode(
+    objective: &str,
+    acceptance_criteria: &[String],
+    plan_titles: &[String],
+    diff_text: &str,
+    test_evidence: &str,
+    project_rules: &str,
+    review_mode: Option<&str>,
+    deferred_notes: &[String],
+    user_recent_steer: &str,
+    integration_root: bool,
+) -> String {
+    let strict = matches!(review_mode.map(str::trim), Some("strict"));
     let criteria_text = acceptance_criteria
         .iter()
         .enumerate()
@@ -576,6 +615,39 @@ pub(crate) fn build_reviewer_prompt(
     } else {
         truncate_chars(project_rules, 7_000).0
     };
+    let mut policy_lines = Vec::new();
+    if strict {
+        policy_lines.push("本轮为【严格审查档】：需没有 high/medium 问题且主要验收标准达成才可 pass。".to_string());
+    } else {
+        policy_lines.push("本轮为【实用交付档（pragmatic）】：只把真正导致①功能不可用或主链路跑不通、②资金/交易/数据安全风险（如自动误发布、未来函数、数据造假）、③安全越权或明确违背用户拍板的问题判为 `high`。普通体验细节、文档详略、mock/样本行数或内容差异、命名风格、非核心边界优化建议一律判 `low`（不要为找问题而抬成 medium）。只要没有 `high` 阻断项，`verdict` 就必须写 `\"pass\"`（low 建议可留在 findings 里作参考，不会阻断交付）；有任一 `high` 才写 `\"changes_requested\"`。".to_string());
+    }
+    policy_lines.push("**不要每轮换角度发明新的细枝末节问题**：上一轮已列出、但已在延期清单或非阻断范围里的点不得重复提；只聚焦真正影响本轮需求落地的实质问题。".to_string());
+    if integration_root {
+        policy_lines.push("**本次材料第 4 节是唯一一份已把各并行子任务改动三方合并好的「集成版本」完整代码树**（不再分散在各 worktree 碎片中，也已含各 worker 新文件），请直接把它当成最终合并产物审；不得以「主目录未合并/代码分散在多个 worktree」为由判失败。".to_string());
+    } else {
+        policy_lines.push("并行 worktree 模式下代码在各 Worktree 段中、通过后系统才自动合并，不得以「主目录暂未合并这些文件」单独判失败；合并后各 worktree 文件落在同一项目相对路径下，跨模块相对路径 import 在合并后是成立的（不要因单 worktree 目录内暂时看不到兄弟目录文件就判 import 错误）。".to_string());
+    }
+    if !deferred_notes.is_empty() {
+        let list = deferred_notes
+            .iter()
+            .take(30)
+            .map(|n| format!("- {}", truncate_chars(n, 240).0))
+            .collect::<Vec<_>>()
+            .join("\n");
+        policy_lines.push(format!("已登记为非阻断延期优化项（用户已同意本轮先交付、下一轮再处理，**本轮严禁重复提出**）：\n{list}"));
+    }
+    if !user_recent_steer.trim().is_empty() {
+        policy_lines.push(format!(
+            "用户最近几轮在总入口的原话补充（由旧到新，优先级高于第 2 节 Planner 旧措辞；其中用户明确说「不做/不算/放到下一步/先忽略/不用再改」的事项一律不得作为失败依据）：\n{}",
+            truncate_chars(user_recent_steer, 2400).0
+        ));
+    }
+    let policy_section = policy_lines.join("\n");
+    let rule3_or_4 = if strict {
+        "`verdict` 仅当没有 high/medium 问题且主要验收标准（按上述优先级口径）达成时才为 \"pass\"，否则为 \"changes_requested\"".to_string()
+    } else {
+        "严格按上方【实用交付档】口径给 verdict（0 条 high 即 \"pass\"）".to_string()
+    };
     format!(
         "你是独立的代码验收 Reviewer。你与执行该任务的模型相互独立、只读验收，**不要**也不允许修改任何代码或文件。\n\
          你只依据下方客观材料进行判断（你不会看到 Executor 的思维链或自述总结，请独立核实代码差异与测试证据）。\n\n\
@@ -585,11 +657,11 @@ pub(crate) fn build_reviewer_prompt(
          【4. 代码 git diff（含新增未跟踪代码文件，已按目录分治限额）】\n{}\n\n\
          【5. 测试与命令事实证据】\n{}\n\n\
          【6. 项目既有规则与用户历史拍板口径（来自项目 CLAUDE.md）】\n{}\n\n\
+         【7. 审查档位、集成口径与用户近期拍板（必须遵守）】\n{}\n\n\
          审查优先级与边界（必须遵守）：\n\
-         1. **第 6 节用户历史拍板/项目既有规则优先于第 2 节 Planner 转述的验收字面措辞**：若两者冲突（例如第 6 节已明确指定某截图来源/数据来源，而第 2 节写了另一种），**以第 6 节用户拍板口径为准**——实现遵循用户拍板时**不得据此判 high/medium 失败**（可在 summary 或 checkedCriteria 注明「按用户既有拍板口径核对通过」）。\n\
-         2. **协同不自动 git commit 属正常边界**：本协同按系统规则把代码改动保留在工作区、不自动执行 git commit（是否提交由用户决定），**不得仅因「未执行 git commit / 未提交」就判 high/medium 失败**（只审代码功能、安全与验收口径本身）。\n\
-         3. 并行 worktree 模式下代码在各 Worktree 段中、通过后系统才自动合并，不得以「主目录暂未合并这些文件」单独判失败；合并后各 worktree 文件会落在同一项目相对路径下，因此跨模块相对路径 import 在合并后是成立的（不要因单 worktree 目录内暂时看不到兄弟目录文件就判 import 错误，但引用完全不存在于任何 worktree 的模块仍应指出）。\n\
-         4. 审查重点：功能是否满足原始需求与有效验收标准、边界条件/空值/并发安全、是否误改无关逻辑、测试证据是否充分、是否引入明显 bug 或安全风险。避免每轮提出不同细枝末节的风格性 low 问题；`verdict` 仅当没有 high/medium 问题且主要验收标准（按上述优先级口径）达成时才为 \"pass\"，否则为 \"changes_requested\"；\
+         1. **第 6、7 节用户历史拍板/最新原话与项目既有规则优先于第 2 节 Planner 转述的验收字面措辞**：若两者冲突，以用户拍板口径为准——实现遵循用户拍板时**不得据此判 high/medium 失败**。凡属于 Planner 自行扩写、而用户原文并未要求且超出本轮范围的「上线后连续观察 N 天」或外部未提供资源才能验证的项，按非阻断或后续步骤处理，不得据此判 high 卡死交付。\n\
+         2. **协同不自动 git commit 属正常边界**：代码改动保留在工作区/集成工作区属正常流程，**不得仅因「未执行 git commit / 未提交」就判 high/medium 失败**（只审代码功能、安全与验收口径本身）。\n\
+         3. 审查重点：功能是否满足原始需求与有效验收标准、边界条件/空值/并发安全、是否误改无关逻辑、测试证据是否充分、是否引入明显 bug 或安全风险。{rule4}；\
          `findings` 逐条列出具体可定位的问题（`severity` 取 high|medium|low，`file` 填具体文件路径，`issue` 具体并保留涉及的关键函数/配置标识符，`suggestion` 简短修复方向）；`checkedCriteria` 逐条给出验收标准通过与否。",
         truncate_chars(objective, 6000).0,
         truncate_chars(&criteria_text, 3000).0,
@@ -597,6 +669,8 @@ pub(crate) fn build_reviewer_prompt(
         truncate_chars(diff_text, 80_000).0,
         truncate_chars(test_evidence, 16_000).0,
         rules_section,
+        policy_section,
+        rule4 = rule3_or_4,
     )
 }
 
@@ -611,8 +685,9 @@ pub(crate) fn build_planner_prompt_with_context(objective: &str, max_subtasks: u
          注意：你是只读规划角色且当前不开放文件工具，请结合下方提供的项目画像进行规划，不要臆造不存在的脚本命令；不要修改文件。\n\n\
          【任务原文】\n{}\n\n【项目简要画像（宿主只读采集）】\n{}\n\n\
          要求：\n\
-         - `goal` 一句话概括目标；`acceptanceCriteria` 给 3–8 条可检验标准；`steps` 给 3–12 个有序执行步骤（含关键文件提示 `filesHint`）。\n\
-         - 若任务可拆成相互独立、适合交给不同子会话并行实现的子任务，给 `suggestedSubtasks`（最多 {} 个，各自写明完整可执行 `prompt`）；不适合拆或耦合紧则返回空数组。\n\
+         - `goal` 一句话概括目标；`acceptanceCriteria` 只给 **3–5 条「本轮在本地/当场可验证」的核心硬标准**（不超过 5 条）；`steps` 给 3–10 个有序执行步骤（含关键文件提示 `filesHint`）。\n\
+         - **严禁把以下内容写进阻断 `acceptanceCriteria`**：上线后连续观察 N 天/未来多日运行表现、需要用户另行提供的外部数据源/账号权限尚未具备才能验证的部分、文档详尽程度或格式美观；这类事项写进 `risks` 或后续计划步骤即可。\n\
+         - **并行拆分克制原则**：跨模块接口强耦合、需要共享同一入口/清单/配置的活优先用**单个执行者在同一目录串行做完**（`suggestedSubtasks` 返回空数组）；只有文件边界非常清晰、互不修改同一批公共文件、互不依赖未合并接口的子任务才给 `suggestedSubtasks`（最多 {} 个，各自写明完整可执行 `prompt` 与严格文件边界 `filesHint`）。\n\
          - `risks` 列出最多 5 个主要风险点；\n\
          - **验收标准必须遵循项目既有规则与用户历史拍板口径**：若下方项目画像的「项目既有规则」中已有用户明确拍板的口径（例如指定数据来源/截图方式），验收标准直接沿用该口径，绝不写出与之冲突的验收条款。",
         truncate_chars(objective, 10_000).0,
@@ -1550,7 +1625,18 @@ pub async fn collab_run_reviewer(
     })
     .await
     .unwrap_or_default();
-    let prompt = build_reviewer_prompt(&input.objective, &criteria, &plan_titles, &diff_text, &full_test_evidence, &project_rules);
+    let prompt = build_reviewer_prompt_with_mode(
+        &input.objective,
+        &criteria,
+        &plan_titles,
+        &diff_text,
+        &full_test_evidence,
+        &project_rules,
+        input.review_mode.as_deref(),
+        &input.deferred_notes,
+        &input.user_recent_steer,
+        input.integration_root,
+    );
 
     let out = run_headless_assist(HeadlessAssistOpts {
         agent: "claude".to_string(),
@@ -1569,6 +1655,7 @@ pub async fn collab_run_reviewer(
     }
     let round_num = input.round.max(1);
     let mut review = parse_review_output(out.structured.as_ref(), &out.text, round_num, started.elapsed().as_millis() as u64)?;
+    review.effective_pass = policy::compute_effective_pass_for_mode(&review.verdict, &review.findings, input.review_mode.as_deref());
     review.model_label = model_label;
     review.reviewer_model_id = model_base_id;
     review.cross_model_applied = cross_applied;
@@ -1673,6 +1760,17 @@ pub(crate) fn sanitize_run_for_save(mut run: CollabRunRecord) -> Result<CollabRu
     }
     run.active_target_task_ids.truncate(16);
     run.spin_guard_grace_remaining = run.spin_guard_grace_remaining.min(10);
+    if let Some(m) = run.review_mode.as_deref() {
+        let norm = if m.trim() == "strict" { "strict" } else { "pragmatic" };
+        run.review_mode = Some(norm.to_string());
+    }
+    if run.deferred_review_notes.len() > 30 {
+        run.deferred_review_notes = run.deferred_review_notes.split_off(run.deferred_review_notes.len() - 30);
+    }
+    for note in &mut run.deferred_review_notes {
+        *note = truncate_chars(note, 300).0;
+    }
+    run.integration_conflict_rounds = run.integration_conflict_rounds.min(20);
     Ok(run)
 }
 
@@ -1896,6 +1994,13 @@ mod tests {
             worker_assignments: vec![],
             active_target_task_ids: vec![],
             spin_guard_grace_remaining: 0,
+            review_mode: None,
+            deferred_review_notes: vec![],
+            integration_worktree_path: None,
+            integration_base_ref: None,
+            integration_conflict_pending: false,
+            integration_conflict_rounds: 0,
+            skip_review_once: false,
         };
         let clean = sanitize_run_for_save(r.clone()).unwrap();
         assert!(clean.parallel_workers, "difficulty 4 parallel_workers allowed by system rule on save");
@@ -2034,6 +2139,10 @@ mod tests {
                 verify_cwd: Some(proj.to_string_lossy().into_owned()),
                 base_ref: None,
                 round: 1,
+                review_mode: None,
+                deferred_notes: vec![],
+                user_recent_steer: String::new(),
+                integration_root: false,
             },
         )
         .await
@@ -2207,6 +2316,13 @@ mod steer_tests {
             }],
             active_target_task_ids: vec!["t1".into()],
             spin_guard_grace_remaining: 15,
+            review_mode: None,
+            deferred_review_notes: vec![],
+            integration_worktree_path: None,
+            integration_base_ref: None,
+            integration_conflict_pending: false,
+            integration_conflict_rounds: 0,
+            skip_review_once: false,
         };
         let clean = sanitize_run_for_save(r.clone()).unwrap();
         assert_eq!(clean.worker_assignments.len(), 1);
@@ -2235,6 +2351,33 @@ mod steer_tests {
         assert!(legacy.active_target_task_ids.is_empty());
     }
 
+
+    #[test]
+    fn reviewer_pragmatic_prompt_and_planner_prompt_boundaries() {
+        let p = build_reviewer_prompt_with_mode(
+            "需求",
+            &["标准1".to_string()],
+            &[],
+            "diff",
+            "ev",
+            "规则",
+            None,
+            &["medium: 样本行数差异".to_string()],
+            "用户：持仓不对外写，本期先本地跑通",
+            true,
+        );
+        assert!(p.contains("【实用交付档（pragmatic）】") || p.contains("实用交付档"));
+        assert!(p.contains("0 条 high") || p.contains("没有 `high`"));
+        assert!(p.contains("样本行数差异"), "延期项必须注入防重复提出");
+        assert!(p.contains("持仓不对外写"), "用户最新原话必须注入");
+        assert!(p.contains("唯一一份已把各并行子任务改动三方合并好"), "集成单根说明必须注入");
+        assert!(p.contains("不得重复提") || p.contains("严禁重复提出"));
+        let s = build_reviewer_prompt_with_mode("需求", &[], &[], "d", "e", "", Some("strict"), &[], "", false);
+        assert!(s.contains("严格审查档"));
+
+        let pp = build_planner_prompt_with_context("部署两个模型", 4, "");
+        assert!(pp.contains("3–5 条") && pp.contains("严禁把以下内容写进阻断") && pp.contains("并行拆分克制原则"));
+    }
 
     #[test]
     fn steer_decide_uses_router_fast_tier_not_slow_deep_planner() {

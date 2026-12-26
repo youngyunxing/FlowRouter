@@ -129,6 +129,35 @@ export function computeEffectivePassJs(review: Pick<CollabReview, "verdict" | "f
   return review.verdict === "pass" && review.findings.every((f) => f.severity === "low");
 }
 
+/** 审查档位硬复核：默认 pragmatic（0 条 high 阻断即过，medium/low 不卡交付）；strict 为旧严格规则。 */
+export function computeEffectivePassForMode(
+  review: Pick<CollabReview, "verdict" | "findings">,
+  mode?: string | null,
+): boolean {
+  if ((mode ?? "pragmatic") === "strict") return computeEffectivePassJs(review);
+  return review.findings.every((f) => f.severity !== "high");
+}
+
+/** 上下文防爆后缀：让所有协同子 Agent 养成「重定向日志只 tail、精简测试输出」的习惯，避免单会话膨胀到几十万 token。 */
+export const OUTPUT_HYGIENE_SUFFIX =
+  `\n\n【上下文与输出卫生（务必遵守）】运行测试/脚本请优先用精简输出参数（如 pytest -q --tb=short）或把完整输出重定向到日志文件后只读取末尾关键结果（每次 ≤60 行）；` +
+  `不要把几百上千行日志、大 CSV 或多文件全量 diff 原文直接刷进会话；读文件按精确路径与小范围片段读取，减少无关上下文堆积。`;
+
+/** 轻量执行/微调指令判定：命中「跑一遍看效果」类实跑演示或纯标题/叫法/文案微调时，本轮跑完不强制全套 Reviewer 大审查与自动合并。 */
+export function shouldSkipReviewForInstruction(instruction: string): boolean {
+  const t = (instruction || "").replace(/\s+/g, " ").trim();
+  if (!t) return false;
+  if (/重构|重新设计|从零|架构改造|重写模块/.test(t)) return false;
+  if (/跑一遍|跑一下|跑一次|实跑|试跑|运行一遍|运行一次|执行一遍|走一遍|看一下效果|看看效果|演示一下|重新跑一遍|再跑一遍|重新生成一次/.test(t)) {
+    return true;
+  }
+  if (t.length <= 60) {
+    if (/^(名字|标题|名称)(叫做|叫|改成|改为)/.test(t)) return true;
+    if (/(栏目名|署名|标题|名字|配色|颜色|字体|字号|措辞).{0,12}(改成|改为|换成|统一叫)/.test(t)) return true;
+  }
+  return false;
+}
+
 export function buildExecutorPrompt(objective: string, plan: CollabPlan): string {
   const criteria = plan.acceptanceCriteria.map((c, i) => `${i + 1}. ${c}`).join("\n");
   const steps = plan.steps
@@ -148,7 +177,8 @@ export function buildWorkerPrompt(
   return (
     `你是并行 Worker 之一，当前位于独立 git worktree（你的任务工作目录）。\n【总体背景】\n${objective}\n\n` +
     `【分配给你的子任务：${sub.title}】\n${sub.prompt}\n${sub.filesHint ? `参考范围：${sub.filesHint}\n` : ""}\n` +
-    `要求：只完成本子任务范围并运行相关验证；可在当前 worktree 分支本地 git commit 以便独立 Reviewer 审查（不要 push、不要合并其他分支）；主工作区合并由系统自动处理，是否提交主分支由用户决定。`
+    `要求：只完成本子任务范围并运行相关验证；可在当前 worktree 分支本地 git commit 以便独立 Reviewer 审查（不要 push、不要合并其他分支）；主工作区合并由系统自动处理，是否提交主分支由用户决定。` +
+    OUTPUT_HYGIENE_SUFFIX
   );
 }
 
@@ -159,7 +189,8 @@ export function buildFixPrompt(objective: string, review: CollabReview): string 
   return (
     `独立 Reviewer 审查了你上一轮的代码改动，发现以下需要修改的问题（审查结论：${review.summary || review.verdict}）。\n\n` +
     `【原始需求】\n${objective}\n\n【Reviewer findings】\n${list || review.summary}\n\n` +
-    `请逐条核实并修复真实存在的问题（若某条误报请在最终说明理由），完成后重新运行相关测试；改动保留在工作区，**不要执行 git commit / git push**。`
+    `请逐条核实并修复真实存在的问题（若某条误报请在最终说明理由），完成后重新运行相关测试；改动保留在工作区，**不要执行 git commit / git push**。` +
+    OUTPUT_HYGIENE_SUFFIX
   );
 }
 
@@ -179,6 +210,8 @@ export function collabStageLabel(run: Pick<CollabRunRecord, "stage" | "fixRounds
       return "Reviewer 独立审查中";
     case "paused_budget":
       return "已暂停（等待你决策）";
+    case "awaiting_instruction":
+      return "待你指示（已完成本轮轻任务）";
     case "done":
       return "协同已完成";
     case "cancelled":
@@ -326,7 +359,8 @@ export function buildAutoContinuePrompt(objective: string): string {
     `此前自动编排因应用重启或连接中断暂停，现已自动恢复你的执行角色。请检查当前工作区进度：\n` +
     `- 如果当前阶段分配给你的工作已经完成，请直接运行必要的验证/测试并简要汇报结果与产物位置；\n` +
     `- 如果还没有完成，请接着未完成的进度继续实现并完成自测验证（背景目标：${objective.trim().slice(0, 200)}）。\n` +
-    `所有改动保留在工作区，不要执行 git commit 或 git push。`
+    `所有改动保留在工作区，不要执行 git commit 或 git push。` +
+    OUTPUT_HYGIENE_SUFFIX
   );
 }
 
@@ -337,7 +371,8 @@ export function buildSteerPromptForWorker(objective: string, instruction: string
     `【协同总入口 · 用户调整指令（请优先响应）】\n${ins}\n\n` +
     `（背景：你正在参与协同目标「${objective.trim().slice(0, 260)}」。以上是用户在协同总入口给你的最新要求，请在当前工作区已有进展基础上按此调整：` +
     `若要求你暂停/待命某个方向，请只做最小必要收尾后停下等待后续通知，不要自行扩大范围；若要求继续或修改实现，完成后运行相关自测/测试验证。` +
-    `所有改动保留在当前工作区，不要执行 git commit 或 git push；最后用简洁中文说明你做了什么、当前状态如何。）`
+    `所有改动保留在当前工作区，不要执行 git commit 或 git push；最后用简洁中文说明你做了什么、当前状态如何。）` +
+    OUTPUT_HYGIENE_SUFFIX
   );
 }
 
@@ -427,7 +462,7 @@ export function pickCollabTargetForExplicitSteer(
 export function pickCollabRunForRemoteSteer(runs: readonly CollabRunRecord[]): CollabRunRecord | null {
   const candidates = runs.filter((r) => r.stage !== "cancelled");
   if (candidates.length === 0) return null;
-  const activeLike = candidates.filter((r) => isCollabActiveStage(r.stage) || r.stage === "paused_budget" || r.stage === "failed");
+  const activeLike = candidates.filter((r) => isCollabActiveStage(r.stage) || r.stage === "paused_budget" || r.stage === "failed" || r.stage === "awaiting_instruction");
   const pool = activeLike.length > 0 ? activeLike : candidates;
   return [...pool].sort((a, b) => b.updatedAt - a.updatedAt)[0];
 }
@@ -438,7 +473,7 @@ export function pickCollabRunForProject(runs: readonly CollabRunRecord[], projec
     .filter((r) => r.projectId === projectId && r.stage !== "cancelled")
     .sort((a, b) => b.updatedAt - a.updatedAt);
   if (own.length === 0) return null;
-  const activeLike = own.find((r) => isCollabActiveStage(r.stage) || r.stage === "paused_budget" || r.stage === "failed");
+  const activeLike = own.find((r) => isCollabActiveStage(r.stage) || r.stage === "paused_budget" || r.stage === "failed" || r.stage === "awaiting_instruction");
   return activeLike ?? own[0] ?? null;
 }
 
@@ -608,6 +643,9 @@ export function makeInitialRunRecord(
     steerMessages: [],
     pendingSteers: [],
     spinGuardGraceRemaining: 0,
+    reviewMode: "pragmatic",
+    deferredReviewNotes: [],
+    skipReviewOnce: false,
   };
 }
 
@@ -630,23 +668,35 @@ export function buildReviewerInvokeInput(
     pushWt(primaryTask.worktreePath);
   }
 
+  const useInteg = Boolean(run.integrationWorktreePath) && isParallel;
+  // sessionCwd 只用于校验 sessionPath 归属（必须仍是 primaryTask 自己的 cwd，否则后端归属校验会拒绝读取测试事实）
   const sessionCwd = primaryTask ? primaryTask.worktreePath ?? project.path : project.path;
-  const projectRoot = isParallel ? project.path : primaryTask?.worktreePath ?? project.path;
-  const verifyCwd = isParallel ? project.path : primaryTask?.worktreePath ?? project.path;
+  const projectRoot = useInteg ? run.integrationWorktreePath! : isParallel ? project.path : primaryTask?.worktreePath ?? project.path;
+  const verifyCwd = useInteg ? run.integrationWorktreePath! : isParallel ? project.path : primaryTask?.worktreePath ?? project.path;
+  const userRecentSteer = (run.steerMessages ?? [])
+    .filter((m) => m.role === "user")
+    .slice(-5)
+    .map((m) => `• ${m.text.replace(/\s+/g, " ").slice(0, 300)}`)
+    .join("\n")
+    .slice(0, 1500);
 
   return {
     objective: run.objective,
     acceptanceCriteria: plan?.acceptanceCriteria ?? [],
     planTitles: plan ? plan.steps.map((s) => s.title) : [],
-    projectRoot,
-    worktreeRoots,
+    projectRoot: useInteg ? run.integrationWorktreePath! : projectRoot,
+    worktreeRoots: useInteg ? [] : worktreeRoots,
     sessionPath: primaryTask?.claudeSessionPath ?? null,
     sessionCwd,
     verifyCommand: run.allowVerify ? run.verifyCommand ?? null : null,
     allowVerify: Boolean(run.allowVerify && run.verifyCommand),
     verifyCwd,
-    baseRef: primaryTask?.baseBranch ?? null,
+    baseRef: useInteg ? run.integrationBaseRef ?? null : primaryTask?.baseBranch ?? null,
     round: run.reviews.length + 1,
+    reviewMode: run.reviewMode ?? "pragmatic",
+    deferredNotes: run.deferredReviewNotes ?? [],
+    userRecentSteer,
+    integrationRoot: useInteg,
   };
 }
 
@@ -655,7 +705,7 @@ export function decideAfterReview(
   run: Pick<CollabRunRecord, "reviews" | "fixRoundsCompleted"> & { limits: CollabRunLimits },
   review: CollabReview,
 ): { stage: "done" | "fixing"; note: string } {
-  const effectivePass = computeEffectivePassJs(review);
+  const effectivePass = review.effectivePass;
   if (effectivePass) {
     const crossNote =
       review.crossModelApplied === false
@@ -958,7 +1008,8 @@ export function buildParallelWorkerFixPrompt(
       ? `\n【其他并行模块的 worktree（只读参考接口，勿直接改对方文件）】所有并行 worktree 在审查通过后合并回同一项目目录的对应相对路径下：\n${siblingWorktrees
           .map((w) => `- ${w.title}：${w.worktreePath ?? "（路径未记录）"}`)
           .join("\n")}\n若分配给你的问题包含统一主编排入口/跨模块整合（如新建 run_daily.py），请在你**自己的 worktree 对应相对路径**下新建该入口并引用合并后的同级模块相对路径；需要核对兄弟模块接口签名时可只读参考上面列出的路径。`
-      : "")
+      : "") +
+    OUTPUT_HYGIENE_SUFFIX
   );
 }
 

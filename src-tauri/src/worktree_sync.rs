@@ -77,7 +77,7 @@ fn sha256_hex(data: &[u8]) -> String {
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn prepare_tmp_dir() -> Result<PathBuf, String> {
+pub(crate) fn prepare_tmp_dir() -> Result<PathBuf, String> {
     let home = crate::platform::home_dir().ok_or_else(|| "找不到用户目录".to_string())?;
     let dir = home.join(".nezha").join("worktree-sync");
     ensure_private_dir(&dir)?;

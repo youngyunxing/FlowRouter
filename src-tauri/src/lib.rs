@@ -30,6 +30,7 @@ mod unified_session;
 mod remote_hub;
 mod wechat;
 mod worktree_sync;
+mod collab_integration;
 pub mod flow_tool;
 
 use session::ClaudeSessionInfo;
@@ -359,6 +360,8 @@ pub fn run() {
             collab::collab_list_runs,
             worktree_sync::worktree_merge_to_workspace,
             worktree_sync::worktree_commit_and_merge,
+            collab_integration::worktree_sync_integration,
+            collab_integration::worktree_merge_integration_to_workspace,
             cc_bridge::cc_bridge_get_status,
             cc_bridge::cc_bridge_start_feishu_bind,
             cc_bridge::cc_bridge_open_auth_page,

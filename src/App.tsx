@@ -2218,8 +2218,14 @@ function App() {
     resumeTaskWithPrompt: (task, prompt) => resumeDispatchTask(task, prompt, undefined, true),
     autoResumeReady: startupResumeSettled,
     jumpToTask: (projectId, taskId) => navigateToDispatchTask(projectId, taskId),
-    mergeWorktreesToWorkspace: async ({ projectId, taskIds }) => {
-      const r = await invoke<WorkspaceMergeReport>("worktree_merge_to_workspace", { projectId, taskIds });
+    mergeWorktreesToWorkspace: async ({ projectId, taskIds, integrationPath, runId }) => {
+      const r = integrationPath
+        ? await invoke<WorkspaceMergeReport>("worktree_merge_integration_to_workspace", {
+            projectId,
+            runId: runId ?? "run",
+            integrationPath,
+          })
+        : await invoke<WorkspaceMergeReport>("worktree_merge_to_workspace", { projectId, taskIds });
       return { summary: r.summary };
     },
   });
@@ -2247,7 +2253,8 @@ function App() {
     const project = projectsRefForDispatch.current.find((p) => p.id === a.decision.projectId);
     if (!project || !a.prompt.trim()) return false;
     const d = a.decision;
-    const executorModelId = a.modelId ?? d.modelId ?? null;
+    // 仅用户显式指定模型时才覆盖；默认交给协同 Hook 解析 fast 档（DeepSeek），不再默认绑路由的 deep/Kimi
+    const executorModelId = a.modelId ?? null;
     // startFromConfirm 直接启动 runner 并展示底部进度卡，不弹预算确认窗；返回 runId 供审计与统一会话记录精确绑定
     return collab.startFromConfirm({
       projectId: project.id,

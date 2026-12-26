@@ -1080,6 +1080,20 @@ export interface CollabRunRecord {
   activeTargetTaskIds?: string[];
   /** 人工确认继续/给新口径后剩余的「原地打转」宽限审查轮数（>0 时不判打转暂停并递减，保证先真修代码不秒停） */
   spinGuardGraceRemaining?: number;
+  /** 审查严格度档位：默认 pragmatic（0 high 阻断即过，medium/low 记延期清单）；strict 为旧版全 pass 零 high/medium */
+  reviewMode?: string;
+  /** 实用交付档下通过时记入的非阻断延期优化项（不卡本轮交付、下次审查不重复提） */
+  deferredReviewNotes?: string[];
+  /** 并行协同独立集成工作区路径（先合并再审的唯一合并代码树，位于 .nezha/worktrees/integ-*） */
+  integrationWorktreePath?: string | null;
+  /** 集成工作区基线 commit（Reviewer diff 对比基线，防干净分支 git diff HEAD 为空） */
+  integrationBaseRef?: string | null;
+  /** 当前正在处理集成工作区合并冲突（本轮 executing 是解冲突回合而非普通开发回合） */
+  integrationConflictPending?: boolean;
+  /** 本轮连续解集成冲突已尝试轮数（>=3 仍冲突则暂停喊人，不无限空转） */
+  integrationConflictRounds?: number;
+  /** 轻指令（如「跑一遍看效果」「改标题叫法」）：本轮完成后跳过全面 Reviewer 复审与自动合并，转待用户指示 */
+  skipReviewOnce?: boolean;
 }
 
 export interface CollabSteerMessage {

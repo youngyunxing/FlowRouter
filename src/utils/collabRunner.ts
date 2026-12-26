@@ -8,8 +8,9 @@ import {
   buildSteerPromptForWorker,
   sanitizeSteerActionsJs,
   buildWorkerPrompt,
-  computeEffectivePassJs,
+  computeEffectivePassForMode,
   decideAfterReview,
+  shouldSkipReviewForInstruction,
   evaluateExecutorTurn,
   isUserManualPause,
   formatLiveTurnStatusNote,
@@ -68,6 +69,19 @@ export interface CollabRunnerIO {
   getTaskProgressSignals?(taskIds: string[]): Promise<Array<{ taskId: string; sessionBytes: number; sessionMtimeMs: number }>>;
   /** 可选：把「deepseek」「kimi」等目标关键字解析为 models.json 里的基础 modelId（供会话级切模型传 --model） */
   resolveModelIdForKey?(targetKey: string): Promise<string | null>;
+  /** 可选：并行协同先合并到独立集成工作区（不动主目录），finalizeOnly=true 用于冲突解完后的收尾提交 */
+  syncIntegrationWorktree?(args: {
+    projectId: string;
+    runId: string;
+    taskIds: string[];
+    finalizeOnly: boolean;
+  }): Promise<{
+    integrationPath: string;
+    baseRef?: string;
+    hasConflicts: boolean;
+    conflictFiles: string[];
+    summary: string;
+  }>;
   steerDecide?(args: {
     runId: string;
     objective: string;
@@ -128,8 +142,10 @@ export interface CollabRunnerCallbacks {
   /** 可选：真正需要本人确认/处理的例外（连续重试失败、自愈无效、等权限确认）主动通知（推送微信/飞书） */
   notifyHumanNeeded?(reason: string, objective: string): void;
   cancelTask(task: Task): Promise<void>;
-  /** 协同结束时把并行 worktree 改动自动原子合入主工作区（不 commit、不动 HEAD） */
-  mergeWorktreesToWorkspace?: (args: { projectId: string; taskIds: string[] }) => Promise<{ summary: string }>;
+  /** 可选：对上下文过大的空闲子 Agent 执行 /compact（由外部 Hook 实现，runner 内 best-effort 调用） */
+  compactTaskContext?(task: Task): Promise<boolean>;
+  /** 协同结束时把并行 worktree（或已通过审查的集成工作区 integrationPath）改动自动原子合入主工作区（不 commit、不动 HEAD） */
+  mergeWorktreesToWorkspace?: (args: { projectId: string; taskIds: string[]; integrationPath?: string; runId?: string }) => Promise<{ summary: string }>;
 }
 
 export interface CollabRunnerClock {
@@ -146,6 +162,10 @@ export function defaultCollabClock(): CollabRunnerClock {
 
 function errText(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
+}
+
+function tProjectPath(task: Task, projects: Project[]): string {
+  return task.worktreePath ?? projects.find((p) => p.id === task.projectId)?.path ?? "";
 }
 
 function isActiveStatus(status: string): boolean {
@@ -341,7 +361,12 @@ export class CollabRunner {
     this.mergeTriggeredRuns.add(runId);
     void (async () => {
       try {
-        const res = await cb({ projectId: run.projectId, taskIds: run.workerTaskIds });
+        const res = await cb({
+          projectId: run.projectId,
+          runId: run.runId,
+          taskIds: run.workerTaskIds,
+          ...(run.integrationWorktreePath ? { integrationPath: run.integrationWorktreePath } : {}),
+        });
         if (!res.summary) return;
         if (this.getRun(runId)?.stage !== "done") return;
         this.patch(runId, null, (cur) =>
@@ -485,6 +510,7 @@ export class CollabRunner {
       (r) => ({
         ...r,
         limits,
+        skipReviewOnce: shouldSkipReviewForInstruction(cleanIns),
         stage: "executing",
         stageStartedAt: now,
         executorStartedAt: now,
@@ -691,6 +717,35 @@ export class CollabRunner {
     const reconciled = reconcileWorkerAssignments(cur, tasks);
     if (reconciled.length > 0) {
       this.patch(runId, null, (r) => ({ ...r, workerAssignments: reconcileWorkerAssignments(r, this.callbacks.getTasks()) }));
+    }
+  }
+
+  /** 子 Agent 上下文超过阈值（默认 22 万 token）且当前空闲时，先 best-effort 做一次 /compact 再派修复，防 50 万 token 越修越慢。 */
+  private async compactWorkerIfHuge(run: CollabRunRecord, task: Task): Promise<void> {
+    if (!this.callbacks.compactTaskContext) return;
+    if (task.status !== "idle" && task.status !== "awaiting_review") return;
+    const sp = taskSessionPath(task);
+    if (!sp) return;
+    const projects = this.callbacks.getProjects();
+    let ctxTokens: number;
+    try {
+      const u = await this.io.getSessionUsage(sp, tProjectPath(task, projects));
+      ctxTokens = u.contextTokens || 0;
+    } catch {
+      return;
+    }
+    if (ctxTokens < 220_000) return;
+    try {
+      const ok = await this.callbacks.compactTaskContext(task);
+      if (ok) {
+        this.appendSteerMessage(
+          run.runId,
+          "hub",
+          `🧹 检测到子 Agent「${this.assignmentTitleFor(run, task.id)}」会话上下文已约 ${Math.round(ctxTokens / 1000)}K tokens，修前已自动做一次 /compact 瘦身，避免长上下文越修越慢。`,
+        );
+      }
+    } catch {
+      /* best-effort：compact 失败不阻塞修复下发 */
     }
   }
 
@@ -1000,6 +1055,7 @@ export class CollabRunner {
     this.patch(runId, null, (r) => ({
       ...r,
       steerEpoch: (r.steerEpoch ?? 0) + 1,
+      skipReviewOnce: shouldSkipReviewForInstruction(instruction),
       pendingSteers: [...(r.pendingSteers ?? []), ...items].slice(-32),
       activeTargetTaskIds: intendedIds,
     }));
@@ -1073,6 +1129,10 @@ export class CollabRunner {
       const task = this.callbacks.getTasks().find((t) => t.id === item.taskId);
       if (!task) {
         this.removePendingSteer(runId, item);
+        this.patch(runId, null, (r) => ({
+          ...r,
+          activeTargetTaskIds: (r.activeTargetTaskIds ?? []).filter((id) => id !== item.taskId),
+        }));
         summary.failed.push(`${item.taskId}（任务记录不存在）`);
         continue;
       }
@@ -1612,9 +1672,177 @@ export class CollabRunner {
           return this.stepRun(runId, ctrl);
         }
 
-        // 3. 本轮正常完成切到审查（本轮跑稳了：清零执行器异常恢复计数，下次再出问题重新给满 5 次自愈机会）
+        // 3. 本轮正常完成（本轮跑稳了：清零执行器异常恢复计数，下次再出问题重新给满 5 次自愈机会）
         this.stallNudgeCounts.delete(runId);
         this.autoFailCounts.delete(`${runId}:executing-failed`);
+
+        // D. 轻指令（「跑一遍看看效果」「改标题叫法」等）：完成即汇报实跑结果，跳过全套 Reviewer 复审与自动合并，等用户看效果拍板
+        const afterTurn = this.getRun(runId) ?? fresh;
+        if (afterTurn.skipReviewOnce) {
+          const targetSet = afterTurn.activeTargetTaskIds?.length ? afterTurn.activeTargetTaskIds : targetIds;
+          const parts: string[] = [];
+          if (this.callbacks.getLatestReplyExcerpt) {
+            for (const id of targetSet) {
+              const t = this.callbacks.getTasks().find((x) => x.id === id);
+              if (!t) continue;
+              try {
+                const ex = (await this.callbacks.getLatestReplyExcerpt(t)).trim().replace(/\s+/g, " ").slice(0, 240);
+                parts.push(`• 「${t.name || t.prompt.slice(0, 16)}」：${ex || "本轮已执行完成（点开子 Agent 胶囊查看详细输出）"}`);
+              } catch {
+                parts.push(`• 「${t.name || t.prompt.slice(0, 16)}」：本轮已执行完成`);
+              }
+            }
+          }
+          if (!this.isCurrent(runId, ctrl)) return;
+          this.patch(runId, ctrl, (cur) => ({
+            ...cur,
+            skipReviewOnce: false,
+            stage: "awaiting_instruction",
+            stageStartedAt: this.clock.now(),
+            statusNote: "本轮轻任务（试跑/微调）已完成，已跳过全套复审且未合并主目录，等你验收效果后给下一步指示",
+            activeTargetTaskIds: [],
+          }));
+          this.ctrlMap.delete(runId);
+          this.appendSteerMessage(
+            runId,
+            "hub",
+            `✅ 已按你的要求完成这轮实跑/微调（轻量指令不跑全套 Reviewer 大审查，也暂未合并进主目录）：\n${parts.length > 0 ? parts.join("\n") : "子 Agent 已完成本轮执行，可点上方子 Agent 胶囊看实时终端与产物。"}\n看完效果满意就说下一步（如「合入主目录」「提交上线」），不满意直接说哪里要改。`,
+          );
+          return;
+        }
+
+        // A. 并行多 worker：先把各 worker 最新代码三方合并到独立集成工作区（不动主目录），有冲突先派负责人解冲突，无冲突后只审唯一合并版
+        if (afterTurn.parallelWorkers && afterTurn.workerTaskIds.length > 1 && this.io.syncIntegrationWorktree) {
+          const wasConflictRound = Boolean(afterTurn.integrationConflictPending);
+          let syncRes: Awaited<ReturnType<NonNullable<CollabRunnerIO["syncIntegrationWorktree"]>>> | null = null;
+          try {
+            syncRes = await this.io.syncIntegrationWorktree({
+              projectId: afterTurn.projectId,
+              runId,
+              taskIds: afterTurn.workerTaskIds,
+              finalizeOnly: wasConflictRound,
+            });
+          } catch {
+            syncRes = null;
+          }
+          if (!this.isCurrent(runId, ctrl)) return;
+          if (syncRes) {
+            if (syncRes.hasConflicts) {
+              const attempts = (afterTurn.integrationConflictRounds ?? 0) + 1;
+              if (attempts > 3) {
+                this.pauseForHumanConfirm(
+                  runId,
+                  ctrl,
+                  "executing",
+                  `集成工作区合并冲突连续 3 次自动处理仍未清干净（涉及文件：${syncRes.conflictFiles.slice(0, 6).join("、") || "未知"}），请给一句冲突取舍口径（例如「冲突文件以哪一方的改法为准」），你在下方说一句我就按你的口径继续`,
+                );
+                return;
+              }
+              // 选一个非 input_required 的负责人专门解集成目录里的冲突（优先 executorTaskId，不打扰弹菜单会话）
+              const memberIds = [afterTurn.executorTaskId, ...afterTurn.workerTaskIds].filter((x): x is string => Boolean(x));
+              const allTasks = this.callbacks.getTasks();
+              const candidates = [afterTurn.executorTaskId, ...memberIds]
+                .filter((x): x is string => Boolean(x))
+                .filter((id, idx, arr) => arr.indexOf(id) === idx);
+              const resolverId =
+                candidates.find((id) => {
+                  const t = allTasks.find((x) => x.id === id);
+                  return t && t.status !== "input_required";
+                }) ?? afterTurn.executorTaskId ?? afterTurn.workerTaskIds[0];
+              const resolverTask = allTasks.find((t) => t.id === resolverId);
+              if (!resolverTask || resolverTask.status === "input_required") {
+                this.pauseForHumanConfirm(runId, ctrl, "executing", "所有子 Agent 都在等待权限/提问菜单处理，暂无法派负责人解集成合并冲突，请先处理菜单");
+                return;
+              }
+              const conflictPrompt =
+                `【集成工作区合并冲突专项处理（只解冲突、不扩大范围）】\n` +
+                `系统已把各并行子任务的最新代码通过 git 三方合并汇总到独立集成工作区：\n${syncRes.integrationPath}\n` +
+                `以下 ${syncRes.conflictFiles.length} 个文件存在冲突标记（<<<<<<< / ======= / >>>>>>>）：\n` +
+                syncRes.conflictFiles.slice(0, 20).map((f) => `- ${f}`).join("\n") +
+                `\n\n请你只在上述集成工作区目录内编辑并解决这些文件的冲突（融合各方有效改动、彻底删净冲突标记行），` +
+                `**绝对不要改主项目目录，也不要改其他任何 worktree 目录的文件**；不要对主分支 git commit、不要 push。` +
+                `解完后用检索确认这些文件已无 <<<<<<< 或 >>>>>>> 残留标记，跑一下与该文件相关的轻量检查，然后简要汇报即可结束本轮（系统会自动提交集成快照并安排 Reviewer 审唯一合并版本）。` +
+                `\n【用户冲突取舍口径参考】若上方 Reviewer/总入口历史里有用户对这类冲突的明确拍板（比如重复模块只保留哪一套），优先按用户口径取舍。\n` +
+                `\n最近用户相关拍板原话：\n` +
+                (this.getRun(runId)?.steerMessages ?? [])
+                  .filter((m) => m.role === "user")
+                  .slice(-3)
+                  .map((m) => `- ${m.text.slice(0, 200)}`)
+                  .join("\n");
+              const sender = this.callbacks.sendFollowUpToExecutor ?? this.callbacks.resumeTaskWithPrompt;
+              let delivered = false;
+              for (let att = 1; att <= 3; att++) {
+                try {
+                  delivered = await sender(resolverTask, conflictPrompt);
+                } catch {
+                  delivered = false;
+                }
+                if (delivered) break;
+                if (att < 3) await this.clock.sleep(3_000);
+              }
+              if (!this.isCurrent(runId, ctrl)) return;
+              if (!delivered) {
+                this.pauseForHumanConfirm(runId, ctrl, "executing", `集成冲突解决指令未能送达到负责人「${this.assignmentTitleFor(afterTurn, resolverTask.id)}」（已重试 3 次），请检查子 Agent 终端状态后再试`);
+                return;
+              }
+              const nowC = this.clock.now();
+              this.patch(runId, ctrl, (cur) => ({
+                ...cur,
+                stage: "executing",
+                integrationWorktreePath: syncRes!.integrationPath,
+                integrationBaseRef: syncRes!.baseRef ?? cur.integrationBaseRef ?? null,
+                integrationConflictPending: true,
+                integrationConflictRounds: attempts,
+                activeTargetTaskIds: [resolverTask.id],
+                steerEpoch: (cur.steerEpoch ?? 0) + 1,
+                stageStartedAt: nowC,
+                executorStartedAt: nowC,
+                statusNote: `代码已合到独立集成工作区，正在解合并冲突（第 ${attempts}/3 轮，涉及 ${syncRes!.conflictFiles.length} 个文件），解完自动审查唯一合并版本…`,
+              }));
+              this.recordLedger(runId, [
+                {
+                  taskId: resolverTask.id,
+                  kind: "steer",
+                  instruction: `解集成工作区合并冲突（${syncRes.conflictFiles.slice(0, 8).join("、")}）`,
+                  ok: true,
+                  statusNote: `第 ${attempts}/3 轮解集成冲突已送达`,
+                },
+              ]);
+              if (attempts === 1) {
+                this.appendSteerMessage(
+                  runId,
+                  "hub",
+                  `🔀 已把各子 Agent 最新代码先三方合并到独立集成工作区（不动主目录，也不再拿三份分散碎片交叉审）。目前还有 ${syncRes.conflictFiles.length} 个文件有冲突，已派「${this.assignmentTitleFor(afterTurn, resolverTask.id)}」专门解冲突（最多 3 轮自动处理，解不掉再找你给取舍口径），解完直接审合并后的唯一完整版本。`,
+                );
+              }
+              return this.stepRun(runId, ctrl);
+            }
+
+            // 集成合并干净（或冲突解算 finalize 完成）→ 只审集成工作区唯一合并版
+            const firstTimeOrResolved = !afterTurn.integrationWorktreePath || wasConflictRound;
+            this.patch(runId, ctrl, (cur) => ({
+              ...cur,
+              integrationWorktreePath: syncRes.integrationPath,
+              integrationBaseRef: syncRes.baseRef ?? cur.integrationBaseRef ?? null,
+              integrationConflictPending: false,
+              integrationConflictRounds: 0,
+              stage: "reviewing",
+              stageStartedAt: this.clock.now(),
+              statusNote: "代码已在独立集成工作区合并完成，Reviewer 正在审查合并后的唯一完整版本",
+            }));
+            if (firstTimeOrResolved) {
+              this.appendSteerMessage(
+                runId,
+                "hub",
+                wasConflictRound
+                  ? "✅ 集成工作区的合并冲突已全部解决，接下来直接审查这份合并好的唯一完整版本（不再审三份分散 worktree 碎片）。"
+                  : "🔗 各子 Agent 代码已在独立集成工作区三方合并完成（无冲突），下面直接审查合并后的唯一完整版本，不再拿三份分散碎片互相挑接口。",
+              );
+            }
+            return this.stepRun(runId, ctrl);
+          }
+        }
+
         this.patch(runId, ctrl, (cur) => ({
           ...cur,
           stage: "reviewing",
@@ -1660,6 +1888,8 @@ export class CollabRunner {
                 const wtTask = this.callbacks.getTasks().find((t) => t.id === id);
                 return { title: titleById.get(id) || id, worktreePath: wtTask?.worktreePath };
               });
+            await this.compactWorkerIfHuge(curFix, task);
+            if (!this.isCurrent(runId, ctrl)) return;
             const prompt = buildParallelWorkerFixPrompt(
               curFix.objective,
               titleById.get(group.taskId) || task.name || group.taskId,
@@ -1727,6 +1957,8 @@ export class CollabRunner {
           this.failRun(runId, ctrl, "找不到 Executor 任务记录，无法下发修复");
           return;
         }
+        await this.compactWorkerIfHuge(run, task);
+        if (!this.isCurrent(runId, ctrl)) return;
         const fixPrompt =
           buildFixPrompt(run.objective, lastReview) +
           "\n\n【口径与边界提醒】若某条 Reviewer 意见与项目 CLAUDE.md 中用户已明确拍板的规则冲突（例如已指定截图/数据来源），**以用户项目规则为准**并在说明中写明理由，不要违背用户规则迎合 Reviewer；代码保留在工作区，不要执行 git commit（Reviewer 已被告知不因未 commit 判失败）。"
@@ -1842,7 +2074,8 @@ export class CollabRunner {
         this.autoFailCounts.delete(`${runId}:reviewing`);
         if (!this.isCurrent(runId, ctrl)) return;
 
-        const normalized: CollabReview = { ...review, effectivePass: computeEffectivePassJs(review) };
+        const reviewMode = run.reviewMode ?? "pragmatic";
+        const normalized: CollabReview = { ...review, effectivePass: computeEffectivePassForMode(review, reviewMode) };
         await this.refreshTokens(runId, ctrl);
         if (!this.isCurrent(runId, ctrl)) return;
 
@@ -1853,18 +2086,33 @@ export class CollabRunner {
           normalized,
         );
         if (decision.stage === "done") {
+          const newMediums =
+            reviewMode === "strict"
+              ? []
+              : normalized.findings
+                  .filter((f) => f.severity === "medium")
+                  .map((f) => `medium${f.file ? `（${f.file}）` : ""}：${f.issue}`.slice(0, 300));
+          const mergedDeferred = Array.from(new Set([...(curSnapshot.deferredReviewNotes ?? []), ...newMediums])).slice(-30);
           this.patch(runId, ctrl, (cur) => ({
             ...withReview(cur),
+            deferredReviewNotes: mergedDeferred,
             stage: "done",
             stageStartedAt: this.clock.now(),
-            statusNote: `Reviewer 审查通过${normalized.crossModelApplied === true ? "（交叉模型独立审查）" : normalized.crossModelApplied === false ? "（Reviewer 与 Executor 同模型，已注明）" : ""}（第 ${cur.reviews.length + 1} 次审查，累计自动修复 ${cur.fixRoundsCompleted} 轮）`,
+            statusNote: `Reviewer 审查通过${reviewMode === "strict" ? "" : "（实用交付档：0 条 high 阻断）"}${normalized.crossModelApplied === true ? "（交叉模型独立审查）" : normalized.crossModelApplied === false ? "（Reviewer 与 Executor 同模型，已注明）" : ""}（第 ${cur.reviews.length + 1} 次审查，累计自动修复 ${cur.fixRoundsCompleted} 轮）`,
             activeTargetTaskIds: [],
           }));
           this.ctrlMap.delete(runId);
+          const mediumBacklogNote =
+            newMediums.length > 0
+              ? `\n\n📌 另有 ${newMediums.length} 条非阻断 medium 已记入「下轮优化清单」（不卡本轮交付与部署，后续优化时再处理、审查也不会反复拿它们挑事）：\n${newMediums.slice(0, 8).map((s) => `• ${s.slice(0, 110)}`).join("\n")}`
+              : "";
+          const integPathNote = curSnapshot.integrationWorktreePath
+            ? `\n\n📂 审查通过的完整合并版本所在集成目录：\n${curSnapshot.integrationWorktreePath}`
+            : "";
           this.appendSteerMessage(
             runId,
             "hub",
-            `🎉 任务完成了！第 ${curSnapshot.reviews.length + 1} 轮独立审查已通过${normalized.crossModelApplied === true ? "（交叉模型独立审查）" : ""}（累计自动修复 ${curSnapshot.fixRoundsCompleted} 轮），所有验收标准已核对通过。\n${normalized.summary ? `Reviewer 总结：${normalized.summary}\n` : ""}${curSnapshot.parallelWorkers ? "代码成果正在自动合入主工作区（不自动 git commit），合入结果我随后汇报给你。" : "代码改动已保留在工作区（不自动 git commit），你可以直接验收；想继续调整随时在下面跟我说。"}`,
+            `🎉 任务完成了！第 ${curSnapshot.reviews.length + 1} 轮独立审查已通过${normalized.crossModelApplied === true ? "（交叉模型独立审查）" : ""}（累计自动修复 ${curSnapshot.fixRoundsCompleted} 轮）${reviewMode === "strict" ? "，所有验收标准已核对通过" : "，无 high 阻断项"}。\n${normalized.summary ? `Reviewer 总结：${normalized.summary}\n` : ""}${curSnapshot.parallelWorkers ? "代码成果正在自动合入主工作区（不自动 git commit），合入结果我随后汇报给你。" : "代码改动已保留在工作区（不自动 git commit），你可以直接验收；想继续调整随时在下面跟我说。"}${mediumBacklogNote}${integPathNote}`,
           );
           this.triggerAutoMerge(runId);
           return;
@@ -2207,6 +2455,7 @@ export class CollabRunner {
       // 只评估「本轮实际派活到的子 Agent」——没被派活的子 Agent 即使一直空闲也不算未完成、不阻塞本轮进 Review
       for (const id of roundIds) {
         const task = this.callbacks.getTasks().find((t) => t.id === id);
+        if (!task) continue; // 任务记录已被删除时不永久卡死本轮完成判定
         const prev = evalStates.get(id) ?? { sawRunning: false, nonRunningSinceMs: null };
         const next = evaluateExecutorTurn(task?.status, prev, turnStartedAt, now);
         evalStates.set(id, { sawRunning: next.sawRunning, nonRunningSinceMs: next.nonRunningSinceMs });

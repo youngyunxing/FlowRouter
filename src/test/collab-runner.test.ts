@@ -666,7 +666,7 @@ describe("CollabRunner 完整状态机（虚拟时钟确定性模拟）", () => 
   test("Planner → Executor → Reviewer 需修复 → 修复轮 → Reviewer 通过 → done 全链路", async () => {
     const h = makeHarness({ completeAfterSleeps: 4 });
     (h.io.runReviewer as ReturnType<typeof vi.fn>)
-      .mockResolvedValueOnce(mkReview("changes_requested", [{ severity: "medium", issue: "空密码未拦截" }]))
+      .mockResolvedValueOnce(mkReview("changes_requested", [{ severity: "high", issue: "空密码未拦截" }]))
       .mockResolvedValueOnce(mkReview("pass"));
 
     const runId = h.runner.startRun(baseStart);
@@ -687,7 +687,7 @@ describe("CollabRunner 完整状态机（虚拟时钟确定性模拟）", () => 
   test("自动迭代总纲：即使旧 maxFixRounds=0 也绝不因轮次到顶标 done，未过审继续自动修到 Reviewer 通过", async () => {
     const h = makeHarness({ completeAfterSleeps: 3 });
     (h.io.runReviewer as ReturnType<typeof vi.fn>)
-      .mockResolvedValueOnce(mkReview("pass", [{ severity: "medium", issue: "错误码不一致" }]))
+      .mockResolvedValueOnce(mkReview("pass", [{ severity: "high", issue: "错误码不一致" }]))
       .mockResolvedValueOnce(mkReview("pass"));
     const runId = h.runner.startRun({ ...baseStart, limits: { maxFixRounds: 0 } });
     await settle(160);
@@ -788,7 +788,7 @@ describe("CollabRunner 完整状态机（虚拟时钟确定性模拟）", () => 
     (h.io.runReviewer as ReturnType<typeof vi.fn>)
       .mockImplementationOnce(async () => {
         currentTokens = 50_000_000; // 高达 5000 万 token 也不触发任何预算暂停
-        return mkReview("changes_requested", [{ severity: "medium", issue: "需修复A" }]);
+        return mkReview("changes_requested", [{ severity: "high", issue: "需修复A" }]);
       })
       .mockImplementationOnce(async () => mkReview("pass"));
 
@@ -912,7 +912,7 @@ describe("CollabRunner 完整状态机（虚拟时钟确定性模拟）", () => 
     await settle();
     run = h5.runner.getRun(runId)!;
     expect(mergeSpy).toHaveBeenCalledTimes(1);
-    expect(mergeSpy.mock.calls[0][0]).toEqual({ projectId: "p1", taskIds: run.workerTaskIds });
+    expect(mergeSpy.mock.calls[0][0]).toEqual(expect.objectContaining({ projectId: "p1", taskIds: run.workerTaskIds }));
     expect(run.statusNote).toContain("已自动合入 3 项子任务改动到主工作区（未 commit）");
   });
 

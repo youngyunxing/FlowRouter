@@ -30,6 +30,11 @@ fn idle_map() -> &'static Mutex<HashMap<String, IdleTrackState>> {
     IDLE_MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// 协同成员任务（带非空 collab_run_id）不做空闲自动 /exit 休眠。
+pub(crate) fn should_exempt_from_idle_exit(collab_run_id: Option<&str>) -> bool {
+    collab_run_id.map(str::trim).map(|s| !s.is_empty()).unwrap_or(false)
+}
+
 pub(crate) fn is_idle_stoppable_status(status: &str) -> bool {
     matches!(status, "idle" | "awaiting_review")
 }
@@ -123,14 +128,19 @@ fn run_idle_reaper_tick(app: &AppHandle, now_ms: i64, timeout_secs: u64) {
         return;
     }
 
-    // 2) 只从 storage Task 记录确认 agent == "claude" 且未删除（嵌入式 shell 终端不在考虑内）
+    // 2) 只从 storage Task 记录确认 agent == "claude" 且未删除（嵌入式 shell 终端不在考虑内）；
+    //    协同成员（带 collab_run_id）不做空闲自动 /exit（2026-12-27 拍板：兄弟 worker 联调/等待期间不被杀掉再冷启动重载大上下文）。
     let mut task_agents: HashMap<String, (String, String)> = HashMap::new();
+    let mut collab_member_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
     if let Ok(projects) = crate::storage::load_projects() {
         for p in projects {
             if let Ok(tasks) = crate::storage::load_project_tasks(p.id) {
                 for t in tasks {
                     if t.deleted.unwrap_or(false) {
                         continue;
+                    }
+                    if should_exempt_from_idle_exit(t.collab_run_id.as_deref()) {
+                        collab_member_ids.insert(t.id.clone());
                     }
                     task_agents.insert(t.id.clone(), (t.agent.clone(), t.status.clone()));
                 }
@@ -143,6 +153,10 @@ fn run_idle_reaper_tick(app: &AppHandle, now_ms: i64, timeout_secs: u64) {
         let tm = app.state::<TaskManager>();
         let mut map = idle_map().lock();
         for tid in &candidate_ids {
+            if collab_member_ids.contains(tid.as_str()) {
+                map.remove(tid);
+                continue;
+            }
             let Some((agent, fallback_status)) = task_agents.get(tid) else {
                 map.remove(tid);
                 continue;
@@ -187,6 +201,13 @@ pub(crate) fn init_idle_reaper(app: AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collab_member_tasks_are_exempt_from_idle_exit() {
+        assert!(should_exempt_from_idle_exit(Some("run_abc123")));
+        assert!(!should_exempt_from_idle_exit(Some("   ")));
+        assert!(!should_exempt_from_idle_exit(None));
+    }
 
     #[test]
     fn idle_exit_only_for_idle_claude_with_live_child_after_full_timeout() {

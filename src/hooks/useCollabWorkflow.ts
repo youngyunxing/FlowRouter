@@ -24,9 +24,29 @@ export interface UseCollabWorkflowArgs {
   resumeTaskWithPrompt: (task: Task, prompt: string) => Promise<boolean>;
   jumpToTask: (projectId: string, taskId: string) => void;
   /** 协同结束自动把工作区改动合入主项目工作区（不 commit） */
-  mergeWorktreesToWorkspace?: (args: { projectId: string; taskIds: string[] }) => Promise<{ summary: string }>;
+  mergeWorktreesToWorkspace?: (args: { projectId: string; taskIds: string[]; integrationPath?: string; runId?: string }) => Promise<{ summary: string }>;
   /** App 启动串行恢复队列（resumeQueue）是否已跑完：未跑完时协同只先落状态、延迟自动 resumeRun，避免旧队列覆盖刚切的模型 */
   autoResumeReady?: boolean;
+}
+
+let fastModelIdCache: { value: string | null; expiresAt: number } | null = null;
+
+/** 协同子 Agent 默认模型取 models.json 的 policy.tiers.fast（当前为 DeepSeek），带 60 秒缓存；取不到时返回 null 由原有默认处理。 */
+async function resolveFastDefaultModelId(): Promise<string | null> {
+  if (fastModelIdCache && fastModelIdCache.expiresAt > Date.now()) return fastModelIdCache.value;
+  try {
+    const state = await invoke<{
+      profiles?: Array<{ id: string; label?: string; provider?: string }>;
+      policy?: { tiers?: { fast?: string } };
+    }>("models_get_state");
+    const fastId = state?.policy?.tiers?.fast?.trim();
+    const direct = fastId ? state?.profiles?.find((p) => p.id === fastId)?.id : undefined;
+    const value = direct ?? pickProfileModelIdForKey(state?.profiles ?? [], "deepseek", [fastId]);
+    fastModelIdCache = { value: value ?? null, expiresAt: Date.now() + 60_000 };
+    return value ?? null;
+  } catch {
+    return null;
+  }
 }
 
 export function useCollabWorkflow(args: UseCollabWorkflowArgs) {
@@ -65,6 +85,27 @@ export function useCollabWorkflow(args: UseCollabWorkflowArgs) {
             }),
           getSessionUsage: (sessionPath, projectPath) =>
             invoke<SessionUsage>("collab_get_session_usage", { sessionPath, projectPath }),
+          syncIntegrationWorktree: async (a) => {
+            const r = await invoke<{
+              integrationPath: string;
+              baseRef?: string;
+              hasConflicts: boolean;
+              conflictFiles?: string[];
+              summary: string;
+            }>("worktree_sync_integration", {
+              projectId: a.projectId,
+              runId: a.runId,
+              taskIds: a.taskIds,
+              finalizeOnly: a.finalizeOnly,
+            });
+            return {
+              integrationPath: r.integrationPath,
+              baseRef: r.baseRef,
+              hasConflicts: r.hasConflicts,
+              conflictFiles: r.conflictFiles ?? [],
+              summary: r.summary,
+            };
+          },
           getTaskProgressSignals: (taskIds) =>
             invoke<Array<{ taskId: string; sessionBytes: number; sessionMtimeMs: number }>>("collab_task_progress_signals", {
               taskIds,
@@ -90,7 +131,11 @@ export function useCollabWorkflow(args: UseCollabWorkflowArgs) {
         {
           getTasks: () => argsRef.current.tasks,
           getProjects: () => argsRef.current.projects,
-          submitNewTask: (input) => argsRef.current.submitNewTask(input),
+          submitNewTask: async (input) => {
+            // C：协同子 Agent 默认走 fast 档（DeepSeek），仅当调用方/用户显式指定了 modelId 时才沿用指定模型
+            const modelId = input.modelId ?? (await resolveFastDefaultModelId());
+            return argsRef.current.submitNewTask({ ...input, modelId });
+          },
           resumeTaskWithPrompt: (task, prompt) => argsRef.current.resumeTaskWithPrompt(task, prompt),
           sendFollowUpToExecutor: async (task, prompt) => {
             const latest = argsRef.current.tasks.find((t) => t.id === task.id) ?? task;
@@ -134,6 +179,31 @@ export function useCollabWorkflow(args: UseCollabWorkflowArgs) {
             };
             const ok = await argsRef.current.resumeTaskWithPrompt(nextTask, prompt);
             return { ok, modelId, ...(ok ? {} : { error: "新会话启动未就绪（15 秒超时或终端未挂载）" }) };
+          },
+          compactTaskContext: async (task) => {
+            if (task.agent !== "claude") return false;
+            const latest = argsRef.current.tasks.find((t) => t.id === task.id) ?? task;
+            if (latest.status !== "idle" && latest.status !== "awaiting_review") return false;
+            const activeIds = await invoke<string[]>("get_active_task_ids").then((v) => v, () => [] as string[]);
+            if (!activeIds.includes(task.id)) return false;
+            try {
+              await invoke("send_input", { taskId: task.id, data: buildBracketedPaste("/compact") });
+              await new Promise<void>((resolve) => setTimeout(resolve, PASTE_ENTER_DELAY_MS));
+              const nowT = argsRef.current.tasks.find((t) => t.id === task.id);
+              if (nowT?.status === "input_required" || nowT?.status === "running") return false;
+              await invoke("send_input", { taskId: task.id, data: "\r" });
+              // 等待 compact 完成：先给 3s 让 CLI 切到 running，之后每 1s 轮询回 idle/awaiting_review（最长约 45s 封顶）
+              await new Promise<void>((resolve) => setTimeout(resolve, 3000));
+              const deadline = Date.now() + 42_000;
+              while (Date.now() < deadline) {
+                const st = argsRef.current.tasks.find((t) => t.id === task.id)?.status;
+                if (st !== "running" && st !== "pending") return true;
+                await new Promise<void>((resolve) => setTimeout(resolve, 1000));
+              }
+              return true;
+            } catch {
+              return false;
+            }
           },
           mergeWorktreesToWorkspace: (a) =>
             argsRef.current.mergeWorktreesToWorkspace
