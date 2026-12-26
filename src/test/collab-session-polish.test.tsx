@@ -121,7 +121,7 @@ describe("协同总入口会话渲染与体验美化", () => {
     expect(md.querySelector("code")?.textContent).toBe("login.tsx");
     expect(md.querySelectorAll("li")).toHaveLength(2);
     expect(hubMsg.textContent).not.toContain("**"); // 不再裸露 Markdown 星号
-    expect(hubMsg.querySelector(".cl-msg-time")).toBeTruthy();
+    expect(hubMsg.parentElement?.querySelector(".cl-msg-time")).toBeTruthy(); // 时间在气泡框外上方的发送者行
   });
 
   it("总控气泡里的外部链接点击走系统浏览器 openUrl 并阻止 WebView 内跳转，危险协议不打开", async () => {
@@ -240,4 +240,29 @@ describe("协同总入口会话渲染与体验美化", () => {
     await waitFor(() => expect(screen.getByTestId("collab-steer-error").textContent).toContain("模型源暂时超时"));
     expect(input.value).toBe("顺便把封面改成浅色"); // 退回失败原草稿
   });
+
+  it("发送者与时间在气泡框外面正上方（框内不含角色/时间标签，气泡框只包正文）", () => {
+    const r = mkRun({
+      steerMessages: [
+        { id: "u9", role: "user", text: "帮我改一下封面", createdAt: 1700000000000 },
+        { id: "h9", role: "hub", text: "已安排子 Agent 修改封面", createdAt: 1700000060000 },
+      ],
+    });
+    renderSession(r);
+    const userBubble = screen.getByTestId("collab-steer-msg-user");
+    const hubBubble = screen.getByTestId("collab-steer-msg-hub");
+
+    expect(userBubble.querySelector(".cl-steer-role")).toBeNull();
+    expect(userBubble.querySelector(".cl-msg-time")).toBeNull();
+    expect(hubBubble.querySelector(".cl-steer-role")).toBeNull();
+    expect(hubBubble.querySelector(".cl-msg-time")).toBeNull();
+    expect(userBubble.textContent).toBe("帮我改一下封面");
+
+    const userSenderRow = screen.getByTestId("collab-steer-turn-user").querySelector(".cl-session-sender-row");
+    const hubSenderRow = screen.getByTestId("collab-steer-turn-hub").querySelector(".cl-session-sender-row");
+    expect(userSenderRow?.textContent).toContain("你");
+    expect(hubSenderRow?.textContent).toContain("协同总控");
+    expect(hubSenderRow?.textContent).toContain(hubSenderRow!.querySelector(".cl-msg-time")?.textContent ?? "");
+  });
+
 });

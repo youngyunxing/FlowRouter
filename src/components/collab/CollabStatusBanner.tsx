@@ -377,34 +377,44 @@ export function CollabStatusBanner({
                 {messages.slice(-60).map((m) => (
                   <div
                     key={m.id}
-                    className="cl-steer-msg cl-session-msg"
+                    className="cl-session-turn"
                     data-role={m.role}
-                    data-tone={m.role === "hub" && m.text.startsWith("🔔") ? "attention" : undefined}
-                    data-testid={`collab-steer-msg-${m.role}`}
+                    data-testid={`collab-steer-turn-${m.role}`}
                   >
-                    <div className="cl-steer-role cl-session-msg-role">
+                    <div className="cl-steer-role cl-session-sender-row">
                       <span>{m.role === "user" ? "你" : "协同总控"}</span>
                       {m.createdAt ? <span className="cl-msg-time">{formatClockHm(m.createdAt)}</span> : null}
                     </div>
-                    {m.role === "hub" ? (
-                      <div className="cl-steer-text cl-md">
-                        <CollabMarkdown text={m.text} onJumpHeading={handleJumpHeading} />
-                      </div>
-                    ) : (
-                      <div className="cl-steer-text cl-user-plain">{m.text}</div>
-                    )}
+                    <div
+                      className="cl-steer-msg cl-session-msg"
+                      data-role={m.role}
+                      data-tone={m.role === "hub" && m.text.startsWith("🔔") ? "attention" : undefined}
+                      data-testid={`collab-steer-msg-${m.role}`}
+                    >
+                      {m.role === "hub" ? (
+                        <div className="cl-steer-text cl-md">
+                          <CollabMarkdown text={m.text} onJumpHeading={handleJumpHeading} />
+                        </div>
+                      ) : (
+                        <div className="cl-steer-text cl-user-plain">{m.text}</div>
+                      )}
+                    </div>
                   </div>
                 ))}
                 {followupBusy && (
-                  <div className="cl-steer-msg cl-session-msg" data-role="hub" data-testid="collab-steer-thinking">
-                    <div className="cl-steer-role cl-session-msg-role">协同总控</div>
-                    <div className="cl-thinking-inner">
-                      <span className="cl-typing-dots" aria-hidden="true">
-                        <span />
-                        <span />
-                        <span />
-                      </span>
-                      <span className="cl-steer-text cl-thinking-text">总控正在理解并安排子 Agent…</span>
+                  <div className="cl-session-turn" data-role="hub">
+                    <div className="cl-steer-role cl-session-sender-row">
+                      <span>协同总控</span>
+                    </div>
+                    <div className="cl-steer-msg cl-session-msg" data-role="hub" data-testid="collab-steer-thinking">
+                      <div className="cl-thinking-inner">
+                        <span className="cl-typing-dots" aria-hidden="true">
+                          <span />
+                          <span />
+                          <span />
+                        </span>
+                        <span className="cl-steer-text cl-thinking-text">总控正在理解并安排子 Agent…</span>
+                      </div>
                     </div>
                   </div>
                 )}

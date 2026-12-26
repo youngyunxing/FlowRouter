@@ -1145,3 +1145,56 @@
   color: var(--danger-fg, var(--danger));
   line-height: 1.4;
 }
+
+/* 发送者/时间在气泡框外正上方（标准聊天软件排版：气泡框里只放消息正文，气泡随内容宽度自适应） */
+.cl-session-turn {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-width: min(86%, 820px);
+  min-width: 0;
+}
+
+.cl-session-turn[data-role="hub"] {
+  align-self: flex-start;
+  align-items: flex-start;
+}
+
+.cl-session-turn[data-role="user"] {
+  align-self: flex-end;
+  align-items: flex-end;
+}
+
+.cl-session-turn .cl-session-sender-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 3px;
+  margin-bottom: 0;
+  font-size: 11px;
+  line-height: 1.3;
+  color: var(--text-muted);
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.cl-session-turn[data-role="user"] .cl-session-sender-row {
+  justify-content: flex-end;
+}
+
+.cl-session-turn .cl-session-msg,
+.cl-session-root .cl-session-msg {
+  width: fit-content;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  align-self: auto;
+}
+
+.cl-session-turn[data-role="hub"] .cl-session-msg {
+  border-radius: 4px 14px 14px 14px;
+}
+
+.cl-session-turn[data-role="user"] .cl-session-msg {
+  border-radius: 14px 4px 14px 14px;
+}
