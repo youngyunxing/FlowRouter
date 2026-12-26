@@ -165,9 +165,14 @@ export function useCollabWorkflow(args: UseCollabWorkflowArgs) {
             return "";
           },
           notifyHumanNeeded: (reason, objective) => {
-            void invoke("remote_hub_notify_peers", {
+            void invoke<number>("remote_hub_notify_peers", {
               text: `【协同需要你确认】\n目标：${objective.slice(0, 80)}\n原因：${reason}\n请在飞流桌面查看处理（或在协同卡直接对总入口说下一步指示）。`,
-            }).catch(() => {});
+            })
+              .then((sent) => {
+                // 只记录数量，不打印 chat_key / contextToken 等隐私字段
+                if (sent === 0) console.warn("[collab] human-needed remote notify delivered to 0 peers");
+              })
+              .catch(() => {});
           },
           cancelTask: async (task) => {
             const project = argsRef.current.projects.find((p) => p.id === task.projectId);

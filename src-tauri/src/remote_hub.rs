@@ -1651,21 +1651,36 @@ fn default_project_command_reply(text: &str) -> String {
     format!("没找到叫「{arg}」的项目，未修改设置。可选项目：\n{}", list_text())
 }
 
+/// 纯函数：选取「需人确认 / 异常停机告警」推送目标（`remote_hub_notify_peers`）。
+/// peers 是曾主动给机器人发过消息的已绑定远程聊天（`upsert_peer` 已按时间倒序截断到 50 条）。
+/// 绝不按「最后入站 <24h」过滤：`updated_at` 只在收到入站消息时刷新，主动推送不刷新，而发送只依赖持久化
+/// context_token / chat_key，不依赖 `updated_at`——否则用户跨天没主动发言时，协同打转保护/卡死告警会静默发给 0 人。
+/// 按 (channel, chat_key) 去重，跳过空 chat_key 与非远程渠道，上限 50 个。
+pub(crate) fn select_human_notify_targets(peers: &[RemotePeer]) -> Vec<RemotePeer> {
+    let mut out: Vec<RemotePeer> = Vec::new();
+    for p in peers {
+        let key = p.chat_key.trim();
+        if key.is_empty() || !matches!(p.channel.as_str(), "wechat" | "feishu") {
+            continue;
+        }
+        if out.iter().any(|x| x.channel == p.channel && x.chat_key == p.chat_key) {
+            continue;
+        }
+        out.push(p.clone());
+        if out.len() >= 50 {
+            break;
+        }
+    }
+    out
+}
+
 #[tauri::command]
 pub async fn remote_hub_notify_peers(text: String) -> Result<u32, String> {
     let clean = truncate_chars(text.trim(), 1200).0;
     if clean.is_empty() {
         return Ok(0);
     }
-    let now = chrono::Local::now().timestamp_millis();
-    let peers = mutate_state(|st| {
-        st.peers
-            .iter()
-            .filter(|p| now.saturating_sub(p.updated_at) < 24 * 3600 * 1000)
-            .cloned()
-            .collect::<Vec<_>>()
-    })
-    .unwrap_or_default();
+    let peers = mutate_state(|st| select_human_notify_targets(&st.peers)).unwrap_or_default();
     let mut sent = 0u32;
     for p in peers {
         if send_remote_text(&p.channel, &p.chat_key, &clean).await.is_ok() {
@@ -2080,5 +2095,34 @@ mod tests {
         assert_eq!(items.len(), 500);
         assert!(!items.contains_key("t0"), "oldest evicted");
         assert!(items.contains_key("t519"), "newest kept");
+    }
+
+    #[test]
+    fn human_notify_targets_include_peers_silent_over_24h_and_dedup() {
+        let now = 100_000_000i64;
+        let peer = |ch: &str, key: &str, age_ms: i64| RemotePeer {
+            channel: ch.into(),
+            chat_key: key.into(),
+            context_token: Some("secret-token-must-not-leak".into()),
+            updated_at: now - age_ms,
+        };
+        // 复现 2026-12-26 21:13:43 实机事故：wechat peer 25.4h、feishu peer 29.1h 未发入站消息，
+        // run_de3b80220ef0rm 触发审查打转保护 pauseForHumanConfirm，旧 24h 过滤把两端全滤掉导致 sent=0 静默漏推。
+        let peers = vec![
+            peer("wechat", "wx-self", 26 * 3600 * 1000),
+            peer("feishu", "fs-self", 72 * 3600 * 1000),
+            peer("wechat", "wx-self", 30 * 60 * 1000), // 同聊天重复条目去重
+            peer("wechat", "   ", 10_000),            // 空白 chat_key 跳过
+            peer("desktop", "desk-1", 1_000),          // 非远程渠道跳过
+            peer("wechat", "wx-recent", 60_000),       // 最近活跃聊天同样包含
+        ];
+        let targets = select_human_notify_targets(&peers);
+        let pairs: Vec<(&str, &str)> = targets.iter().map(|p| (p.channel.as_str(), p.chat_key.as_str())).collect();
+        assert_eq!(pairs, vec![("wechat", "wx-self"), ("feishu", "fs-self"), ("wechat", "wx-recent")]);
+
+        // 超过 50 条同样封顶，且空输入返回空
+        let many: Vec<RemotePeer> = (0..80).map(|i| peer("feishu", &format!("k{i}"), 10 * 24 * 3600 * 1000)).collect();
+        assert_eq!(select_human_notify_targets(&many).len(), 50);
+        assert!(select_human_notify_targets(&[]).is_empty());
     }
 }
