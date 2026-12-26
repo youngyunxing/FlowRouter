@@ -1015,6 +1015,31 @@ export type CollabStage =
 
 export type CollabActiveStage = "planning" | "executing" | "fixing" | "reviewing";
 
+/** 子 Agent 的一次历史派工/指令记录（初始派工、用户纠偏、审查修复、追加或自愈续跑） */
+export interface CollabAssignmentRecord {
+  id: string;
+  kind: "initial" | "steer" | "fix" | "auto_continue" | "followup";
+  /** 实际下达给该子 Agent 的指令要点（总控改写后的指令原文或修复/分工说明） */
+  instruction: string;
+  createdAt: number;
+  /** 是否已成功送达该子 Agent */
+  ok: boolean;
+  statusNote?: string;
+}
+
+/** 子 Agent 职责档案 + 派工履历：显式持久化 taskId ↔ 分工映射，供后续总控派工查阅 */
+export interface CollabWorkerAssignment {
+  taskId: string;
+  role: "executor" | "worker";
+  subtaskIndex?: number;
+  title: string;
+  /** 完整职责说明（子任务 sub.prompt 或执行器实施范围） */
+  scopePrompt: string;
+  filesHint?: string;
+  /** 最近派工履历（时间正序，最多保留 20 条） */
+  history: CollabAssignmentRecord[];
+}
+
 export interface CollabRunRecord {
   runId: string;
   projectId: string;
@@ -1049,6 +1074,10 @@ export interface CollabRunRecord {
   steerMessages?: CollabSteerMessage[];
   /** 待下发给子 Agent 的干预队列（温和纠偏时等待目标当前轮停下后自动发出） */
   pendingSteers?: CollabPendingSteer[];
+  /** 子 Agent 职责档案与历史派工台账（落盘持久化，供总控持续派工前查阅） */
+  workerAssignments?: CollabWorkerAssignment[];
+  /** 当前轮实际收到任务/指令、需要等待完成的目标子 Agent taskId（非空时只等这些；空则默认等全部 worker） */
+  activeTargetTaskIds?: string[];
 }
 
 export interface CollabSteerMessage {

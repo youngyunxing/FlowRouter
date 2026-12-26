@@ -221,7 +221,7 @@ describe("collabLogic 纯函数边界", () => {
     expect(finalRun.budgetPauseReason).toBeNull();
   });
 
-  test("submitUserFollowUp 拦截 input_required/活跃态/并行多任务且发送失败不改状态", async () => {
+  test("submitUserFollowUp 拦截 input_required/活跃态，并行多 worker 改走总控分拣下发且发送失败不改状态", async () => {
     const h = makeHarness();
     const rec = makeInitialForTest("done");
     rec.executorTaskId = "t-exec";
@@ -245,16 +245,42 @@ describe("collabLogic 纯函数边界", () => {
     expect(r2.error).toContain("自动推进中");
     h2.runner.finishRunNow(rid2);
 
-    // 并行多 worker 拒绝单点写入
+    // 并行多 worker（新契约）：不再报错拒绝，统一交给总控 steerDecide 按分工分拣后定向发给目标 worker
     const h3 = makeHarness();
     const rec3 = makeInitialForTest("paused_budget");
     rec3.parallelWorkers = true;
     rec3.workerTaskIds = ["w1", "w2"];
     rec3.executorTaskId = "w1";
+    rec3.plan = makePlan(2);
     h3.runner.hydrate([rec3]);
-    const r3 = await h3.runner.submitUserFollowUp("run_t1", "一起改");
-    expect(r3.ok).toBe(false);
-    expect(r3.error).toContain("并行多子任务");
+    h3.tasks.push(makeTask("w1", "p1", "idle"), makeTask("w2", "p1", "idle"));
+    h3.io.steerDecide = vi.fn(async () => ({
+      replyToUser: "已分给负责第 2 模块的子 Agent",
+      actions: [{ targetTaskId: "w2", instruction: "封面改成白底", urgency: "checkpoint" }],
+    }));
+    const sent3: string[] = [];
+    h3.callbacks.sendFollowUpToExecutor = vi.fn(async (t, _prompt) => {
+      sent3.push(t.id);
+      t.status = "awaiting_review";
+      return true;
+    });
+    const r3 = await h3.runner.submitUserFollowUp("run_t1", "封面改成白底");
+    expect(r3.ok).toBe(true);
+    expect(sent3).toEqual(["w2"]); // 只发给总控挑出的 w2，不发给 w1
+    await h3.runner.cancelRun("run_t1");
+
+    // 总控裁决器未配置时兜底不群发（并行追加也绝不把原话丢给全部 worker）
+    const h3b = makeHarness();
+    h3b.runner.hydrate([rec3]);
+    h3b.tasks.push(makeTask("w1", "p1", "idle"), makeTask("w2", "p1", "idle"));
+    const sent3b: string[] = [];
+    h3b.callbacks.sendFollowUpToExecutor = vi.fn(async (t) => {
+      sent3b.push(t.id);
+      return true;
+    });
+    const r3b = await h3b.runner.submitUserFollowUp("run_t1", "一起改");
+    expect(r3b.ok).toBe(false);
+    expect(sent3b).toHaveLength(0);
 
     // 发送回调返回 false → 保持原 done 不进入 executing
     const h4 = makeHarness();

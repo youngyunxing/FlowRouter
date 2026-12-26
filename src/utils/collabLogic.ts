@@ -1,9 +1,12 @@
 import type {
   CollabActiveStage,
+  CollabAssignmentRecord,
   CollabPlan,
   CollabReview,
+  CollabReviewFinding,
   CollabRunLimits,
   CollabRunRecord,
+  CollabWorkerAssignment,
   Project,
   Task,
 } from "../types";
@@ -642,4 +645,300 @@ export function reviewFindingsFingerprint(review: Pick<CollabReview, "findings">
     .map((f) => `${f.severity}|${f.file ?? ""}|${(f.issue ?? "").replace(/\s+/g, "").slice(0, 60)}`)
     .sort()
     .join(";");
+}
+
+
+// ── 子 Agent 分工档案与派工台账（2026-12-26 拍板：持续派工先看分工与历史记录） ──
+
+export const WORKER_ASSIGNMENT_HISTORY_LIMIT = 20;
+export const WORKER_ASSIGNMENT_INSTRUCTION_MAX = 1200;
+
+/**
+ * 对账/回填 run.workerAssignments：
+ * - 保留已有档案的 history 履历，补齐当前协同成员里还没有档案的 worker；
+ * - worker 优先按 prompt 中嵌入的子任务标题匹配 plan.suggestedSubtasks（兼容旧 run 升级补档案）；
+ * - 移除已不属于当前 run 成员的过期档案；返回顺序与当前 worker 顺序一致。
+ */
+export function reconcileWorkerAssignments(run: CollabRunRecord, tasks: readonly Task[]): CollabWorkerAssignment[] {
+  const subs = run.plan?.suggestedSubtasks ?? [];
+  const orderedIds: string[] = [];
+  const roleOf = new Map<string, "executor" | "worker">();
+  if (run.parallelWorkers) {
+    for (const id of run.workerTaskIds) {
+      if (id && !orderedIds.includes(id)) {
+        orderedIds.push(id);
+        roleOf.set(id, "worker");
+      }
+    }
+  }
+  if (run.executorTaskId && !orderedIds.includes(run.executorTaskId)) {
+    orderedIds.push(run.executorTaskId);
+    roleOf.set(run.executorTaskId, "executor");
+  } else if (!run.parallelWorkers && run.executorTaskId) {
+    roleOf.set(run.executorTaskId, "executor");
+  }
+
+  const prevById = new Map((run.workerAssignments ?? []).map((a) => [a.taskId, a]));
+  const out: CollabWorkerAssignment[] = [];
+
+  orderedIds.forEach((taskId, idx) => {
+    const role = roleOf.get(taskId) ?? "worker";
+    const t = tasks.find((x) => x.id === taskId);
+    const prev = prevById.get(taskId);
+    const isParallelWorker = role === "worker";
+
+    let sub: { title: string; prompt: string; filesHint: string } | undefined;
+    if (isParallelWorker && subs.length > 0) {
+      sub = subs.find((s) => Boolean(s.title) && Boolean(t?.prompt.includes(s.title)));
+      if (!sub && prev?.subtaskIndex !== undefined && subs[prev.subtaskIndex]) sub = subs[prev.subtaskIndex];
+      if (!sub && subs[idx]) sub = subs[idx];
+    }
+
+    const title =
+      (isParallelWorker && sub?.title) ||
+      prev?.title ||
+      (t?.name && !/^claude-\d+$/i.test(t.name) ? t.name : "") ||
+      t?.prompt.slice(0, 20) ||
+      `子 Agent ${idx + 1}`;
+    const scopePrompt = isParallelWorker
+      ? sub?.prompt || prev?.scopePrompt || t?.prompt || run.objective
+      : prev?.scopePrompt ||
+        (run.plan
+          ? `目标：${run.plan.goal}\n实施步骤：${run.plan.steps.map((s) => s.title).join("；")}`
+          : t?.prompt || run.objective);
+    const filesHint = (isParallelWorker ? sub?.filesHint : undefined) || prev?.filesHint || undefined;
+    const subtaskIndex = isParallelWorker
+      ? (sub ? subs.indexOf(sub) : prev?.subtaskIndex)
+      : prev?.subtaskIndex;
+
+    out.push({
+      taskId,
+      role,
+      ...(subtaskIndex !== undefined && subtaskIndex >= 0 ? { subtaskIndex } : {}),
+      title,
+      scopePrompt,
+      ...(filesHint ? { filesHint } : {}),
+      history: (prev?.history ?? []).slice(-WORKER_ASSIGNMENT_HISTORY_LIMIT),
+    });
+  });
+  return out;
+}
+
+/** 往指定子 Agent 的履历追加记录（按 taskId 定位，保留最近 20 条，单条 instruction 截断上限） */
+export function appendWorkerAssignmentHistory(
+  assignments: readonly CollabWorkerAssignment[] | undefined,
+  entries: ReadonlyArray<{
+    taskId: string;
+    kind: CollabAssignmentRecord["kind"];
+    instruction: string;
+    ok: boolean;
+    statusNote?: string;
+  }>,
+  nowMs: number,
+): CollabWorkerAssignment[] {
+  const next = (assignments ?? []).map((a) => ({ ...a, history: [...a.history] }));
+  entries.forEach((e, idx) => {
+    const target = next.find((a) => a.taskId === e.taskId);
+    if (!target) return;
+    const instruction = e.instruction.trim().slice(0, WORKER_ASSIGNMENT_INSTRUCTION_MAX);
+    target.history.push({
+      id: `wa_${nowMs}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
+      kind: e.kind,
+      instruction,
+      createdAt: nowMs,
+      ok: e.ok,
+      ...(e.statusNote ? { statusNote: e.statusNote } : {}),
+    });
+    if (target.history.length > WORKER_ASSIGNMENT_HISTORY_LIMIT) {
+      target.history = target.history.slice(-WORKER_ASSIGNMENT_HISTORY_LIMIT);
+    }
+  });
+  return next;
+}
+
+export function assignmentKindLabel(kind: CollabAssignmentRecord["kind"]): string {
+  switch (kind) {
+    case "initial":
+      return "初始派工";
+    case "steer":
+      return "总控纠偏";
+    case "fix":
+      return "审查修复";
+    case "followup":
+      return "用户追加";
+    case "auto_continue":
+      return "自动续跑";
+    default:
+      return "派工";
+  }
+}
+
+/** 给总控派工模型看的「近期已派指令」摘要（最近 max 条，旧→新，带未送达标记） */
+export function summarizeWorkerRecentInstructions(a: CollabWorkerAssignment | undefined, max = 5): string[] {
+  if (!a || a.history.length === 0) return [];
+  return a.history.slice(-max).map((h) => {
+    const compact = h.instruction.replace(/\s+/g, " ").trim().slice(0, 140);
+    const failTag = h.ok ? "" : "（未送达）";
+    return `${assignmentKindLabel(h.kind)}${failTag}：${compact}`;
+  });
+}
+
+const SCOPE_KW_STOP = new Set([
+  "src", "test", "tests", "file", "files", "code", "page", "index", "app", "impl", "lib", "mod", "main",
+  "utils", "components", "component", "tsx", "ts", "js", "jsx", "py", "rs", "md", "json", "css", "html",
+]);
+
+function extractScopeKeywords(text: string): Set<string> {
+  const out = new Set<string>();
+  for (const w of text.toLowerCase().match(/[a-z][a-z0-9_-]{2,}/g) ?? []) {
+    if (!SCOPE_KW_STOP.has(w)) out.add(w);
+  }
+  for (const run of text.match(/[一-龥]{2,}/g) ?? []) {
+    if (run.length === 2) {
+      out.add(run);
+    } else {
+      const step = run.length > 14 ? 2 : 1;
+      for (let i = 0; i + 2 <= run.length && out.size < 90; i += step) out.add(run.slice(i, i + 2));
+    }
+  }
+  return out;
+}
+
+/**
+ * 并行多 Worker 审查修复的确定性归属分配（按任务台账中的 filesHint / scopePrompt / worktree 路径 / 标题关键词打分）：
+ * - 每个 finding 只分配给得分最高且达到阈值（≥8）的一个 worker，避免多人改同一处互相冲突；
+ * - 匹配不到明确归属（分数 <8）的跨模块问题回落给主执行器（parallel 时的第一个 worker）兜底处理；
+ * - 返回只包含「至少分到 1 条 finding」的 worker 列表（0 条问题的 worker 不唤起、也不加入本轮等待名单）；
+ *   findings 为空时回落给主执行器一组。
+ */
+export function assignFixFindingsToWorkers(
+  run: CollabRunRecord,
+  tasks: readonly Task[],
+  findings: readonly CollabReviewFinding[],
+): Array<{ taskId: string; findings: CollabReviewFinding[] }> {
+  const workerIds = run.parallelWorkers && run.workerTaskIds.length > 0
+    ? run.workerTaskIds.filter(Boolean)
+    : run.executorTaskId
+      ? [run.executorTaskId]
+      : [];
+  if (workerIds.length === 0) return [];
+  const primaryId = run.executorTaskId && workerIds.includes(run.executorTaskId) ? run.executorTaskId : workerIds[0];
+
+  if (!run.parallelWorkers || workerIds.length === 1) {
+    return [{ taskId: primaryId, findings: [...findings] }];
+  }
+  if (findings.length === 0) return [{ taskId: primaryId, findings: [] }];
+
+  const profiles = reconcileWorkerAssignments(run, tasks);
+  const byId = new Map(profiles.map((a) => [a.taskId, a]));
+  const infos = workerIds.map((id) => {
+    const a = byId.get(id);
+    const t = tasks.find((x) => x.id === id);
+    const title = a?.title || t?.name || id;
+    const scope = a?.scopePrompt || t?.prompt || "";
+    return {
+      id,
+      wt: (t?.worktreePath ?? "").toLowerCase().replace(/\\/g, "/").replace(/\/+$/, ""),
+      fh: (a?.filesHint ?? "").toLowerCase().replace(/\\/g, "/"),
+      scopeLower: scope.toLowerCase(),
+      kws: extractScopeKeywords(`${title} ${scope}`),
+    };
+  });
+
+  const buckets = new Map<string, CollabReviewFinding[]>(workerIds.map((id) => [id, []]));
+  for (const f of findings) {
+    const text = `${f.issue ?? ""} ${f.suggestion ?? ""}`.toLowerCase();
+    const fp = (f.file ?? "").trim().toLowerCase().replace(/\\/g, "/");
+    const base = fp ? (fp.split("/").pop() ?? fp) : "";
+    const dirSegs = fp ? fp.split("/").slice(0, -1).filter((s) => s.length >= 3 && !SCOPE_KW_STOP.has(s)) : [];
+
+    let bestId = primaryId;
+    let bestScore = 0;
+    for (const info of infos) {
+      let score = 0;
+      if (fp) {
+        if (info.wt && fp.startsWith(`${info.wt}/`)) score += 2000;
+        if (info.fh) {
+          if (fp.length >= 4 && info.fh.includes(fp)) score += 300;
+          else if (base.length >= 4 && info.fh.includes(base)) score += 160;
+          if (dirSegs.length > 0) {
+            const fhTokens = new Set(info.fh.split(/[^a-z0-9_-]+/));
+            let segHits = 0;
+            for (const seg of dirSegs) {
+              if (segHits < 2 && fhTokens.has(seg)) {
+                score += 35;
+                segHits += 1;
+              }
+            }
+          }
+        }
+        if (base.length >= 5 && info.scopeLower.includes(base)) score += 80;
+      }
+      let kwHits = 0;
+      for (const kw of info.kws) {
+        if (kwHits >= 30) break;
+        if (text.includes(kw)) {
+          score += kw.length >= 4 ? 6 : 4;
+          kwHits += 1;
+        }
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        bestId = info.id;
+      }
+    }
+    const chosen = bestScore >= 8 ? bestId : primaryId;
+    buckets.get(chosen)!.push(f);
+  }
+
+  const groups = workerIds
+    .map((id) => ({ taskId: id, findings: buckets.get(id) ?? [] }))
+    .filter((g) => g.findings.length > 0);
+  return groups.length > 0 ? groups : [{ taskId: primaryId, findings: [] }];
+}
+
+/** 并行 Worker 专属修复提示词：明确只负责分给自己的 findings，其他问题由其他子 Agent 并行处理 */
+export function buildParallelWorkerFixPrompt(
+  objective: string,
+  workerTitle: string,
+  assigned: readonly CollabReviewFinding[],
+  totalFindings: number,
+  round: number,
+): string {
+  const list = assigned
+    .map(
+      (f, i) =>
+        `${i + 1}. [${f.severity.toUpperCase()}] ${f.file ? `${f.file} — ` : ""}${f.issue}${f.suggestion ? `（建议：${f.suggestion}）` : ""}`,
+    )
+    .join("\n");
+  return (
+    `【协同并行修复 · 第 ${round} 轮分给你的任务】\n` +
+    `独立 Reviewer 本轮共提出 ${totalFindings} 条审查问题，总控已按模块分工把其中 ${assigned.length} 条分给你这个子 Agent，其余问题已交给其他对应子 Agent 同步处理。\n` +
+    `你只负责修复下面分配给你的问题，**不要扩大范围去改其他子 Agent 负责的文件**，避免相互覆盖。\n\n` +
+    `【你的固定分工】${workerTitle}\n\n` +
+    `【总体需求背景】${objective.trim().slice(0, 400)}\n\n` +
+    `【分配给你的 Reviewer findings】\n${list || "按审查结论核实并完善你的分工部分"}\n\n` +
+    `请逐条核实并修复真实存在的问题（若某条误报请在最终说明理由），完成后运行与你改动相关的测试验证；改动保留在当前 worktree，不要执行 git push。`
+  );
+}
+
+/** 自愈/轻推/中断续跑提示词：保留原通用续跑指令，并附上该子 Agent 自己的职责分工与最近调整（不只给主目标前 200 字） */
+export function buildAutoContinuePromptForWorker(
+  objective: string,
+  assignment: CollabWorkerAssignment | undefined,
+  taskPrompt?: string,
+): string {
+  const base = buildAutoContinuePrompt(objective);
+  const roleTitle = assignment?.title?.trim() || "";
+  const rawScope = (assignment?.scopePrompt || taskPrompt || "").trim().slice(0, 600);
+  const recentSteers = (assignment?.history ?? [])
+    .filter((h) => h.kind === "steer" || h.kind === "fix" || h.kind === "followup")
+    .slice(-2)
+    .map((h) => `• ${h.instruction.replace(/\s+/g, " ").slice(0, 120)}`)
+    .join("\n");
+  let extra = `\n\n【你的专属分工档案（按你的职责接着做，不要去做别人的模块）】`;
+  if (roleTitle) extra += `\n分工名称：${roleTitle}`;
+  if (rawScope) extra += `\n职责范围：${rawScope}`;
+  if (recentSteers) extra += `\n最近收到的调整要求（若仍适用请继续遵循）：\n${recentSteers}`;
+  return base + extra;
 }

@@ -56,6 +56,7 @@ export function useCollabWorkflow(args: UseCollabWorkflowArgs) {
                 projectRoot: a.projectRoot,
                 workers: a.workers,
                 allowedTaskIds: a.allowedTaskIds,
+                recentDialog: a.recentDialog ?? "",
               },
             }),
           getSessionUsage: (sessionPath, projectPath) =>

@@ -147,6 +147,38 @@ pub struct CollabRunRecord {
     pub steer_messages: Vec<CollabSteerMessage>,
     #[serde(default)]
     pub pending_steers: Vec<CollabPendingSteer>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub worker_assignments: Vec<CollabWorkerAssignment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_target_task_ids: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CollabAssignmentRecord {
+    pub id: String,
+    pub kind: String,
+    pub instruction: String,
+    pub created_at: i64,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_note: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CollabWorkerAssignment {
+    pub task_id: String,
+    pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtask_index: Option<usize>,
+    pub title: String,
+    #[serde(default)]
+    pub scope_prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files_hint: Option<String>,
+    #[serde(default)]
+    pub history: Vec<CollabAssignmentRecord>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -876,6 +908,12 @@ pub struct CollabSteerWorkerBrief {
     pub status: String,
     #[serde(default)]
     pub latest_reply_excerpt: String,
+    /// 该子 Agent 的固定职责范围（子任务分工说明 + 文件范围），供持续派工精准识人
+    #[serde(default)]
+    pub role_scope: String,
+    /// 最近下发给该子 Agent 的指令摘要（新→旧或旧→新均可，由前端按时间正序给最近几条）
+    #[serde(default)]
+    pub recent_instructions: Vec<String>,
 }
 
 #[derive(Deserialize, Clone, Debug)]
@@ -890,6 +928,9 @@ pub struct CollabSteerInput {
     pub workers: Vec<CollabSteerWorkerBrief>,
     #[serde(default)]
     pub allowed_task_ids: Vec<String>,
+    /// 最近几轮用户与协同总入口的对话摘要（供理解「接着刚才 / 它 / 那块」等指代）
+    #[serde(default)]
+    pub recent_dialog: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -1010,15 +1051,29 @@ fn build_steer_prompt(input: &CollabSteerInput) -> String {
         input.allowed_task_ids.join(", ")
     };
     let mut w_lines = String::new();
-    for w in input.workers.iter().take(8) {
+    for w in input.workers.iter().take(12) {
         let name = clean_line(&w.name, 80);
         let st = clean_line(&w.status, 30);
         let excerpt = clean_block(&w.latest_reply_excerpt, 500);
+        let scope = clean_block(&w.role_scope, 600);
+        let recent = if w.recent_instructions.is_empty() {
+            "暂无已派干预记录".to_string()
+        } else {
+            w.recent_instructions
+                .iter()
+                .take(5)
+                .map(|r| clean_block(r, 220))
+                .filter(|r| !r.is_empty())
+                .collect::<Vec<_>>()
+                .join("；")
+        };
         w_lines.push_str(&format!(
-            "- taskId={} | 名称={} | 状态={} | 最近回复摘要={}\n",
+            "- taskId={} | 名称={} | 状态={} | 固定职责范围={} | 近期已派指令={} | 最近回复摘要={}\n",
             clean_line(&w.task_id, 60),
             if name.is_empty() { "未命名" } else { &name },
             st,
+            if scope.is_empty() { "未标注（参考名称与回复摘要判断）".to_string() } else { scope },
+            if recent.is_empty() { "暂无".to_string() } else { recent },
             if excerpt.is_empty() { "暂无摘要".to_string() } else { excerpt }
         ));
     }
@@ -1026,20 +1081,29 @@ fn build_steer_prompt(input: &CollabSteerInput) -> String {
         w_lines.push_str("（子 Agent 尚未启动）\n");
     }
     let objective = clean_block(&input.objective, 1500);
-    let plan = clean_block(&input.plan_summary, 1500);
+    let plan = clean_block(&input.plan_summary, 1800);
+    let dialog = clean_block(&input.recent_dialog, 2000);
+    let dialog_section = if dialog.is_empty() {
+        "（暂无更早的总入口对话）".to_string()
+    } else {
+        dialog
+    };
     let instruction = clean_block(&input.instruction, 4000);
     format!(
-        "你是「协同总控」的意图裁决器。用户正在跟协同总入口对话，你负责把用户的话翻译成给子 Agent（Worker/Executor，各自在独立 git worktree 写代码）的精准分派。\n\
+        "你是「协同总控」的持续派工裁决器。用户正在跟协同总入口对话，你负责结合每个子 Agent 的固定分工与历史派工履历，把用户的话精准翻译成给对应子 Agent（各自在独立 git worktree 写代码）的后续指令。\n\
          规则：\n\
          1. 输出 JSON：replyToUser（给用户看的中文说明）、actions（数组，每项含 targetTaskId、instruction、urgency）。\n\
-         2. targetTaskId 只能严格使用给定白名单中的 id，或字面量 \"all\"（表示所有子 Agent），绝不编造 id。\n\
-         3. urgency 默认一律用 \"checkpoint\"（温和纠偏：编排器会等目标子任务当前这一轮说完再写入，不打断代码）。只有用户明确要求「立刻停 / 马上改 / 打断 / 现在就停 / 别跑了」时才填 \"now\"。\n\
-         4. 如果用户只是问进度、问状态、问计划等咨询问题（不需要给子 Agent 下达新工作指令）：actions 返回空数组 []，并在 replyToUser 里根据下方各子 Agent 最近回复摘要如实回答（摘要里没有的信息不要编造）。\n\
-         5. 如果需要调整子 Agent 行为、改变优先级或暂停某方向后续工作（例如「发布那块先别跑」→ 给对应子任务的 instruction 写清「完成最小必要收尾后停下待命，不再推进发布联调，等下一步通知」），在 actions 里给出具体可执行的指令（把用户意图说明白、带必要背景，不要只丢一句指代不清的原话）。replyToUser 里用简短清楚的几点告诉用户你的调整安排。\n\n\
+         2. targetTaskId 只能严格使用给定白名单中的 id，或字面量 \"all\"（表示所有子 Agent，**仅限用户明确要求「全部 / 所有 / 每个子 Agent / 全员一起」时才可使用**），绝不编造 id。\n\
+         3. **精准派工、禁止轻易广播**：默认只把指令派给被点名模块或对应职责范围内的子 Agent（通常 1~2 个），**严禁因为拿不准或偷懒把同一句话/整个主任务同时发给所有子 Agent**。拿不准对应谁时，选职责最相近的一个（或主执行器）下发，并在 replyToUser 里说明派给了谁。\n\
+         4. **持续派工看记录**：结合每个子 Agent 的「固定职责范围」「近期已派指令」和「最近总入口对话」理解指代（如「它 / 那个 / 接着刚才 / 那块先停」）与模块归属：优先派给该模块原本负责的子 Agent，不要把甲的活派给只管乙的子 Agent；不要把对方近期已收到且仍在生效的同一指令原样重复发一遍（若有补充/变更，写清与上次相比改了什么）；若要改变某子 Agent 原有分工边界，在 instruction 里写清调整后的新职责范围。\n\
+         5. urgency 默认一律用 \"checkpoint\"（温和纠偏：编排器会等目标子任务当前这一轮说完再写入，不打断代码）。只有用户明确要求「立刻停 / 马上改 / 打断 / 现在就停 / 别跑了」时才填 \"now\"。\n\
+         6. 如果用户只是问进度、问状态、问计划等咨询问题（不需要给子 Agent 下达新工作指令）：actions 返回空数组 []，并在 replyToUser 里根据下方各子 Agent 最近回复摘要如实回答（摘要里没有的信息不要编造）。\n\
+         7. 如果需要调整子 Agent 行为、改变优先级或暂停某方向后续工作，在 actions 里给出具体可执行的指令（把用户意图说明白、带必要背景，不要只丢一句指代不清的原话）。replyToUser 里用简短清楚的几点告诉用户你的安排（写明分别派给了哪些子 Agent 做什么，以及哪些没动）。\n\n\
          【协同原始目标】\n{objective}\n\n\
          【当前计划摘要】\n{plan}\n\n\
          【可选子 Agent 白名单 taskId】\n{allowed_str}\n\n\
-         【各子 Agent 实时状态与最近回复摘要】\n{w_lines}\n\
+         【各子 Agent 职责、派工履历与实时状态】\n{w_lines}\n\
+         【最近总入口对话记录】\n{dialog_section}\n\n\
          【用户刚对总入口说的话】\n{instruction}\n"
     )
 }
@@ -1480,6 +1544,18 @@ pub(crate) fn sanitize_run_for_save(mut run: CollabRunRecord) -> Result<CollabRu
         run.limits.max_estimated_cost_usd,
     );
     run.parallel_workers = policy::resolve_parallel_allowed(run.difficulty, run.parallel_workers);
+    // 台账与本轮目标做体积护栏：最多 16 个 worker、每个最多 20 条履历、单条指令截断 1200 字
+    run.worker_assignments.truncate(16);
+    for wa in &mut run.worker_assignments {
+        if wa.history.len() > 20 {
+            let keep = wa.history.split_off(wa.history.len() - 20);
+            wa.history = keep;
+        }
+        for h in &mut wa.history {
+            h.instruction = truncate_chars(&h.instruction, 1200).0;
+        }
+    }
+    run.active_target_task_ids.truncate(16);
     Ok(run)
 }
 
@@ -1699,6 +1775,8 @@ mod tests {
             steer_epoch: 0,
             steer_messages: vec![],
             pending_steers: vec![],
+            worker_assignments: vec![],
+            active_target_task_ids: vec![],
         };
         let clean = sanitize_run_for_save(r.clone()).unwrap();
         assert!(clean.parallel_workers, "difficulty 4 parallel_workers allowed by system rule on save");
@@ -1929,4 +2007,110 @@ mod steer_tests {
         assert_eq!(d_norm.route, "normal");
         assert_eq!(d_norm.run_id, None);
     }
+
+    #[test]
+    fn build_steer_prompt_includes_role_scope_history_dialog_and_antibroadcast_rule() {
+        let input = CollabSteerInput {
+            objective: "做小红书视频和图文".into(),
+            instruction: "图文那个接着刚才改成白底".into(),
+            plan_summary: "子任务规划：图文渲染卡片、网页发布适配".into(),
+            project_root: "/tmp".into(),
+            workers: vec![CollabSteerWorkerBrief {
+                task_id: "t_img".into(),
+                name: "图文渲染卡片".into(),
+                status: "idle".into(),
+                latest_reply_excerpt: "已生成封面初稿".into(),
+                role_scope: "负责卡片排版与配色 files: src/card.tsx".into(),
+                recent_instructions: vec!["纠偏：字号调大到 32".into()],
+            }],
+            allowed_task_ids: vec!["t_img".into(), "t_pub".into()],
+            recent_dialog: "用户：先把封面颜色调一下\n总控：已让图文子 Agent 调整字号".into(),
+        };
+        let p = build_steer_prompt(&input);
+        assert!(p.contains("负责卡片排版与配色"));
+        assert!(p.contains("纠偏：字号调大到 32"));
+        assert!(p.contains("已让图文子 Agent 调整字号"));
+        assert!(p.contains("严禁因为拿不准或偷懒把同一句话/整个主任务同时发给所有子 Agent"));
+        assert!(p.contains("持续派工看记录"));
+        assert!(p.contains("t_img") && p.contains("t_pub"));
+    }
+
+    #[test]
+    fn sanitize_run_for_save_caps_worker_assignment_history_and_preserves_new_fields() {
+        let r = CollabRunRecord {
+            run_id: "run_ledger".into(),
+            project_id: "p1".into(),
+            objective: "o".into(),
+            original_prompt: "o".into(),
+            difficulty: Some(4),
+            stage: "executing".into(),
+            status_note: String::new(),
+            limits: CollabRunLimits { max_subtasks: 4, max_fix_rounds: 10, max_duration_minutes: 0, max_total_tokens: 10, max_estimated_cost_usd: 5.0 },
+            parallel_workers: true,
+            verify_command: None,
+            allow_verify: false,
+            permission_mode: "full_access".into(),
+            model_id: None,
+            plan: None,
+            executor_task_id: Some("t1".into()),
+            worker_task_ids: vec!["t1".into()],
+            fix_rounds_completed: 0,
+            reviews: vec![],
+            started_at: 1,
+            updated_at: 1,
+            stage_started_at: 1,
+            executor_started_at: 1,
+            budget_window_started_at: 1,
+            budget_pause_reason: None,
+            paused_from_stage: None,
+            error: None,
+            used_total_tokens: 0,
+            steer_epoch: 0,
+            steer_messages: vec![],
+            pending_steers: vec![],
+            worker_assignments: vec![CollabWorkerAssignment {
+                task_id: "t1".into(),
+                role: "worker".into(),
+                subtask_index: Some(0),
+                title: "图文".into(),
+                scope_prompt: "做卡片".into(),
+                files_hint: Some("src/card".into()),
+                history: (0..30)
+                    .map(|i| CollabAssignmentRecord {
+                        id: format!("h{i}"),
+                        kind: "steer".into(),
+                        instruction: "x".repeat(1500),
+                        created_at: i as i64,
+                        ok: true,
+                        status_note: None,
+                    })
+                    .collect(),
+            }],
+            active_target_task_ids: vec!["t1".into()],
+        };
+        let clean = sanitize_run_for_save(r.clone()).unwrap();
+        assert_eq!(clean.worker_assignments.len(), 1);
+        assert_eq!(clean.worker_assignments[0].history.len(), 20);
+        assert_eq!(clean.worker_assignments[0].history[0].id, "h10");
+        assert_eq!(clean.worker_assignments[0].history[0].instruction.chars().count(), 1200);
+        assert_eq!(clean.active_target_task_ids, vec!["t1".to_string()]);
+        // serde camelCase roundtrip 与 TS 字段名对齐
+        let js = serde_json::to_value(&clean).unwrap();
+        assert!(js.get("workerAssignments").is_some());
+        assert!(js.get("activeTargetTaskIds").is_some());
+        assert_eq!(js["workerAssignments"][0]["taskId"], "t1");
+        assert_eq!(js["workerAssignments"][0]["scopePrompt"], "做卡片");
+        let back: CollabRunRecord = serde_json::from_value(js).unwrap();
+        assert_eq!(back.worker_assignments[0].title, "图文");
+
+        // 老版本落盘 JSON 无新字段时正常默认空数组兼容
+        let mut old_json = serde_json::to_value(&r).unwrap();
+        let obj = old_json.as_object_mut().unwrap();
+        obj.remove("workerAssignments");
+        obj.remove("activeTargetTaskIds");
+        let legacy: CollabRunRecord = serde_json::from_value(old_json).unwrap();
+        assert!(legacy.worker_assignments.is_empty());
+        assert!(legacy.active_target_task_ids.is_empty());
+    }
+
 }

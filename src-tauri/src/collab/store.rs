@@ -93,6 +93,8 @@ mod tests {
             steer_epoch: 0,
             steer_messages: vec![],
             pending_steers: vec![],
+            worker_assignments: vec![],
+            active_target_task_ids: vec![],
         };
         save_run_in(&dir, &r).unwrap();
         r.updated_at = 500;

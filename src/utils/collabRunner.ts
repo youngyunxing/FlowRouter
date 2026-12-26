@@ -8,7 +8,6 @@ import {
   buildSteerPromptForWorker,
   sanitizeSteerActionsJs,
   buildWorkerPrompt,
-  buildAutoContinuePrompt,
   computeEffectivePassJs,
   decideAfterReview,
   evaluateExecutorTurn,
@@ -28,10 +27,16 @@ import {
   isQuestionWaitPauseReason,
   parseCollabSessionControlIntent,
   reviewFindingsFingerprint,
+  reconcileWorkerAssignments,
+  appendWorkerAssignmentHistory,
+  summarizeWorkerRecentInstructions,
+  assignFixFindingsToWorkers,
+  buildParallelWorkerFixPrompt,
+  buildAutoContinuePromptForWorker,
   type ProgressSnapshot,
   type TurnEvalState,
 } from "./collabLogic";
-import type { CollabRunLimits } from "../types";
+import type { CollabRunLimits, CollabAssignmentRecord, CollabWorkerAssignment } from "../types";
 
 export interface CollabStartConfig {
   projectId: string;
@@ -62,8 +67,19 @@ export interface CollabRunnerIO {
     instruction: string;
     planSummary: string;
     projectRoot: string;
-    workers: Array<{ taskId: string; name: string; status: string; latestReplyExcerpt: string }>;
+    workers: Array<{
+      taskId: string;
+      name: string;
+      status: string;
+      latestReplyExcerpt: string;
+      /** 该子 Agent 固定职责范围（分工说明 + 参考文件），供持续派工识人 */
+      roleScope?: string;
+      /** 最近下发给该子 Agent 的指令摘要（最多 5 条，旧→新） */
+      recentInstructions?: string[];
+    }>;
     allowedTaskIds: string[];
+    /** 最近几轮用户与总控的对话记录文本（供理解指代） */
+    recentDialog?: string;
   }): Promise<{ replyToUser: string; actions: Array<{ targetTaskId: string; instruction: string; urgency: string }> }>;
   saveRun(run: CollabRunRecord): Promise<void>;
 }
@@ -399,7 +415,8 @@ export class CollabRunner {
       return { ok: false, error: "协同正在自动推进中；想调整方向请直接用「对协同总入口说」，总控会自动把指令下发给对应子 Agent。" };
     }
     if (cur.parallelWorkers && cur.workerTaskIds.length > 1) {
-      return { ok: false, error: "并行多子任务请点上方对应子任务芯片进入各自会话窗口补充要求，避免一条指令同时改多个 worktree。" };
+      // 2026-12-26 拍板：并行多 worker 追加不再拒绝单点写入，统一走总控按分工与台账分拣给相关子 Agent 并自动下发
+      return this.steerFromUser(runId, cleanIns);
     }
     const targetId = cur.executorTaskId ?? cur.workerTaskIds[0] ?? null;
     const task = targetId ? this.callbacks.getTasks().find((t) => t.id === targetId) : undefined;
@@ -447,8 +464,10 @@ export class CollabRunner {
         pausedFromStage: null,
         error: null,
         statusNote: "已收到你的追加要求并交给执行器，正在执行新一轮…",
+        activeTargetTaskIds: [targetId],
       }),
     );
+    this.recordLedger(runId, [{ taskId: targetId, kind: "followup", instruction: cleanIns, ok: true, statusNote: "追加要求已送达执行器" }]);
     void this.stepRun(runId, ctrl).catch((e) => this.failRun(runId, ctrl, `追加要求编排异常：${errText(e)}`));
     return { ok: true };
   }
@@ -616,6 +635,46 @@ export class CollabRunner {
     }
   }
 
+  /** 往 run.workerAssignments 台账写入派工/送达记录并持久化（内部先对账补齐缺失分工档案） */
+  private recordLedger(
+    runId: string,
+    entries: ReadonlyArray<{
+      taskId: string;
+      kind: CollabAssignmentRecord["kind"];
+      instruction: string;
+      ok: boolean;
+      statusNote?: string;
+    }>,
+    extraPatch?: Partial<CollabRunRecord>,
+  ) {
+    this.patch(runId, null, (r) => {
+      const reconciled = reconcileWorkerAssignments(r, this.callbacks.getTasks());
+      const workerAssignments = entries.length > 0 ? appendWorkerAssignmentHistory(reconciled, entries, this.clock.now()) : reconciled;
+      return { ...r, ...extraPatch, workerAssignments };
+    });
+  }
+
+  private ensureAssignmentsReady(runId: string): void {
+    const cur = this.getRun(runId);
+    if (!cur) return;
+    if (cur.workerAssignments && cur.workerAssignments.length > 0) return;
+    const tasks = this.callbacks.getTasks();
+    const reconciled = reconcileWorkerAssignments(cur, tasks);
+    if (reconciled.length > 0) {
+      this.patch(runId, null, (r) => ({ ...r, workerAssignments: reconcileWorkerAssignments(r, this.callbacks.getTasks()) }));
+    }
+  }
+
+  private autoContinuePromptFor(run: CollabRunRecord, task: Task): string {
+    const wa = reconcileWorkerAssignments(run, this.callbacks.getTasks()).find((a) => a.taskId === task.id);
+    return buildAutoContinuePromptForWorker(run.objective, wa, task.prompt);
+  }
+
+  private assignmentTitleFor(run: CollabRunRecord, taskId: string): string {
+    const wa = reconcileWorkerAssignments(run, this.callbacks.getTasks()).find((a) => a.taskId === taskId);
+    return wa?.title || taskId;
+  }
+
   private appendSteerMessage(runId: string, role: "user" | "hub", text: string) {
     this.patch(runId, null, (r) => ({
       ...r,
@@ -657,6 +716,8 @@ export class CollabRunner {
         budgetPauseReason: null,
         pausedFromStage: null,
         statusNote: "已收到你的补充要求，Planner 正在按新要求调整计划…",
+        workerAssignments: [],
+        activeTargetTaskIds: [],
       }));
       const reply = "收到，已把你的补充要求并入协同目标，正在让 Planner 按新要求调整方案。";
       this.appendSteerMessage(runId, "hub", reply);
@@ -666,10 +727,14 @@ export class CollabRunner {
 
     const projects = this.callbacks.getProjects();
     const projectRoot = projects.find((p) => p.id === cur.projectId)?.path ?? "";
-    const planSummary = cur.plan
-      ? `目标：${cur.plan.goal}\n验收标准：${cur.plan.acceptanceCriteria.slice(0, 10).join("；")}\n子任务规划：${cur.plan.suggestedSubtasks.map((s) => s.title).join("、")}`
+    this.ensureAssignmentsReady(runId);
+    const curFresh = this.getRun(runId) ?? cur;
+    const planSummary = curFresh.plan
+      ? `目标：${curFresh.plan.goal}\n验收标准：${curFresh.plan.acceptanceCriteria.slice(0, 10).join("；")}\n子任务分工规划：${curFresh.plan.suggestedSubtasks.map((s) => `${s.title}（分工：${s.prompt.slice(0, 80)}${s.filesHint ? `，范围 ${s.filesHint}` : ""}）`).join("；")}`
       : "";
     const allTasks = this.callbacks.getTasks();
+    const profiles = reconcileWorkerAssignments(curFresh, allTasks);
+    const profileById = new Map(profiles.map((a) => [a.taskId, a]));
     const workers = await Promise.all(
       targetIds.map(async (taskId) => {
         const t = allTasks.find((x) => x.id === taskId);
@@ -681,32 +746,58 @@ export class CollabRunner {
             excerpt = "";
           }
         }
-        return { taskId, name: t?.name || (t ? t.prompt.slice(0, 24) : "子任务"), status: t?.status ?? "unknown", latestReplyExcerpt: excerpt };
+        const prof = profileById.get(taskId);
+        const roleScope = (prof
+          ? `${prof.title}：${prof.scopePrompt}${prof.filesHint ? `（参考文件范围：${prof.filesHint}）` : ""}`
+          : t?.prompt ?? ""
+        ).slice(0, 600);
+        return {
+          taskId,
+          name: prof?.title || t?.name || (t ? t.prompt.slice(0, 24) : "子任务"),
+          status: t?.status ?? "unknown",
+          latestReplyExcerpt: excerpt,
+          roleScope,
+          recentInstructions: summarizeWorkerRecentInstructions(prof, 5),
+        };
       }),
     );
+    // 最近几轮用户与总控的对话（不含刚刚追加的当前这条 user 消息，避免重复）
+    const priorMsgs = (curFresh.steerMessages ?? []).slice(0, -1).slice(-8);
+    const recentDialog = priorMsgs
+      .map((m) => `${m.role === "user" ? "用户" : "总控"}：${m.text.replace(/\s+/g, " ").slice(0, 240)}`)
+      .join("\n")
+      .slice(0, 2000);
 
-    let rawDecision: { replyToUser: string; actions: Array<{ targetTaskId: string; instruction: string; urgency: string }> };
-    if (this.io.steerDecide) {
+    const decideFn = this.io.steerDecide;
+    if (!decideFn) {
+      // 拍板红线：去 fallback 全员群发——未配置裁决器时绝不把原话丢给所有子 Agent
+      const msg = "总控意图分析器当前未就绪，为避免误派或把主任务群发一遍，本次没有给任何子 Agent 写入指令；请稍后重试这句话。";
+      this.appendSteerMessage(runId, "hub", msg);
+      return { ok: false, error: msg, replyText: msg };
+    }
+    let rawDecision: { replyToUser: string; actions: Array<{ targetTaskId: string; instruction: string; urgency: string }> } | null = null;
+    let lastDecideErr = "";
+    for (let attempt = 1; attempt <= 2; attempt++) {
       try {
-        rawDecision = await this.io.steerDecide({
+        rawDecision = await decideFn({
           runId,
-          objective: cur.objective,
+          objective: curFresh.objective,
           instruction,
           planSummary,
           projectRoot,
           workers,
           allowedTaskIds: targetIds,
+          recentDialog,
         });
+        break;
       } catch (e) {
-        const msg = `总控意图分析暂时超时或失败（${errText(e).slice(0, 120)}），本次没有给任何子 Agent 写入指令，请稍后重发这句话。`;
-        this.appendSteerMessage(runId, "hub", msg);
-        return { ok: false, error: msg, replyText: msg };
+        lastDecideErr = errText(e).slice(0, 120);
       }
-    } else {
-      rawDecision = {
-        replyToUser: "已把你的要求分派给相关子 Agent。",
-        actions: targetIds.map((id) => ({ targetTaskId: id, instruction, urgency: "checkpoint" })),
-      };
+    }
+    if (!rawDecision) {
+      const msg = `总控意图分析连续 2 次超时或失败（${lastDecideErr}），本次没有给任何子 Agent 写入指令，请稍后重发这句话。`;
+      this.appendSteerMessage(runId, "hub", msg);
+      return { ok: false, error: msg, replyText: msg };
     }
 
     const latestRun = this.getRun(runId);
@@ -728,10 +819,12 @@ export class CollabRunner {
       urgency: a.urgency,
       createdAt: now + idx,
     }));
+    const intendedIds = Array.from(new Set(items.map((i) => i.taskId)));
     this.patch(runId, null, (r) => ({
       ...r,
       steerEpoch: (r.steerEpoch ?? 0) + 1,
       pendingSteers: [...(r.pendingSteers ?? []), ...items].slice(-32),
+      activeTargetTaskIds: intendedIds,
     }));
 
     const pump = await this.pumpPendingSteers(runId);
@@ -848,13 +941,29 @@ export class CollabRunner {
         this.steerDeliveryRetries.delete(rkey);
         this.removePendingSteer(runId, item);
         summary.delivered.push(label);
-        this.patch(runId, null, (r) => ({ ...r, steerEpoch: (r.steerEpoch ?? 0) + 1 }));
+        this.recordLedger(
+          runId,
+          [{ taskId: item.taskId, kind: "steer", instruction: item.instruction, ok: true, statusNote: "总控纠偏指令已送达" }],
+          undefined,
+        );
+        this.patch(runId, null, (r) => {
+          const active = Array.from(new Set([...(r.activeTargetTaskIds ?? []), item.taskId]));
+          return { ...r, steerEpoch: (r.steerEpoch ?? 0) + 1, activeTargetTaskIds: active };
+        });
       } else {
         const attempts = (this.steerDeliveryRetries.get(rkey) ?? 0) + 1;
         this.steerDeliveryRetries.set(rkey, attempts);
         if (attempts >= 5) {
           this.steerDeliveryRetries.delete(rkey);
           this.removePendingSteer(runId, item);
+          this.recordLedger(runId, [
+            { taskId: item.taskId, kind: "steer", instruction: item.instruction, ok: false, statusNote: `连续 ${attempts} 次未送达，已放弃自动重试` },
+          ]);
+          this.patch(runId, null, (r) => {
+            const stillQueued = (r.pendingSteers ?? []).some((x) => x.taskId === item.taskId);
+            const active = (r.activeTargetTaskIds ?? []).filter((id) => id !== item.taskId || stillQueued);
+            return { ...r, activeTargetTaskIds: active };
+          });
           summary.failed.push(`${label}（连续 ${attempts} 次未送达，已放弃自动重试）`);
         } else {
           summary.waiting.push(`${label}（第 ${attempts} 次下发未就绪，稍后重试）`);
@@ -1063,15 +1172,19 @@ export class CollabRunner {
         // 2. 等待本轮全部执行器完成
         const fresh = this.getRun(runId);
         if (!fresh) return;
-        const targetIds = fresh.workerTaskIds.length > 0 && fresh.parallelWorkers
+        const allMemberIds = fresh.workerTaskIds.length > 0 && fresh.parallelWorkers
           ? fresh.workerTaskIds
           : fresh.executorTaskId
             ? [fresh.executorTaskId]
             : [];
-        if (targetIds.length === 0) {
+        if (allMemberIds.length === 0) {
           this.failRun(runId, ctrl, "没有可观察的执行任务");
           return;
         }
+        // 本轮实际收到任务的 worker（由初始派工 / 总控分拣 / 修复分拣写入 activeTargetTaskIds）；未派活的子 Agent 不唤起也不参与本轮完成等待
+        const scopedActive = (fresh.activeTargetTaskIds ?? []).filter((id) => allMemberIds.includes(id));
+        const activeRoundIds = scopedActive.length > 0 ? Array.from(new Set(scopedActive)) : allMemberIds;
+        const targetIds = activeRoundIds;
         // 自动唤醒进程已中断（interrupted）的执行子任务（如重启被杀）：发幂等续跑指令，做完汇报、未完接着做，绝不重复拉活进程
         const interruptedTasks = this.callbacks
           .getTasks()
@@ -1079,12 +1192,21 @@ export class CollabRunner {
         if (interruptedTasks.length > 0) {
           this.patch(runId, ctrl, (r) => ({ ...r, statusNote: `正在自动唤醒 ${interruptedTasks.length} 个已中断的子 Agent 继续执行（无需确认）…` }));
           let resumedAny = false;
+          const ledgerEntries: Array<{ taskId: string; kind: "auto_continue"; instruction: string; ok: boolean; statusNote?: string }> = [];
           for (const t of interruptedTasks) {
             if (!this.isCurrent(runId, ctrl)) return;
             if (t.status !== "interrupted") continue;
-            const ok = await this.callbacks.resumeTaskWithPrompt(t, buildAutoContinuePrompt(fresh.objective));
+            const ok = await this.callbacks.resumeTaskWithPrompt(t, this.autoContinuePromptFor(fresh, t));
             resumedAny = resumedAny || ok;
+            ledgerEntries.push({
+              taskId: t.id,
+              kind: "auto_continue",
+              instruction: `中断唤醒续跑分工「${this.assignmentTitleFor(fresh, t.id)}」的剩余工作`,
+              ok,
+              statusNote: ok ? "中断自动唤醒成功" : "中断唤醒未送达",
+            });
           }
+          if (ledgerEntries.length > 0) this.recordLedger(runId, ledgerEntries);
           if (resumedAny) {
             const nowR = this.clock.now();
             this.patch(runId, ctrl, (r) => ({ ...r, executorStartedAt: nowR, stageStartedAt: nowR }));
@@ -1129,16 +1251,25 @@ export class CollabRunner {
             await this.clock.sleep(15_000);
             if (!this.isCurrent(runId, ctrl)) return;
             const sender = this.callbacks.sendFollowUpToExecutor ?? this.callbacks.resumeTaskWithPrompt;
+            const ledgerEntries: Array<{ taskId: string; kind: "auto_continue"; instruction: string; ok: boolean; statusNote?: string }> = [];
             for (const t of this.callbacks.getTasks()) {
               if (!this.isCurrent(runId, ctrl)) return;
               if (!targetIds.includes(t.id)) continue;
               if (t.status === "running" || t.status === "pending" || t.status === "input_required") continue;
               try {
-                await sender(t, buildAutoContinuePrompt(fresh.objective));
+                const ok = await sender(t, this.autoContinuePromptFor(fresh, t));
+                ledgerEntries.push({
+                  taskId: t.id,
+                  kind: "auto_continue",
+                  instruction: `异常自愈第 ${attempts}/5 次续跑分工「${this.assignmentTitleFor(fresh, t.id)}」`,
+                  ok,
+                  statusNote: ok ? `异常自愈第 ${attempts} 次已送达` : "自愈指令未送达",
+                });
               } catch {
-                // 单次唤醒异常不抛出中断自愈，下一轮 stepRun 继续观察/重试
+                ledgerEntries.push({ taskId: t.id, kind: "auto_continue", instruction: `异常自愈第 ${attempts}/5 次续跑异常`, ok: false });
               }
             }
+            if (ledgerEntries.length > 0) this.recordLedger(runId, ledgerEntries);
             if (!this.isCurrent(runId, ctrl)) return;
             const nowR = this.clock.now();
             this.patch(runId, ctrl, (r) => ({ ...r, executorStartedAt: nowR, stageStartedAt: nowR, error: null }));
@@ -1178,11 +1309,20 @@ export class CollabRunner {
             ...r,
             statusNote: `15 分钟无实质进展，已自动轻推续跑（第 ${nudges + 1}/2 次自愈，无需点继续）…`,
           }));
+          const nudgeLedger: Array<{ taskId: string; kind: "auto_continue"; instruction: string; ok: boolean; statusNote?: string }> = [];
           for (const t of tnow) {
             if (!targetIds.includes(t.id)) continue;
             if (t.status === "input_required" || t.status === "running" || t.status === "pending") continue;
-            await this.callbacks.resumeTaskWithPrompt(t, buildAutoContinuePrompt(fresh.objective));
+            const ok = await this.callbacks.resumeTaskWithPrompt(t, this.autoContinuePromptFor(fresh, t));
+            nudgeLedger.push({
+              taskId: t.id,
+              kind: "auto_continue",
+              instruction: `15 分钟零进展轻推第 ${nudges + 1}/2 次：继续分工「${this.assignmentTitleFor(fresh, t.id)}」`,
+              ok,
+              statusNote: ok ? "轻推续跑已送达" : "轻推指令未送达",
+            });
           }
+          if (nudgeLedger.length > 0) this.recordLedger(runId, nudgeLedger);
           await this.clock.sleep(10_000);
           if (!this.isCurrent(runId, ctrl)) return;
           const nowN = this.clock.now();
@@ -1203,17 +1343,106 @@ export class CollabRunner {
       }
 
       case "fixing": {
-        const lastReview = run.reviews[run.reviews.length - 1];
+        this.ensureAssignmentsReady(runId);
+        const curFix = this.getRun(runId) ?? run;
+        const lastReview = curFix.reviews[curFix.reviews.length - 1];
         if (!lastReview) {
           this.patch(runId, ctrl, (cur) => ({ ...cur, stage: "reviewing" }));
           return this.stepRun(runId, ctrl);
         }
+        const sender = this.callbacks.sendFollowUpToExecutor ?? this.callbacks.resumeTaskWithPrompt;
+
+        // 并行多 Worker：按 findings 的文件/职责归属分给对应子 Agent（而非全部只丢给 1 号 executor），只等实际收到修复活的 worker
+        if (curFix.parallelWorkers && curFix.workerTaskIds.length > 0) {
+          const groups = assignFixFindingsToWorkers(curFix, this.callbacks.getTasks(), lastReview.findings);
+          const roundNum = curFix.fixRoundsCompleted + 1;
+          const deliveredIds: string[] = [];
+          const ledgerEntries: Array<{ taskId: string; kind: "fix"; instruction: string; ok: boolean; statusNote?: string }> = [];
+          const profiles = reconcileWorkerAssignments(curFix, this.callbacks.getTasks());
+          const titleById = new Map(profiles.map((a) => [a.taskId, a.title]));
+
+          for (const group of groups) {
+            if (!this.isCurrent(runId, ctrl)) return;
+            const task = this.callbacks.getTasks().find((t) => t.id === group.taskId);
+            const summaryText = (group.findings
+              .map((f) => `[${f.severity}] ${f.file ? `${f.file}：` : ""}${f.issue}`)
+              .join("；") || lastReview.summary || "按审查结论修复").slice(0, 1200);
+
+            if (!task) {
+              ledgerEntries.push({ taskId: group.taskId, kind: "fix", instruction: summaryText, ok: false, statusNote: "子 Agent 任务记录不存在，跳过下发" });
+              continue;
+            }
+            const prompt = buildParallelWorkerFixPrompt(
+              curFix.objective,
+              titleById.get(group.taskId) || task.name || group.taskId,
+              group.findings.length > 0 ? group.findings : [{ severity: "high", file: null, issue: lastReview.summary || "按审查总结修复", suggestion: "" }],
+              lastReview.findings.length,
+              roundNum,
+            );
+            let delivered = false;
+            for (let attempt = 1; attempt <= 5; attempt++) {
+              if (!this.isCurrent(runId, ctrl)) return;
+              this.patchLive(runId, ctrl, (cur) => ({
+                ...cur,
+                statusNote:
+                  attempt === 1
+                    ? `正在按分工向 ${groups.length} 个相关子 Agent 下发 Reviewer 修复意见…（正在下发：${titleById.get(group.taskId) || group.taskId}）`
+                    : `子 Agent「${titleById.get(group.taskId) || group.taskId}」修复意见第 ${attempt}/5 次自动下发中…`,
+              }));
+              try {
+                delivered = await (this.callbacks.sendFollowUpToExecutor
+                  ? this.callbacks.sendFollowUpToExecutor(task, prompt)
+                  : sender(task, prompt));
+              } catch {
+                delivered = false;
+              }
+              if (delivered) break;
+              if (attempt < 5) await this.clock.sleep(10_000);
+            }
+            if (delivered) deliveredIds.push(group.taskId);
+            ledgerEntries.push({
+              taskId: group.taskId,
+              kind: "fix",
+              instruction: summaryText,
+              ok: delivered,
+              statusNote: delivered ? `第 ${roundNum} 轮分工修复已下发` : `第 ${roundNum} 轮分工修复连续 5 次下发失败`,
+            });
+          }
+          this.recordLedger(runId, ledgerEntries);
+          if (!this.isCurrent(runId, ctrl)) return;
+          if (deliveredIds.length === 0) {
+            this.pauseForHumanConfirm(
+              runId,
+              ctrl,
+              "fixing",
+              "并行子 Agent 修复意见均未送达（已按分工各自动重试 5 次仍不通），请查看子 Agent 终端状态后点「确认后继续尝试」",
+            );
+            return;
+          }
+          const now = this.clock.now();
+          this.patch(runId, ctrl, (cur) => ({
+            ...cur,
+            fixRoundsCompleted: cur.fixRoundsCompleted + 1,
+            stage: "executing",
+            stageStartedAt: now,
+            executorStartedAt: now,
+            activeTargetTaskIds: deliveredIds,
+            statusNote: `已向 ${deliveredIds.length} 个相关子 Agent 下发各自分工的修复意见（第 ${roundNum} 轮），正在并行修复（未分到问题的子 Agent 不空等）`,
+          }));
+          return this.stepRun(runId, ctrl);
+        }
+
+        // 单执行器路径：保持原有提示词与重试节奏，补台账记录与本轮目标
         const task = run.executorTaskId ? this.callbacks.getTasks().find((t) => t.id === run.executorTaskId) : undefined;
         if (!task) {
           this.failRun(runId, ctrl, "找不到 Executor 任务记录，无法下发修复");
           return;
         }
         const fixPrompt = buildFixPrompt(run.objective, lastReview);
+        const singleSummary = (lastReview.findings
+          .map((f) => `[${f.severity}] ${f.file ? `${f.file}：` : ""}${f.issue}`)
+          .join("；") || lastReview.summary || "按审查意见修复").slice(0, 1200);
+        const roundNum = run.fixRoundsCompleted + 1;
         let delivered = false;
         for (let attempt = 1; attempt <= 5; attempt++) {
           if (!this.isCurrent(runId, ctrl)) return;
@@ -1224,18 +1453,15 @@ export class CollabRunner {
                 ? "正在向 Executor 会话下发 Reviewer 修复意见…"
                 : `修复意见第 ${attempt}/5 次自动下发中（无需点继续）…`,
           }));
-          const sender = this.callbacks.sendFollowUpToExecutor
-            ? this.callbacks.sendFollowUpToExecutor(task, fixPrompt)
-            : this.callbacks.resumeTaskWithPrompt(task, fixPrompt);
-          let ok: boolean;
           try {
-            ok = await sender;
+            delivered = await (this.callbacks.sendFollowUpToExecutor
+              ? this.callbacks.sendFollowUpToExecutor(task, fixPrompt)
+              : sender(task, fixPrompt));
           } catch {
-            ok = false;
+            delivered = false;
           }
           if (!this.isCurrent(runId, ctrl)) return;
-          if (ok) {
-            delivered = true;
+          if (delivered) {
             break;
           }
           if (attempt < 5) {
@@ -1248,6 +1474,9 @@ export class CollabRunner {
         }
         if (!this.isCurrent(runId, ctrl)) return;
         if (!delivered) {
+          this.recordLedger(runId, [
+            { taskId: task.id, kind: "fix", instruction: singleSummary, ok: false, statusNote: `第 ${roundNum} 轮修复连续 5 次下发失败` },
+          ]);
           this.pauseForHumanConfirm(
             runId,
             ctrl,
@@ -1256,6 +1485,9 @@ export class CollabRunner {
           );
           return;
         }
+        this.recordLedger(runId, [
+          { taskId: task.id, kind: "fix", instruction: singleSummary, ok: true, statusNote: `第 ${roundNum} 轮修复意见已送达` },
+        ]);
         const now = this.clock.now();
         this.patch(runId, ctrl, (cur) => ({
           ...cur,
@@ -1263,6 +1495,7 @@ export class CollabRunner {
           stage: "executing",
           stageStartedAt: now,
           executorStartedAt: now,
+          activeTargetTaskIds: [task.id],
           statusNote: `Reviewer 修复意见已下发，Executor 第 ${cur.fixRoundsCompleted + 1} 轮修复执行中`,
         }));
         return this.stepRun(runId, ctrl);
@@ -1334,6 +1567,7 @@ export class CollabRunner {
             stage: "done",
             stageStartedAt: this.clock.now(),
             statusNote: `Reviewer 审查通过${normalized.crossModelApplied === true ? "（交叉模型独立审查）" : normalized.crossModelApplied === false ? "（Reviewer 与 Executor 同模型，已注明）" : ""}（第 ${cur.reviews.length + 1} 次审查，累计自动修复 ${cur.fixRoundsCompleted} 轮）`,
+            activeTargetTaskIds: [],
           }));
           this.ctrlMap.delete(runId);
           this.appendSteerMessage(
@@ -1407,11 +1641,14 @@ export class CollabRunner {
       }
       // 串行逐个创建 worktree 任务：避免同毫秒 Date.now() taskId 碰撞与 git worktree 锁竞争
       const createdIds: string[] = [];
-      for (const sub of subs) {
+      const createdMeta: Array<{ taskId: string; subtaskIndex: number; sub: { title: string; prompt: string; filesHint: string } }> = [];
+      for (let subIdx = 0; subIdx < subs.length; subIdx++) {
         if (!this.isCurrent(runId, ctrl)) break;
+        const sub = subs[subIdx];
+        const prompt = buildWorkerPrompt(sub, run.objective);
         const id = await this.callbacks.submitNewTask({
           projectId: project.id,
-          prompt: buildWorkerPrompt(sub, run.objective),
+          prompt,
           name: sub.title.slice(0, 28),
           modelId: run.modelId,
           launchMode: "worktree",
@@ -1419,8 +1656,30 @@ export class CollabRunner {
           collabRunId: runId,
           collabRole: "worker",
         });
-        if (id) createdIds.push(id);
+        if (id) {
+          createdIds.push(id);
+          createdMeta.push({ taskId: id, subtaskIndex: subIdx, sub });
+        }
       }
+      const nowLaunch = this.clock.now();
+      const initialAssignments: CollabWorkerAssignment[] = createdMeta.map((m) => ({
+        taskId: m.taskId,
+        role: "worker",
+        subtaskIndex: m.subtaskIndex,
+        title: m.sub.title,
+        scopePrompt: m.sub.prompt,
+        ...(m.sub.filesHint ? { filesHint: m.sub.filesHint } : {}),
+        history: [
+          {
+            id: `wa_init_${m.taskId}_${nowLaunch}`,
+            kind: "initial",
+            instruction: m.sub.prompt.slice(0, 1200),
+            createdAt: nowLaunch,
+            ok: true,
+            statusNote: `初始派工：${m.sub.title}`,
+          },
+        ],
+      }));
       if (!this.isCurrent(runId, ctrl)) {
         // 用户在创建途中取消：清理刚创建出来的任务，不留孤儿后台 agent
         await this.cancelCreatedTasks(createdIds);
@@ -1439,6 +1698,8 @@ export class CollabRunner {
           stageStartedAt: this.clock.now(),
           executorStartedAt: this.clock.now(),
           statusNote: "仅 1 个并行子任务创建成功，已转为单任务执行",
+          workerAssignments: initialAssignments,
+          activeTargetTaskIds: [createdIds[0]],
         }));
         return true;
       }
@@ -1449,6 +1710,8 @@ export class CollabRunner {
         stageStartedAt: this.clock.now(),
         executorStartedAt: this.clock.now(),
         statusNote: `已自动创建 ${createdIds.length} 个并行 worktree 子任务，执行完成后交叉审查并自动合入主工作区（不自动 commit）`,
+        workerAssignments: initialAssignments,
+        activeTargetTaskIds: createdIds,
       }));
       return true;
     }
@@ -1471,13 +1734,36 @@ export class CollabRunner {
       this.failRun(runId, ctrl, "Executor 任务创建失败（请查看主界面提示）");
       return false;
     }
+    const execNow = this.clock.now();
+    const execInitialPrompt = run.plan ? buildExecutorPrompt(run.objective, run.plan) : run.objective;
     this.patch(runId, ctrl, (cur) => ({
       ...cur,
       executorTaskId: taskId,
       workerTaskIds: [],
-      stageStartedAt: this.clock.now(),
-      executorStartedAt: this.clock.now(),
+      stageStartedAt: execNow,
+      executorStartedAt: execNow,
       statusNote: "Executor 已启动，正在按方案执行…",
+      activeTargetTaskIds: [taskId],
+      workerAssignments: [
+        {
+          taskId,
+          role: "executor",
+          title: run.plan?.goal ? run.plan.goal.slice(0, 24) : run.objective.slice(0, 24),
+          scopePrompt: run.plan
+            ? `目标：${run.plan.goal}\n实施步骤：${run.plan.steps.map((s) => s.title).join("；")}`
+            : run.objective,
+          history: [
+            {
+              id: `wa_init_${taskId}_${execNow}`,
+              kind: "initial",
+              instruction: execInitialPrompt.slice(0, 1200),
+              createdAt: execNow,
+              ok: true,
+              statusNote: "初始派工：主执行器负责整体方案实施",
+            },
+          ],
+        },
+      ],
     }));
     return true;
   }
@@ -1505,8 +1791,20 @@ export class CollabRunner {
     | { kind: "needs_input"; reason: string }
     | { kind: "stale" }
   > {
+    const poolIds = (): string[] => {
+      const r = this.getRun(runId);
+      if (r) {
+        if (r.workerTaskIds.length > 0 && r.parallelWorkers) return r.workerTaskIds;
+        if (r.executorTaskId) return [r.executorTaskId];
+      }
+      return taskIds;
+    };
+    const roundIdsFor = (r: CollabRunRecord | null | undefined, pool: readonly string[]): string[] => {
+      const scoped = (r?.activeTargetTaskIds ?? []).filter((id) => pool.includes(id));
+      return scoped.length > 0 ? Array.from(new Set(scoped)) : [...pool];
+    };
     const evalStates = new Map<string, TurnEvalState>();
-    for (const id of taskIds) evalStates.set(id, { sawRunning: false, nonRunningSinceMs: null });
+    for (const id of poolIds()) evalStates.set(id, { sawRunning: false, nonRunningSinceMs: null });
     const seenFeedStatus = new Map<string, string>();
     let turnStartedAt = startedAt;
     let lastSteerEpoch = this.getRun(runId)?.steerEpoch ?? 0;
@@ -1535,7 +1833,7 @@ export class CollabRunner {
       // 每 2 次轮询（约 3s）采样一次会话 JSONL 文件字节/mtime（实质落盘进展，不受 spinner 假活跃干扰）
       if ((tick === 1 || tick % 2 === 0) && this.io.getTaskProgressSignals) {
         try {
-          const sigs = await this.io.getTaskProgressSignals(taskIds);
+          const sigs = await this.io.getTaskProgressSignals(poolIds());
           if (!this.isCurrent(runId, ctrl)) return { kind: "stale" };
           fileBytesSum = sigs.reduce((acc, s) => acc + (s.sessionBytes || 0), 0);
           fileMtimeSum = sigs.reduce((acc, s) => acc + (s.sessionMtimeMs || 0), 0);
@@ -1546,9 +1844,10 @@ export class CollabRunner {
 
       const allTasks = this.callbacks.getTasks();
       // 子 Agent 完成/需拍板/异常中断动态同步反馈到主协同总入口对话流（只读状态 + 异步摘要，不额外 sleep 不干扰时钟）
-      await this.reportSubagentTransitions(runId, taskIds, allTasks, seenFeedStatus);
+      await this.reportSubagentTransitions(runId, poolIds(), allTasks, seenFeedStatus);
       if (!this.isCurrent(runId, ctrl)) return { kind: "stale" };
-      const stateKey = taskIds
+      const poolNow = poolIds();
+      const stateKey = poolNow
         .map((id) => {
           const t = allTasks.find((x) => x.id === id);
           return `${t?.status ?? "?"}:${t?.updatedAt ?? 0}`;
@@ -1594,9 +1893,11 @@ export class CollabRunner {
         turnStartedAt = now;
         lastProgressAt = now;
         firstInputRequiredAt = null;
-        for (const id of taskIds) evalStates.set(id, { sawRunning: false, nonRunningSinceMs: null });
+        for (const id of poolIds()) evalStates.set(id, { sawRunning: false, nonRunningSinceMs: null });
       }
-      const hasPendingSteers = (curRunForSteer?.pendingSteers ?? []).some((p) => taskIds.includes(p.taskId));
+      const poolAfterPump = poolIds();
+      const roundIds = roundIdsFor(this.getRun(runId), poolAfterPump);
+      const hasPendingSteers = (this.getRun(runId)?.pendingSteers ?? []).some((p) => poolAfterPump.includes(p.taskId));
       if (hasPendingSteers && tick - lastSteerPumpTick >= 2) {
         lastSteerPumpTick = tick;
         await this.pumpPendingSteers(runId, true);
@@ -1604,7 +1905,8 @@ export class CollabRunner {
       }
 
       let allFinished = !hasPendingSteers;
-      for (const id of taskIds) {
+      // 只评估「本轮实际派活到的子 Agent」——没被派活的子 Agent 即使一直空闲也不算未完成、不阻塞本轮进 Review
+      for (const id of roundIds) {
         const task = this.callbacks.getTasks().find((t) => t.id === id);
         const prev = evalStates.get(id) ?? { sawRunning: false, nonRunningSinceMs: null };
         const next = evaluateExecutorTurn(task?.status, prev, turnStartedAt, now);
