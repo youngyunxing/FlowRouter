@@ -120,8 +120,55 @@ describe("DispatchExecutor 自动协同与模型覆盖分流", () => {
     await ex.submitPrompt("帮我重构支付模块", "p1", "desktop");
     expect(autoCollab).toHaveBeenCalledTimes(1);
     expect(deps.createTask).not.toHaveBeenCalled();
+    expect(deps.recordExecution).toHaveBeenCalledWith(
+      expect.objectContaining({ requestId: "req-1", action: "create_new", result: "collab_started", targetProjectId: "p1" }),
+    );
     expect(ex.getSnapshot().phase).toBe("idle");
     expect(ex.getSnapshot().lastMessage).toContain("多模型协同");
+  });
+
+  test("autoCollab 返回 runId 时落 collab_started 成功审计（不残留 decided 被误刷 superseded）并把 collabRunId 写入统一会话", async () => {
+    const autoCollab = vi.fn(async () => "run_test_123");
+    const recordExecution = vi.fn(async () => ({}));
+    const onDispatchActivity = vi.fn();
+    const deps = makeExecutorDeps({ autoCollab, recordExecution, onDispatchActivity });
+    const ex = new DispatchExecutor(deps, { sleep: async () => {}, schedule: (fn) => setTimeout(fn, 0), cancelScheduled: (id: unknown) => clearTimeout(id as number) });
+    await ex.submitPrompt("帮我重构支付模块", "p1", "desktop");
+
+    expect(autoCollab).toHaveBeenCalledTimes(1);
+    expect(deps.createTask).not.toHaveBeenCalled();
+    expect(recordExecution).toHaveBeenCalledTimes(1);
+    expect(recordExecution).toHaveBeenCalledWith(
+      expect.objectContaining({
+        requestId: "req-1",
+        action: "create_new",
+        result: "collab_started",
+        targetProjectId: "p1",
+      }),
+    );
+    expect(onDispatchActivity).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: "auto_collab",
+        requestId: "req-1",
+        projectId: "p1",
+        collabRunId: "run_test_123",
+      }),
+    );
+  });
+
+  test("autoCollab 未接管（返回 false）时不写 collab_started，继续走原单任务新建兜底", async () => {
+    const autoCollab = vi.fn(async () => false);
+    const recordExecution = vi.fn(async () => ({}));
+    const onDispatchActivity = vi.fn();
+    const deps = makeExecutorDeps({ autoCollab, recordExecution, onDispatchActivity });
+    const ex = new DispatchExecutor(deps, { sleep: async () => {}, schedule: (fn) => setTimeout(fn, 0), cancelScheduled: (id: unknown) => clearTimeout(id as number) });
+    await ex.submitPrompt("帮我重构支付模块", "p1", "desktop");
+
+    expect(autoCollab).toHaveBeenCalledTimes(1);
+    expect(deps.createTask).toHaveBeenCalledTimes(1);
+    expect(recordExecution).toHaveBeenCalledWith(expect.objectContaining({ result: "created", targetTaskId: "new-1" }));
+    expect(recordExecution.mock.calls.some(([arg]) => (arg as { result?: string }).result === "collab_started")).toBe(false);
+    expect(onDispatchActivity.mock.calls.some(([ev]) => (ev as { kind?: string }).kind === "auto_collab")).toBe(false);
   });
 
   test("用户说「用 DeepSeek 直接改」时覆盖默认协同并按 fast 档模型新建任务", async () => {

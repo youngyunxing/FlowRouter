@@ -56,7 +56,7 @@ pub(crate) fn recent_status_for_result(result: &str) -> &'static str {
     match result {
         "failed" => RECENT_FAILED,
         "queued" => RECENT_QUEUED,
-        "sent" | "resumed_with_prompt" | "created" => RECENT_OK,
+        "sent" | "resumed_with_prompt" | "created" | "collab_started" => RECENT_OK,
         _ => RECENT_NEEDS_ATTENTION,
     }
 }
@@ -315,6 +315,26 @@ mod tests {
     }
 
     #[test]
+    fn collab_started_maps_to_executed_ok_and_never_superseded_or_expired() {
+        let now = 20_000_000i64;
+        assert_eq!(recent_status_for_result("collab_started"), RECENT_OK);
+        // 复现 2026-12-26 巡检实证：两次难度 4 自动协同已真实拉起 run（跑 29/12 轮），
+        // 但 recent.json 停留 decided 被后续 desktop 决策刷成 superseded，且缺 routing.executed 事件。
+        let mut collab_item = item("collab-req", now - RECENT_DECIDED_TTL_MS - 60_000);
+        collab_item.action = "create_new".into();
+        collab_item.target_task_id = None;
+        collab_item.status = recent_status_for_result("collab_started").to_string();
+        let mut list = vec![collab_item, item("still-decided", now - 10_000)];
+
+        mark_superseded_decided_for_channel(&mut list, "next-req", "desktop");
+        assert_eq!(list[0].status, RECENT_OK, "已由协同接管的需求绝不因后续桌面新决策显示为被取代");
+        assert_eq!(list[1].status, RECENT_SUPERSEDED, "真正未执行的旧 decided 仍按原规则收敛");
+
+        let view = converge_recent_view(&list, now);
+        assert_eq!(view[0].status, RECENT_OK, "collab_started 已落 executed_ok 超过 30min 也绝不显示为 expired");
+    }
+
+    #[test]
     fn corrupt_recent_json_returns_empty_without_panic() {
         let tmp = crate::autonomy::store::test_support::temp_dir("recent-corrupt");
         let p = tmp.path.join("recent.json");
@@ -344,8 +364,9 @@ mod tests {
         assert_eq!(recent_status_for_result("created"), RECENT_OK);
         assert_eq!(recent_status_for_result("queued"), RECENT_QUEUED);
         assert_eq!(recent_status_for_result("failed"), RECENT_FAILED);
-        // 文档 observability-log.md §4.2 定义的 8 种 result 全部有明确映射，绝不把失败/拦截算作成功
+        // 文档 observability-log.md §4.2 定义的 9 种 result 全部有明确映射，绝不把失败/拦截算作成功
         assert_eq!(recent_status_for_result("resumed_with_prompt"), RECENT_OK);
+        assert_eq!(recent_status_for_result("collab_started"), RECENT_OK);
         assert_eq!(recent_status_for_result("blocked_input_required"), RECENT_NEEDS_ATTENTION);
         assert_eq!(recent_status_for_result("need_trust"), RECENT_NEEDS_ATTENTION);
         assert_eq!(recent_status_for_result("need_reconnect"), RECENT_NEEDS_ATTENTION);

@@ -113,7 +113,7 @@
 | kind | 触发 | data 关键字段 |
 |---|---|---|
 | `routing.decision` | 后端 `dispatcher_decide` 完成一次路由决策（含 clarify / 超时拒绝） | `requestId, channel:"desktop"\|"feishu", candidateCount, chosenAction:"continue_active"\|"resume_inactive"\|"fork"\|"create_new"\|"clarify", targetTaskId?, targetProjectId?, confidence, difficulty?, risk?, modelTier?, modelId?, routerModel?, latencyMs, explicitRule:"mention"\|"slash"\|"sticky"\|null, outcome:"auto"\|"confirm", blockReason?`（`blockReason` 如 `"router_timeout"\|"low_confidence"\|"untrusted_dir"\|"process_alive"`） |
-| `routing.executed` | 前端 `useDispatcher` 执行完一个动作或入队/挂起 | `requestId, action, targetTaskId, targetProjectId, result:"sent"\|"resumed_with_prompt"\|"created"\|"queued"\|"blocked_input_required"\|"need_trust"\|"need_reconnect"\|"failed", queuePosition?, error?（脱敏截断）, durationMs` |
+| `routing.executed` | 前端 `useDispatcher` 执行完一个动作或入队/挂起 | `requestId, action, targetTaskId, targetProjectId, result:"sent"\|"resumed_with_prompt"\|"created"\|"collab_started"\|"queued"\|"blocked_input_required"\|"need_trust"\|"need_reconnect"\|"failed", queuePosition?, error?（脱敏截断）, durationMs` |
 | `routing.sticky_followup` | 5 分钟跟进命中（后端在 `routing.decision` 里已带 `explicitRule:"sticky"`，本 kind 可不重复发或仅做便捷过滤） | `requestId, fromRequestId, action` |
 | `routing.feedback` | 用户对路由结果改派 / 新建 / 纠正 / 撤销跳转 | `requestId, correction:"reassign"\|"new_session"\|"edit_prompt"\|"revert_jump"` |
 | `routing.navigated` | 自动跳转结果（前端） | `requestId, action, targetProjectId?, targetTaskId?, elapsedMs, blockedReason?:"user_navigated"\|"window_hidden"\|"clarify"\|"auto_jump_disabled"` |

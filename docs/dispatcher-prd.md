@@ -553,7 +553,7 @@ interface RouteDecision {
   - dispatcher_recent      → invoke("dispatcher_recent") → RecentDispatch[]（`{ requestId, ts, promptExcerpt, action, targetTaskId?, targetProjectId?, status, reason }`，status ∈ decided/executed_ok/executed_failed/needs_attention/queued/rejected）
   - dispatcher_feedback    → invoke("dispatcher_feedback", { requestId, correction })，correction ∈ reassign / new_session / edit_prompt / revert_jump
   - dispatcher_record_execution → invoke("dispatcher_record_execution", { input: { requestId, action, result, targetTaskId?, targetProjectId?, durationMs?, queuePosition?, error?, navigated?, blockedReason?, elapsedMs? } }) → { ok: true }
-    - result ∈ `sent | resumed_with_prompt | created | queued | blocked_input_required | need_trust | need_reconnect | failed`（映射到 recent.json：前三者+sent→executed_ok，queued→queued，failed→executed_failed，其余拦截项→needs_attention）
+    - result ∈ `sent | resumed_with_prompt | created | collab_started | queued | blocked_input_required | need_trust | need_reconnect | failed`（映射到 recent.json：`sent`/`resumed_with_prompt`/`created`/`collab_started`→executed_ok，queued→queued，failed→executed_failed，其余拦截项→needs_attention；`collab_started` 由 `autoCollab` 接管协同成功后回报，防止 recent.json 停留 `decided` 被后续误判 `superseded`/`expired`）
     - navigated ∈ boolean 或省略；要记 `routing.navigated` 时传 `navigated` 或 `blockedReason`（blockedReason ∈ user_navigated / window_hidden / clarify / auto_jump_disabled），`elapsedMs` 为跳转耗时。
   → toast「已转到「项目 · 会话」 [返回]」（5s）
 ```

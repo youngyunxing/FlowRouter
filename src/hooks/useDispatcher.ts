@@ -32,8 +32,8 @@ export interface UseDispatcherArgs {
   createTask: (input: DispatchCreateTaskInput) => Promise<string | null>;
   forkTask: (sourceTaskId: string, name: string) => Promise<string | null>;
   notify: (message: string, tone: "success" | "warning" | "error" | "info") => void;
-  /** 多模型协同默认开启：自然语言/复杂需求自动进入协同（返回 true 表示已接管） */
-  autoCollab?: (args: { decision: RouteDecision; prompt: string; modelId?: string }) => Promise<boolean>;
+  /** 多模型协同默认开启：自然语言/复杂需求自动进入协同（返回 true 或协同 runId 表示已接管） */
+  autoCollab?: (args: { decision: RouteDecision; prompt: string; modelId?: string }) => Promise<boolean | string>;
   /** 用户自然语言说「提交」时自动 commit 并合并收尾（拦截后不发给 Claude） */
   commitAndMerge?: (text: string) => Promise<boolean>;
 }

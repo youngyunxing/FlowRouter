@@ -2243,13 +2243,13 @@ function App() {
     decision: import("./types").RouteDecision;
     prompt: string;
     modelId?: string;
-  }): Promise<boolean> {
+  }): Promise<string | null> {
     const project = projectsRefForDispatch.current.find((p) => p.id === a.decision.projectId);
-    if (!project || !a.prompt.trim()) return false;
+    if (!project || !a.prompt.trim()) return null;
     const d = a.decision;
     const executorModelId = a.modelId ?? d.modelId ?? null;
-    // startFromConfirm 直接启动 runner 并展示底部进度卡，不弹预算确认窗
-    collab.startFromConfirm({
+    // startFromConfirm 直接启动 runner 并展示底部进度卡，不弹预算确认窗；返回 runId 供审计与统一会话记录精确绑定
+    return collab.startFromConfirm({
       projectId: project.id,
       objective: a.prompt,
       originalPrompt: a.prompt,
@@ -2267,7 +2267,6 @@ function App() {
       modelId: executorModelId,
       permissionMode: "full_access",
     });
-    return true;
   }
 
   async function handleNaturalLanguageCommit(text: string): Promise<boolean> {

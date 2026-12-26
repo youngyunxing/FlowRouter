@@ -126,8 +126,8 @@ export interface DispatcherDeps {
   recordExecution: (input: RecordExecutionInput) => Promise<unknown>;
   sendFeedback: (requestId: string, correction: string) => Promise<unknown>;
   notify: (message: string, tone: "success" | "warning" | "error" | "info") => void;
-  /** 默认开启的自动多模型协同入口：返回 true 表示已由协同接管该需求，不再走单会话派发 */
-  autoCollab?: (args: { decision: RouteDecision; prompt: string; modelId?: string }) => Promise<boolean>;
+  /** 默认开启的自动多模型协同入口：返回 true 或协同 runId（非空字符串）表示已由协同接管该需求，不再走单会话派发 */
+  autoCollab?: (args: { decision: RouteDecision; prompt: string; modelId?: string }) => Promise<boolean | string>;
   /** 远程统一入口（微信/飞书）执行结果回报（由后端 remote_hub 回执与跟踪回复） */
   reportRemoteResult?: (report: RemoteExecReport) => void;
   /** 统一会话记录活动（排队 / 已发送 / 等待回复 / 自动协同），旁路写后端持久化时间线 */
@@ -140,6 +140,7 @@ export interface DispatcherDeps {
     taskLabel?: string;
     replyText?: string | null;
     replyToRecordId?: string;
+    collabRunId?: string;
   }) => void;
 }
 
@@ -534,14 +535,25 @@ export class DispatchExecutor {
       if (wf.mode === "collab" && (!ctx.userConfirmed || wf.forcedByUser)) {
         const collabPid = d.projectId && this.deps.getProjects().some((p) => p.id === d.projectId) ? d.projectId : null;
         if (collabPid) {
-          const accepted = await this.deps
+          const collabStartedAt = this.timing.now();
+          const acceptedVal = await this.deps
             .autoCollab({
               decision: { ...d, projectId: collabPid },
               prompt: clean,
               modelId: modelIdOverride,
             })
-            .then(Boolean, () => false);
-          if (accepted) {
+            .then((v) => v, () => false as const);
+          if (acceptedVal) {
+            const collabRunId = typeof acceptedVal === "string" && acceptedVal.trim() ? acceptedVal.trim() : undefined;
+            // 协同接管同样是「已执行成功」：必须写 routing.executed 并把 recent.json 从 decided 收敛为 executed_ok，
+            // 否则会被后续同渠道决策刷成 superseded（或被 30min TTL 刷成 expired），造成「需求被取代」假象。
+            await this.safeRecord({
+              requestId: d.requestId,
+              action: d.action,
+              result: "collab_started",
+              targetProjectId: collabPid,
+              durationMs: this.timing.now() - collabStartedAt,
+            });
             this.reportRemote(ctx.remote, { status: "immediate", kind: "collab", message: "已自动进入多模型协同（Planner → 执行 → 交叉 Reviewer），结果与进度可在右侧统一会话记录和底部协同卡查看。" });
             this.emitActivity({
               kind: "auto_collab",
@@ -549,6 +561,7 @@ export class DispatchExecutor {
               prompt: clean,
               projectId: collabPid,
               taskLabel: `协同：${collabShortTitle(clean, 16)}`,
+              ...(collabRunId ? { collabRunId } : {}),
             });
             this.patchChannel(ctx, {
               phase: "idle",
