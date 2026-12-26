@@ -1,5 +1,5 @@
 import { describe, expect, test, vi } from "vitest";
-import type { ModelPolicy, RouteDecision, Task } from "../types";
+import type { ModelPolicy, RecordExecutionInput, RouteDecision, Task } from "../types";
 import {
   decideWorkflowMode,
   hasExplicitModelCommand,
@@ -158,7 +158,7 @@ describe("DispatchExecutor 自动协同与模型覆盖分流", () => {
 
   test("autoCollab 未接管（返回 false）时不写 collab_started，继续走原单任务新建兜底", async () => {
     const autoCollab = vi.fn(async () => false);
-    const recordExecution = vi.fn(async () => ({}));
+    const recordExecution = vi.fn(async (_input: RecordExecutionInput) => ({}));
     const onDispatchActivity = vi.fn();
     const deps = makeExecutorDeps({ autoCollab, recordExecution, onDispatchActivity });
     const ex = new DispatchExecutor(deps, { sleep: async () => {}, schedule: (fn) => setTimeout(fn, 0), cancelScheduled: (id: unknown) => clearTimeout(id as number) });
@@ -167,7 +167,7 @@ describe("DispatchExecutor 自动协同与模型覆盖分流", () => {
     expect(autoCollab).toHaveBeenCalledTimes(1);
     expect(deps.createTask).toHaveBeenCalledTimes(1);
     expect(recordExecution).toHaveBeenCalledWith(expect.objectContaining({ result: "created", targetTaskId: "new-1" }));
-    expect(recordExecution.mock.calls.some(([arg]) => (arg as { result?: string }).result === "collab_started")).toBe(false);
+    expect(recordExecution.mock.calls.some(([arg]) => arg.result === "collab_started")).toBe(false);
     expect(onDispatchActivity.mock.calls.some(([ev]) => (ev as { kind?: string }).kind === "auto_collab")).toBe(false);
   });
 
