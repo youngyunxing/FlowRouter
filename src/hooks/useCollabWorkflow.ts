@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { CollabPlan, CollabReview, CollabRunRecord, Project, SessionUsage, Task } from "../types";
@@ -392,6 +392,8 @@ export function useCollabWorkflow(args: UseCollabWorkflowArgs) {
     setCollapsedIds((prev) => (prev.includes(runId) ? prev : [...prev, runId]));
   };
 
+  const steerFromUser = useCallback((runId: string, instruction: string) => runner.steerFromUser(runId, instruction), [runner]);
+
   const startFromConfirm = (cfg: CollabStartConfig): string => {
     const id = runner.startRun(cfg);
     expandRun(id);
@@ -417,7 +419,7 @@ export function useCollabWorkflow(args: UseCollabWorkflowArgs) {
     },
     pauseForUser: (runId: string) => runner.pauseForUser(runId),
     submitFollowUp: (runId: string, instruction: string) => runner.submitUserFollowUp(runId, instruction),
-    steerFromUser: (runId: string, instruction: string) => runner.steerFromUser(runId, instruction),
+    steerFromUser,
     cancelRun: (runId: string) => void runner.cancelRun(runId),
     finishRunNow: (runId: string) => runner.finishRunNow(runId),
     jumpToTask: (projectId: string, taskId: string) => argsRef.current.jumpToTask(projectId, taskId),

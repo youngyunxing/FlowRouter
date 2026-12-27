@@ -285,6 +285,7 @@ interface Task {
 ### 文本选中与复制约定
 
 - `body` 全局 `user-select:none` 保留（防拖 UI 按钮误选标签），但**消息正文必须显式 `user-select:text`**（`.session-scroll-pane`/`.session-selectable`/`.user-message-bubble` 见 `styles/session-copy.css`，统一会话 `.us-quote-text`/`.us-reply-text` 见 `styles/unified-session.css`）。
+- **输入框焦点防抢红线（2026-12-28 统一入口打字跳协同输入框实证）**：聚焦副作用的依赖数组里**绝不放不稳定的回调函数引用（如 `onSteer`）或无关 `runIdKey`**——统一入口 `draft` 在 `useDispatcher` 内、打字会让 `App.tsx` 每键重渲染，父级内联箭头函数每次引用都变，`focusNonce>0` 时会把焦点每键拽回协同输入框。规则：① 显式聚焦只由单调递增的显式触发 `nonce` 变化驱动（`onSteer` 等回调一律用 `ref` 读取最新值，`useCallback` 稳定回调优先），普通重渲染/轮询绝不触发 `.focus()`；② 异步完成 `.finally` 里恢复输入框焦点前必须检查 `document.activeElement` 不在其他输入框/富文本/终端内，用户已点别处时绝不反向抢回。
 - 全局右键不再一刀切只禁菜单：`main.tsx` 调 `installSelectionContextMenu()`（`src/selectionContextMenu.ts`），默认仍 `preventDefault` 屏蔽 WebKit 原生 AutoFill/Services 杂项菜单；输入框/`textarea`/`contenteditable`/`.xterm` 内右键与键盘复制保持原样不接管；**非输入/非终端区域只要存在非空选区，右键弹自定义「复制所选文本」菜单（菜单项 `mousedown` `preventDefault` 防选区塌陷 + 打开即快照字符串双保险），非输入区 `⌘C`/`Ctrl+C` 捕获兜底 `writeClipboardText`**。
 - 所有「点按钮复制选中/本条」的按钮一律在 `onMouseDown` 调 `preventDefault()` 阻止浏览器取消文档选区；复制写入统一走 `components/file-explorer/clipboard.ts` 的 `writeClipboardText`（带 `execCommand` 回退）。可点击卡片若有文本选择需求，点击处理器先判文本选区（如 `selectionIntersectsElement(...)`，旧 `hasNonEmptySelection()` 已清理）直接早退防误跳转；新增按钮样式写 `styles/session-copy.css` 等 CSS 文件，不写新内联 `style={{}}`。
 

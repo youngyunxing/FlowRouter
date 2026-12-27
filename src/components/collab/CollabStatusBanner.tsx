@@ -89,21 +89,27 @@ export function CollabStatusBanner({
     el.scrollIntoView?.({ block: "nearest" });
   }, []);
 
+  // onSteer 存 ref 绝不作为聚焦副作用依赖：父组件（如统一入口打字触发 App 重渲染）每次渲染都会新建内联回调引用，
+  // 若放进 deps 会导致 focusNonce>0 时每敲一个字就把焦点从统一入口拽回协同输入框。
+  const onSteerRef = useRef(onSteer);
+  onSteerRef.current = onSteer;
+
   useEffect(() => {
-    if (!onSteer) return;
     const handler = (e: Event) => {
+      if (!onSteerRef.current) return;
       const detail = (e as CustomEvent<{ runId?: string }>).detail;
       if (!detail?.runId || detail.runId === runIdKey) focusSteerInputNow();
     };
     window.addEventListener("nezha:focus-collab-hub", handler);
     return () => window.removeEventListener("nezha:focus-collab-hub", handler);
-  }, [onSteer, runIdKey, focusSteerInputNow]);
+  }, [runIdKey, focusSteerInputNow]);
 
-  // 显式点选协同主项 / 下拉切换后，等新 runIdKey 的输入框挂载提交完成再聚焦并滚入可视区（杜绝旧闭包 runId 不匹配丢事件）
+  // 只在显式点选协同主项（focusNonce 递增，或新挂载承载该次点击）时聚焦一次；
+  // 不依赖 onSteer / runIdKey，普通状态轮询与打字重渲染绝不重触发聚焦。
   useEffect(() => {
-    if (!onSteer || focusNonce <= 0) return;
+    if (!onSteerRef.current || focusNonce <= 0) return;
     focusSteerInputNow();
-  }, [focusNonce, runIdKey, onSteer, focusSteerInputNow]);
+  }, [focusNonce, focusSteerInputNow]);
 
   // 会话滚动钉底：只有用户本身在底部附近时才自动跟随新汇报滚到底；往上翻历史时不强拽
   const stickToBottomRef = useRef(true);

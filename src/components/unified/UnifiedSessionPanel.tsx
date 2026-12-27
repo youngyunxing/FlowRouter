@@ -304,6 +304,27 @@ export function UnifiedSessionPanel({
   const pendingRouteCount = pendingPrompts.filter((p) => p.status !== "needs_confirm").length;
   const showConfirmPanel = snapshot.phase === "confirm";
 
+  // 异步追问发出后恢复输入框焦点：仅当用户没有点到别的输入框/下拉/富文本/终端时恢复，防异步完成时反向抢焦点
+  const refocusComposerIfStillActiveContext = useCallback(() => {
+    const el = taRef.current;
+    if (!el || !aliveRef.current) return;
+    const active = document.activeElement;
+    if (!active || active === el || active === document.body) {
+      el.focus();
+      return;
+    }
+    if (
+      active.tagName === "INPUT" ||
+      active.tagName === "TEXTAREA" ||
+      active.tagName === "SELECT" ||
+      (active instanceof HTMLElement && active.isContentEditable) ||
+      (active instanceof Element && Boolean(active.closest(".xterm")))
+    ) {
+      return;
+    }
+    el.focus();
+  }, []);
+
   const handleSend = () => {
     const text = draft.trim();
     if (!text) return;
@@ -323,9 +344,7 @@ export function UnifiedSessionPanel({
             }
           })
           .catch(() => {})
-          .finally(() => {
-            taRef.current?.focus();
-          });
+          .finally(refocusComposerIfStillActiveContext);
         return;
       }
       if (onCollabSteerToRun) {
@@ -334,9 +353,7 @@ export function UnifiedSessionPanel({
             if (!res.ok) setReplyNotice(res.error ?? "协同总控暂未处理成功，详情见上方记录卡。");
           })
           .catch(() => {})
-          .finally(() => {
-            taRef.current?.focus();
-          });
+          .finally(refocusComposerIfStillActiveContext);
         return;
       }
       setDraft(text);
