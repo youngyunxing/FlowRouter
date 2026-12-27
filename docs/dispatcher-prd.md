@@ -249,6 +249,7 @@
 | `cancelled` | 已取消 | 不自动唤醒；需用户显式确认后恢复或新建 |
 
 - FR-16：所有派发带 `requestId`（兼 `dispatchId`）幂等键；同一次提交重试不重复发送；飞书另做 `message_id` 幂等。
+  - **排队与统一会话卡片一致性契约**：`records.json` 的 `queued` 记录必须与内存/`localStorage` 派发队列一一对应。手动取消（`cancelQueued`）与排空写入被拒（`deliverPasteNow` 非 `sent`）绝不能留下裸 `queued` 或误置 `waiting_reply`：取消走 `close_reply_record` 关单；排空被拒原位回队有限重试（最多 3 次），仍失败 `close_reply_record` 写明原因。前端在 `startupReady` 后与队列变化时调 `unified_session_reconcile_queue` 收口超过 120s 宽限且不在当前队列中的孤儿 `queued` 记录（收口为 `completed` 附原因、保留一键「回复继续处理」，绝不静默吞掉也不永久转圈）。
 - **会话空闲自动停进程（`src-tauri/src/session_idle.rs`，默认开启、无开关）**：会话一轮结束后若**连续**处于 `idle` 或 `awaiting_review` 满 **30 分钟**（`IDLE_TIMEOUT_SECS = 1800`），后端自动向该 Claude PTY 发送 `/exit` 再发 `\r` 优雅退出 CLI，让会话完整落盘并释放内存/进程句柄；后续用到时由 Dispatcher 自动 `resume_task`（`--resume <sessionId>` + `initialPrompt`）恢复继续聊。安全护栏：① 仅 `agent == "claude"` 且未删除的任务（嵌入式 shell 终端绝不停）；② `running`/`pending` 干活中绝不停，`input_required`（等权限/提问）绝不停且**重置空闲计时**（批准后重新计满 30 分钟）；③ 写 `/exit` 前再次核对实时 `last_status` 仍为空闲，防止刚好新来的输入撞上；④ 每次写完 5 分钟冷却，不重复敲 `/exit`；⑤ 不修改 `Task` 字段结构、不在后端主动改任务 `status` 或 `updatedAt`——进程真实退出后由既有 `pty.rs` `spawn_exit_monitor` → `finalize_task_exit` 走标准状态机置 `done`（`claudeSessionId` 在前端任务里保留，可恢复）。
 
 ### 5.5 自动新建
