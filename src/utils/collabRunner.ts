@@ -36,6 +36,7 @@ import {
   assignFixFindingsToWorkers,
   buildParallelWorkerFixPrompt,
   buildAutoContinuePromptForWorker,
+  buildConflictValueScreenPrompt,
   detectPersistentReviewSpin,
   STALLED_RUNNING_NO_OUTPUT_MS,
   parseModelSwitchIntent,
@@ -81,6 +82,34 @@ export interface CollabRunnerIO {
     hasConflicts: boolean;
     conflictFiles: string[];
     summary: string;
+  }>;
+  /** 可选：终态剩余冲突三方合并到隔离冲突处理目录（先全量备份原始补丁）准备价值筛查解算 */
+  prepareConflictResolve?(args: {
+    projectId: string;
+    runId: string;
+    taskIds: string[];
+    integrationPath?: string | null;
+  }): Promise<{
+    resolvePath: string;
+    branch: string;
+    baseCommit: string;
+    conflictFiles: string[];
+    backupDir: string;
+    summary: string;
+  }>;
+  /** 可选：校验冲突处理目录无冲突标记与验证通过后落地主工作区（不 commit），失败绝不写主目录 */
+  finalizeConflictResolve?(args: {
+    projectId: string;
+    runId: string;
+    resolvePath: string;
+    baseCommit: string;
+    verifyCommand?: string | null;
+    allowVerify: boolean;
+  }): Promise<{
+    ok: boolean;
+    landedFiles: string[];
+    summary: string;
+    reason?: string | null;
   }>;
   steerDecide?(args: {
     runId: string;
@@ -145,7 +174,11 @@ export interface CollabRunnerCallbacks {
   /** 可选：对上下文过大的空闲子 Agent 执行 /compact（由外部 Hook 实现，runner 内 best-effort 调用） */
   compactTaskContext?(task: Task): Promise<boolean>;
   /** 协同结束时把并行 worktree（或已通过审查的集成工作区 integrationPath）改动自动原子合入主工作区（不 commit、不动 HEAD） */
-  mergeWorktreesToWorkspace?: (args: { projectId: string; taskIds: string[]; integrationPath?: string; runId?: string }) => Promise<{ summary: string }>;
+  mergeWorktreesToWorkspace?: (
+    args: { projectId: string; taskIds: string[]; integrationPath?: string; runId?: string },
+  ) => Promise<{ summary: string; conflictCount?: number }>;
+  /** 可选：清理已合入或价值筛查判定为无用的 worker worktree（必须先全量备份补丁校验后再移除并打 worktreeDiscarded 标记） */
+  cleanupUselessWorktrees?: (args: { projectId: string; taskIds: string[] }) => Promise<{ cleanedTaskIds: string[]; summary?: string }>;
 }
 
 export interface CollabRunnerClock {
@@ -186,6 +219,7 @@ export class CollabRunner {
   private tokensByTask = new Map<string, Map<string, number>>();
   private persistChains = new Map<string, Promise<void>>();
   private mergeTriggeredRuns = new Set<string>();
+  private autoMergeRunningRuns = new Set<string>();
   private steerChains = new Map<string, Promise<unknown>>();
   private steerPumpChains = new Map<string, Promise<SteerPumpSummary>>();
   private steerSweepActive = new Set<string>();
@@ -356,23 +390,38 @@ export class CollabRunner {
     if (this.mergeTriggeredRuns.has(runId)) return;
     const cb = this.callbacks.mergeWorktreesToWorkspace;
     if (!cb) return;
+    if (this.autoMergeRunningRuns.has(runId)) return;
     const run = this.getRun(runId);
     if (!run || !run.parallelWorkers || run.workerTaskIds.length === 0) return;
     this.mergeTriggeredRuns.add(runId);
+    this.autoMergeRunningRuns.add(runId);
+    const workerIds = [...run.workerTaskIds];
+    const integrationPath = run.integrationWorktreePath || undefined;
     void (async () => {
       try {
         const res = await cb({
           projectId: run.projectId,
           runId: run.runId,
-          taskIds: run.workerTaskIds,
-          ...(run.integrationWorktreePath ? { integrationPath: run.integrationWorktreePath } : {}),
+          taskIds: workerIds,
+          ...(integrationPath ? { integrationPath } : {}),
         });
-        if (!res.summary) return;
-        if (this.getRun(runId)?.stage !== "done") return;
-        this.patch(runId, null, (cur) =>
-          cur.stage === "done" ? { ...cur, statusNote: `${cur.statusNote}。${res.summary}` } : cur,
-        );
-        this.appendSteerMessage(runId, "hub", `📦 代码合并结果汇报：${res.summary}`);
+        if (res.summary) {
+          this.patch(runId, null, (cur) =>
+            cur.stage === "done" ? { ...cur, statusNote: `${cur.statusNote}。${res.summary}` } : cur,
+          );
+          this.appendSteerMessage(runId, "hub", `📦 代码合并结果汇报：${res.summary}`);
+        }
+
+        const conflictCount = res.conflictCount ?? 0;
+        if (conflictCount > 0 && this.io.prepareConflictResolve && this.io.finalizeConflictResolve) {
+          await this.runValueScreenConflictResolve(runId, workerIds, integrationPath, res.summary);
+        } else if (conflictCount === 0) {
+          // 干净落地后清理已无用的重复 worker worktree（先备份补丁校验再删）
+          const cleanNote = await this.cleanupUselessAfterMerge(runId, workerIds);
+          if (cleanNote) {
+            this.patch(runId, null, (cur) => (cur.stage === "done" ? { ...cur, statusNote: `${cur.statusNote}；${cleanNote}` } : cur));
+          }
+        }
       } catch (e) {
         if (this.getRun(runId)?.stage !== "done") return;
         const err = errText(e).slice(0, 120);
@@ -381,8 +430,211 @@ export class CollabRunner {
             ? { ...cur, statusNote: `${cur.statusNote}。自动合入主工作区未完成：${err}（原 worktree 已保留，可稍后说「提交」重试）` }
             : cur,
         );
+      } finally {
+        this.autoMergeRunningRuns.delete(runId);
       }
     })();
+  }
+
+  /** 价值筛查解算剩余冲突：隔离冲突目录准备（已先备份）→ Executor 判断有用留/没用删 → 验证干净后落地主工作区。 */
+  private async runValueScreenConflictResolve(
+    runId: string,
+    workerIds: string[],
+    integrationPath: string | undefined,
+    baseMergeSummary: string,
+  ): Promise<void> {
+    const prepare = this.io.prepareConflictResolve;
+    const finalize = this.io.finalizeConflictResolve;
+    const run = this.getRun(runId);
+    if (!run || !prepare || !finalize) return;
+
+    const maxRounds = 3;
+    let prep: Awaited<ReturnType<NonNullable<CollabRunnerIO["prepareConflictResolve"]>>> | null = null;
+    let lastReason = "";
+    let needPrepare = true;
+
+    for (let round = 1; round <= maxRounds; round++) {
+      if (!this.getRun(runId) || this.getRun(runId)?.stage !== "done") return;
+      this.patch(runId, null, (cur) =>
+        cur.stage === "done"
+          ? { ...cur, statusNote: `${cur.statusNote}。正在自动解算剩余 ${round > 1 ? `（第 ${round}/3 轮）` : ""}冲突…` }
+          : cur,
+      );
+
+      try {
+        if (needPrepare || !prep) {
+          prep = await prepare({
+            projectId: run.projectId,
+            runId,
+            taskIds: workerIds,
+            integrationPath: integrationPath ?? null,
+          });
+        }
+      } catch (e) {
+        lastReason = `准备冲突处理目录失败：${errText(e).slice(0, 160)}`;
+        break;
+      }
+
+      if (prep.conflictFiles.length > 0) {
+        const allTasks = this.callbacks.getTasks();
+        const candidates = [run.executorTaskId, ...workerIds]
+          .filter((x): x is string => Boolean(x))
+          .filter((id, idx, arr) => arr.indexOf(id) === idx);
+        const resolverTask =
+          candidates
+            .map((id) => allTasks.find((t) => t.id === id))
+            .find((t) => t && !t.deleted && t.status !== "input_required" && t.status !== "cancelled") ??
+          allTasks.find((t) => t.id === (run.executorTaskId ?? workerIds[0]));
+        if (!resolverTask || resolverTask.status === "input_required") {
+          lastReason = "负责解算冲突的会话正在等待权限/提问确认，无法自动解算（已暂停不强写）";
+          break;
+        }
+
+        const prompt = buildConflictValueScreenPrompt({
+          resolvePath: prep.resolvePath,
+          round,
+          maxRounds,
+          conflictFiles: prep.conflictFiles,
+          workerSummaries: (run.workerAssignments ?? []).map((w) => ({ title: w.title || w.taskId, scope: w.scopePrompt })),
+          verifyCommand: run.verifyCommand,
+          lastFailureReason: round > 1 ? lastReason : null,
+        });
+
+        const sender = this.callbacks.sendFollowUpToExecutor ?? this.callbacks.resumeTaskWithPrompt;
+        const sentAt = this.clock.now();
+        let delivered = false;
+        for (let att = 1; att <= 3; att++) {
+          try {
+            delivered = await sender(resolverTask, prompt);
+          } catch {
+            delivered = false;
+          }
+          if (delivered) break;
+          if (att < 3) await this.clock.sleep(3_000);
+        }
+        if (!delivered) {
+          lastReason = `冲突解算指令未能送达到负责人「${this.assignmentTitleFor(run, resolverTask.id)}」（已重试 3 次）`;
+          break;
+        }
+
+        const outcome = await this.waitForResolverTurn(resolverTask.id, sentAt, 12 * 60_000);
+        if (outcome === "needs_input") {
+          lastReason = `负责解算冲突的会话「${this.assignmentTitleFor(run, resolverTask.id)}」弹出权限/提问菜单，需要你先在桌面处理后再说「提交」或继续`;
+          break;
+        }
+        if (outcome === "timeout") {
+          needPrepare = false;
+          // 超时也去检查一下当前目录是否已可落地（可能已经改完只是状态未刷新）
+        }
+      }
+
+      try {
+        const fin = await finalize({
+          projectId: run.projectId,
+          runId,
+          resolvePath: prep.resolvePath,
+          baseCommit: prep.baseCommit,
+          verifyCommand: run.verifyCommand,
+          allowVerify: run.allowVerify,
+        });
+        if (fin.ok) {
+          const fullNote = `${fin.summary}（解算前原始补丁已备份在 ${prep.backupDir}）`;
+          this.patch(runId, null, (cur) =>
+            cur.stage === "done" ? { ...cur, statusNote: `${baseMergeSummary}。${fullNote}` } : cur,
+          );
+          this.appendSteerMessage(runId, "hub", `✅ 剩余冲突已自动解算：${fin.summary}`);
+          const cleanNote = await this.cleanupUselessAfterMerge(runId, workerIds);
+          if (cleanNote) {
+            this.patch(runId, null, (cur) => (cur.stage === "done" ? { ...cur, statusNote: `${cur.statusNote}；${cleanNote}` } : cur));
+          }
+          return;
+        }
+        lastReason = fin.reason || "解算检查未通过";
+        // 冲突标记/验证未过：保留同一目录让负责人接着改；主工作区并发变化：下一轮重新准备
+        needPrepare = lastReason.includes("主工作区同期");
+      } catch (e) {
+        lastReason = `落地检查异常：${errText(e).slice(0, 160)}`;
+      }
+    }
+
+    // 3 轮未通过：绝不强写主工作区，主动推送告知（微信失效时会自动转飞书）
+    const finalReason = lastReason || "自动解算超过最大轮次";
+    this.patch(runId, null, (cur) =>
+      cur.stage === "done"
+        ? { ...cur, statusNote: `${baseMergeSummary}。剩余冲突自动解算未完全通过（主工作区未被强改、原始 worktree 已全量备份）：${finalReason}` }
+        : cur,
+    );
+    this.appendSteerMessage(
+      runId,
+      "hub",
+      `⚠️ 剩余合并冲突自动解算了 3 轮仍未完全通过检查，**没有强行写入主工作区**，原始代码已全量备份。原因：${finalReason}。处理完对应卡点后可对我说「提交」或继续让我合并。`,
+    );
+    try {
+      this.callbacks.notifyHumanNeeded?.(`协同剩余合并冲突自动解算未通过（主工作区未强改，原始代码已备份）：${finalReason}`, run.objective);
+    } catch {
+      /* 推送异常不阻断状态记录 */
+    }
+  }
+
+  /** 清理已被合并或价值筛查舍弃的无用 worker worktree（要求会话不处于执行中，由回调先备份补丁再删）。 */
+  private async cleanupUselessAfterMerge(runId: string, workerIds: string[]): Promise<string> {
+    const cb = this.callbacks.cleanupUselessWorktrees;
+    if (!cb) return "";
+    const run = this.getRun(runId);
+    if (!run) return "";
+    const tasks = this.callbacks.getTasks();
+    const candidates = workerIds.filter((id) => {
+      const t = tasks.find((x) => x.id === id);
+      return Boolean(
+        t &&
+          !t.deleted &&
+          !t.worktreeDiscarded &&
+          t.worktreePath &&
+          t.worktreeBranch &&
+          t.status !== "running" &&
+          t.status !== "pending" &&
+          t.status !== "input_required",
+      );
+    });
+    if (candidates.length === 0) return "";
+    try {
+      const r = await cb({ projectId: run.projectId, taskIds: candidates });
+      if (r.summary) return r.summary;
+      if (r.cleanedTaskIds.length > 0) {
+        return `已清理 ${r.cleanedTaskIds.length} 个无用/已合并残留 worktree（原补丁均已备份）`;
+      }
+    } catch {
+      return "残留 worktree 清理未完成（原目录仍保留未删）";
+    }
+    return "";
+  }
+
+  /** 有界等待解算负责人本轮完成（用注入 clock，测试可确定性驱动；区分权限弹窗与超时）。 */
+  private async waitForResolverTurn(
+    taskId: string,
+    startedAt: number,
+    maxWaitMs: number,
+  ): Promise<"finished" | "needs_input" | "timeout"> {
+    const t0 = this.clock.now();
+    await this.clock.sleep(3_000);
+    let sawBusy = false;
+    let idleTicks = 0;
+    while (this.clock.now() - t0 < maxWaitMs) {
+      const t = this.callbacks.getTasks().find((x) => x.id === taskId);
+      if (!t || t.deleted) return "timeout";
+      if (t.status === "running" || t.status === "pending") {
+        sawBusy = true;
+        idleTicks = 0;
+      } else if (t.status === "input_required") {
+        return "needs_input";
+      } else {
+        idleTicks += 1;
+        const settledEnough = sawBusy ? idleTicks >= 2 : idleTicks >= 5 || (t.updatedAt ?? 0) >= startedAt;
+        if (settledEnough) return "finished";
+      }
+      await this.clock.sleep(2_000);
+    }
+    return "timeout";
   }
 
   resumeRun(runId: string, opts?: { skipPlanner?: boolean; auto?: boolean }): boolean {

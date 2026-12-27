@@ -371,7 +371,8 @@ export interface WorkspaceMergeReport {
   applied: string[];
   skippedAlready: string[];
   skippedEmpty: string[];
-  conflicted: Array<{ taskId: string; branch: string; reason: string }>;
+  conflicted: Array<{ taskId: string; branch: string; reason: string; conflictFiles?: string[] }>;
+  threeWayMerged?: string[];
   summary: string;
 }
 

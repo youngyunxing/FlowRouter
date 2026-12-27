@@ -1101,3 +1101,40 @@ export function pickProfileModelIdForKey(
   if (!matched?.id) return null;
   return matched.id.replace(/\[1m\]$/i, "");
 }
+
+/** 纯函数：构造「剩余冲突价值筛查解算」指令（2026-12-28 用户拍板：有用的融合保留，没用的直接舍弃删掉）。 */
+export function buildConflictValueScreenPrompt(args: {
+  resolvePath: string;
+  round: number;
+  maxRounds: number;
+  conflictFiles: string[];
+  workerSummaries: Array<{ title: string; scope?: string }>;
+  verifyCommand?: string | null;
+  lastFailureReason?: string | null;
+}): string {
+  const files = args.conflictFiles.length > 0 ? args.conflictFiles.slice(0, 20).map((f) => `- ${f}`).join("\n") : "（冲突文件清单见目录内 git status / 冲突标记）";
+  const workers =
+    args.workerSummaries.length > 0
+      ? args.workerSummaries.slice(0, 8).map((w) => `- ${w.title}${w.scope ? `：${w.scope.slice(0, 80)}` : ""}`).join("\n")
+      : "（未提供子任务分工摘要）";
+  const failNote = args.lastFailureReason
+    ? `\n【上一轮自动检查未通过原因（请针对它修正）】\n${args.lastFailureReason.slice(0, 400)}\n`
+    : "";
+  return (
+    `【剩余合并冲突 · 价值筛查与自动解算（第 ${args.round}/${args.maxRounds} 轮）】\n` +
+    `合并收尾时还剩少量冲突未合入主工作区。所有三方合并结果与冲突现场已放在独立临时目录：\n${args.resolvePath}\n` +
+    `当前冲突文件：\n${files}\n\n` +
+    `【各子任务背景（判断价值参考）】\n${workers}\n\n` +
+    `【用户拍板的取舍规则（严格执行）】\n` +
+    `请你逐个打开上述冲突文件，对比「<<<<<<< 上半段（主工作区当前内容）」与「======= 下半段（子任务改动）」，按价值判断而不是机械全留：\n` +
+    `1. **有用的必须留下**：主工作区目前缺少的有效功能、必要修复、用户明确要的能力 → 融合保留（必要时与主工作区新代码做兼容改写）；\n` +
+    `2. **没用的直接舍弃删掉**：已被主工作区新版本覆盖的旧改法、主工作区已有的重复实现、过时逻辑、无意义的删改或测试临时残留 → **直接删掉舍弃，以主工作区现有内容为准**，绝不要为了“合并进去”把主工作区改回旧版；\n` +
+    `3. 纯粹多余/废弃的临时文件若只含无价值改动，可以直接在**这个临时目录内**删除。\n\n` +
+    `【边界硬约束】\n` +
+    `- 只允许编辑 ${args.resolvePath} 内的文件；**绝对不要修改主项目目录或其他 worktree 目录**，不要 git push；\n` +
+    `- 完成后必须彻底删净所有 <<<<<<< / ======= / >>>>>>> 冲突标记，并运行相关的轻量检查（如语法编译 py_compile / tsc --noEmit 或相关小范围测试）；` +
+    (args.verifyCommand ? `系统落地前还会自动执行验证命令「${args.verifyCommand}」，未通过不会写入主工作区；` : `系统会在你完成后检查冲突标记并落地到主工作区；`) +
+    `\n- 最后简要列出：「保留了哪些有用改动」与「舍弃删除了哪些没用的改动」。\n` +
+    failNote
+  );
+}

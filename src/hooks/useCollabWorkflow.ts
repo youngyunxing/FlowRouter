@@ -24,7 +24,8 @@ export interface UseCollabWorkflowArgs {
   resumeTaskWithPrompt: (task: Task, prompt: string) => Promise<boolean>;
   jumpToTask: (projectId: string, taskId: string) => void;
   /** 协同结束自动把工作区改动合入主项目工作区（不 commit） */
-  mergeWorktreesToWorkspace?: (args: { projectId: string; taskIds: string[]; integrationPath?: string; runId?: string }) => Promise<{ summary: string }>;
+  mergeWorktreesToWorkspace?: (args: { projectId: string; taskIds: string[]; integrationPath?: string; runId?: string }) => Promise<{ summary: string; conflictCount?: number }>;
+  cleanupUselessWorktrees?: (args: { projectId: string; taskIds: string[] }) => Promise<{ cleanedTaskIds: string[]; summary?: string }>;
   /** App 启动串行恢复队列（resumeQueue）是否已跑完：未跑完时协同只先落状态、延迟自动 resumeRun，避免旧队列覆盖刚切的模型 */
   autoResumeReady?: boolean;
 }
@@ -104,6 +105,50 @@ export function useCollabWorkflow(args: UseCollabWorkflowArgs) {
               hasConflicts: r.hasConflicts,
               conflictFiles: r.conflictFiles ?? [],
               summary: r.summary,
+            };
+          },
+          prepareConflictResolve: async (a) => {
+            const r = await invoke<{
+              resolvePath: string;
+              branch: string;
+              baseCommit: string;
+              conflictFiles?: string[];
+              backupDir: string;
+              summary: string;
+            }>("worktree_prepare_conflict_resolve", {
+              projectId: a.projectId,
+              runId: a.runId,
+              taskIds: a.taskIds,
+              integrationPath: a.integrationPath ?? null,
+            });
+            return {
+              resolvePath: r.resolvePath,
+              branch: r.branch,
+              baseCommit: r.baseCommit,
+              conflictFiles: r.conflictFiles ?? [],
+              backupDir: r.backupDir,
+              summary: r.summary,
+            };
+          },
+          finalizeConflictResolve: async (a) => {
+            const r = await invoke<{
+              ok: boolean;
+              landedFiles?: string[];
+              summary: string;
+              reason?: string | null;
+            }>("worktree_finalize_conflict_resolve", {
+              projectId: a.projectId,
+              runId: a.runId,
+              resolvePath: a.resolvePath,
+              baseCommit: a.baseCommit,
+              verifyCommand: a.verifyCommand ?? null,
+              allowVerify: a.allowVerify,
+            });
+            return {
+              ok: Boolean(r.ok),
+              landedFiles: r.landedFiles ?? [],
+              summary: r.summary,
+              reason: r.reason ?? null,
             };
           },
           getTaskProgressSignals: (taskIds) =>
@@ -209,6 +254,10 @@ export function useCollabWorkflow(args: UseCollabWorkflowArgs) {
             argsRef.current.mergeWorktreesToWorkspace
               ? argsRef.current.mergeWorktreesToWorkspace(a)
               : Promise.resolve({ summary: "" }),
+          cleanupUselessWorktrees: (a) =>
+            argsRef.current.cleanupUselessWorktrees
+              ? argsRef.current.cleanupUselessWorktrees(a)
+              : Promise.resolve({ cleanedTaskIds: [] }),
           interruptTask: async (task) => {
             await invoke("send_input", { taskId: task.id, data: "\x1b" });
           },

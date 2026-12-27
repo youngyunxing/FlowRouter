@@ -2261,7 +2261,65 @@ function App() {
             integrationPath,
           })
         : await invoke<WorkspaceMergeReport>("worktree_merge_to_workspace", { projectId, taskIds });
-      return { summary: r.summary };
+      return { summary: r.summary, conflictCount: r.conflicted.length };
+    },
+    cleanupUselessWorktrees: async ({ projectId, taskIds }) => {
+      const project = projectsRefForDispatch.current.find((p) => p.id === projectId);
+      if (!project) return { cleanedTaskIds: [] };
+      const candidates = taskIds
+        .map((id) => tasksRef.current.find((t) => t.id === id))
+        .filter((t): t is Task =>
+          Boolean(
+            t &&
+              !t.deleted &&
+              !t.worktreeDiscarded &&
+              t.worktreePath &&
+              t.worktreeBranch &&
+              t.status !== "running" &&
+              t.status !== "pending" &&
+              t.status !== "input_required",
+          ),
+        );
+      if (candidates.length === 0) return { cleanedTaskIds: [] };
+
+      // 硬门槛：必须先全量二进制补丁备份成功并校验文件在 ~/.nezha/backups/conflict-auto/ 下，才允许删 worktree
+      try {
+        const backupPaths = await invoke<string[]>("worktree_backup_patches_for_cleanup", {
+          projectId,
+          taskIds: candidates.map((t) => t.id),
+        });
+        const validBackups = (backupPaths ?? []).filter((p) => typeof p === "string" && p.includes("/.nezha/backups/conflict-auto/") && p.endsWith(".patch"));
+        const anyExistingWorktree = candidates.some((t) => Boolean(t.worktreePath));
+        if (anyExistingWorktree && validBackups.length === 0) {
+          return { cleanedTaskIds: [], summary: "残留 worktree 清理前补丁备份为空，已安全保留全部 worktree 未删" };
+        }
+      } catch (e) {
+        return { cleanedTaskIds: [], summary: `残留 worktree 补丁备份失败，已保留全部目录未删：${formatSaveTasksError(String(e), projectId)}` };
+      }
+
+      const cleaned: string[] = [];
+      for (const task of candidates) {
+        try {
+          await invoke("remove_task_worktree", {
+            projectPath: project.path,
+            repoPath: task.worktreeRepo ?? project.path,
+            worktreePath: task.worktreePath,
+            branch: task.worktreeBranch,
+            forceDiscard: true,
+          });
+          markTaskWorktreeDiscarded(task.id);
+          cleaned.push(task.id);
+        } catch {
+          // 单个目录清理失败不影响其余目录，失败项原样保留
+        }
+      }
+      return {
+        cleanedTaskIds: cleaned,
+        summary:
+          cleaned.length > 0
+            ? `已清理 ${cleaned.length} 个无用/已合并残留 worktree（清理前全量补丁均已备份到 ~/.nezha/backups/conflict-auto/）`
+            : undefined,
+      };
     },
   });
 
