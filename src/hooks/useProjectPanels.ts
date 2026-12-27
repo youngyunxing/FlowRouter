@@ -11,6 +11,46 @@ type RightPanel = "unified" | "files" | "git-changes" | "git-history" | "autonom
 
 type OpenFileTab = { path: string; name: string };
 
+const RIGHT_PANEL_RATIO_KEY = "nezha:right-panel-ratio";
+/** 右侧统一入口/自治面板默认占窗口宽度的比例（随屏幕宽度等比缩放，不再固定 400px） */
+const DEFAULT_RIGHT_PANEL_RATIO = 0.4;
+const MIN_RIGHT_PANEL_WIDTH = 280;
+const MAX_RIGHT_PANEL_WIDTH = 760;
+
+function viewportWidth(): number {
+  return typeof window === "undefined" ? 1280 : window.innerWidth;
+}
+
+export function clampRightPanelWidth(width: number, vw: number): number {
+  const max = Math.max(MIN_RIGHT_PANEL_WIDTH, Math.min(MAX_RIGHT_PANEL_WIDTH, Math.round(vw * 0.55)));
+  return Math.round(Math.min(max, Math.max(MIN_RIGHT_PANEL_WIDTH, width)));
+}
+
+function readStoredRightPanelRatio(): number {
+  try {
+    const raw = localStorage.getItem(RIGHT_PANEL_RATIO_KEY);
+    if (raw) {
+      const v = Number(raw);
+      if (Number.isFinite(v) && v >= 0.18 && v <= 0.7) return v;
+    }
+  } catch {
+    /* 本地存储不可用时用默认比例 */
+  }
+  return DEFAULT_RIGHT_PANEL_RATIO;
+}
+
+function storeRightPanelRatio(ratio: number) {
+  try {
+    localStorage.setItem(RIGHT_PANEL_RATIO_KEY, String(ratio));
+  } catch {
+    /* 写盘失败不影响使用 */
+  }
+}
+
+function widthForRatio(ratio: number, vw = viewportWidth()): number {
+  return clampRightPanelWidth(vw * ratio, vw);
+}
+
 /** 主区域当前显示哪一类内容。
  *  file 态下具体是哪个文件由 activeFilePath 决定 —— 最后一个文件标签关掉时它会变 null，
  *  视图自动落回会话，不需要在关标签的地方再同步一次状态。
@@ -48,23 +88,46 @@ export function useProjectPanels(options?: {
   // 标签颜色：只存用户手挑过的，自动配色按 key 现算（见 mainTabs.ts）
   const [colorOverrides, setColorOverrides] =
     useState<Record<string, ProjectAvatarColor>>(loadTabColorOverrides);
-  const [rightPanelWidth, setRightPanelWidth] = useState(400);
+  const rightPanelRatioRef = useRef<number | null>(null);
+  if (rightPanelRatioRef.current === null) rightPanelRatioRef.current = readStoredRightPanelRatio();
+  const [rightPanelWidth, setRightPanelWidth] = useState(() => widthForRatio(rightPanelRatioRef.current!));
   const rightPanelWidthRef = useRef(rightPanelWidth);
   rightPanelWidthRef.current = rightPanelWidth;
 
+  // 窗口尺寸变化时按当前比例重新计算右侧面板宽度，保证不同屏幕宽度下比例一致
+  useEffect(() => {
+    const onResize = () => {
+      const vw = viewportWidth();
+      const ratio = rightPanelRatioRef.current ?? DEFAULT_RIGHT_PANEL_RATIO;
+      setRightPanelWidth(clampRightPanelWidth(vw * ratio, vw));
+    };
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+
+  const ensureWideRightPanel = useCallback(() => {
+    setRightPanelWidth((w) => {
+      if (w >= 400) return w;
+      const vw = viewportWidth();
+      const next = clampRightPanelWidth(400, vw);
+      rightPanelRatioRef.current = next / vw;
+      return next;
+    });
+  }, []);
+
   const handleTogglePanel = useCallback((panel: Exclude<RightPanel, null>) => {
     if (rightPanel !== panel && (panel === "autonomy" || panel === "unified")) {
-      setRightPanelWidth((w) => (w < 400 ? 420 : w));
+      ensureWideRightPanel();
     }
     setRightPanel((prev) => (prev === panel ? null : panel));
-  }, [rightPanel]);
+  }, [rightPanel, ensureWideRightPanel]);
 
   const openPanel = useCallback((panel: Exclude<RightPanel, null>) => {
     if (panel === "autonomy" || panel === "unified") {
-      setRightPanelWidth((w) => (w < 400 ? 420 : w));
+      ensureWideRightPanel();
     }
     setRightPanel(panel);
-  }, []);
+  }, [ensureWideRightPanel]);
 
   /** 打开文件 = 在会话标签右边追加一个标签并切过去；已有会话不会被顶掉。 */
   const handleFileSelect = useCallback((path: string, name: string) => {
@@ -191,14 +254,17 @@ export function useProjectPanels(options?: {
     const startX = e.clientX;
     const startWidth = rightPanelWidthRef.current;
     const onMouseMove = (ev: MouseEvent) => {
-      const newWidth = Math.max(180, Math.min(600, startWidth + (startX - ev.clientX)));
+      const vw = viewportWidth();
+      const newWidth = clampRightPanelWidth(startWidth + (startX - ev.clientX), vw);
       setRightPanelWidth(newWidth);
+      rightPanelRatioRef.current = newWidth / vw;
     };
     const onMouseUp = () => {
       document.removeEventListener("mousemove", onMouseMove);
       document.removeEventListener("mouseup", onMouseUp);
       document.body.style.cursor = "";
       document.body.style.userSelect = "";
+      if (rightPanelRatioRef.current !== null) storeRightPanelRatio(rightPanelRatioRef.current);
     };
     document.body.style.cursor = "col-resize";
     document.body.style.userSelect = "none";
