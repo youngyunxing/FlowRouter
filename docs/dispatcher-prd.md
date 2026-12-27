@@ -4,6 +4,8 @@
 > 日期：2026-12-24  
 > 范围：先做 Nezha 桌面总台；架构上预留飞书 Adapter；首版不引入自由多 Agent 编排。  
 > 总纲与实测依据：统一执行顺序与分步 Review 以 `docs/execution-plan.md`（§7 Step 1–14）为准；预检实测数据见 `docs/precheck-report.md`。模型数据结构唯一定义见 `docs/model-routing.md` §3；事件日志唯一落点见 `docs/observability-log.md`。
+>
+> **实现状态说明（2026-12-27 代码清理）**：本文档为历史设计与口径记录，部分早期界面/命令已随后续重构删除：`cc_bridge.rs` 模块及 3 个 `cc_bridge_*` 命令、旧 `FeishuSettingsPanel` / `AutonomySettingsPanel` / `CollabConfirmDialog` / `DispatcherDialog` 组件、`read_file_content` / `write_file_content` / `list_project_files` / `session_archive_status` / `delete_task_screen` / `telemetry_record_ui` / `telemetry_rollup_daily` / `telemetry_clear` / `dispatcher_recent` / `collab_check_budget` / `collab_get_config` / `models_evaluate_difficulty` / `feishu_get_config` 等旧管理命令，以及 `dispatcher_recent` 前端最近记录列表均已移除；当前有效入口与命令以 `AGENTS.md` 与源码为准。
 
 ---
 

@@ -326,21 +326,6 @@ export interface RouteDecision {
   cleanPrompt?: string;
 }
 
-/** `dispatcher_recent` 返回的最近派发记录（对应后端 audit.rs `RecentDispatch`） */
-export interface RecentDispatch {
-  requestId: string;
-  ts: number;
-  promptExcerpt: string;
-  action: string;
-  targetTaskId?: string;
-  targetProjectId?: string;
-  status: string;
-  reason: string;
-  blockReason?: string;
-  autoExecute?: boolean;
-  channel?: string;
-}
-
 /** `unified_session_list_records` 返回的统一会话问答记录（`unified_session.rs`，camelCase） */
 export interface UnifiedSessionRecord {
   id: string;
@@ -370,29 +355,6 @@ export interface WeChatStatusView {
   detail: string;
   lastInboundAt?: number | null;
   lastError?: string | null;
-}
-
-/** 本地 `cc-connect` 桥绑定进度快照（`cc_bridge.rs`，camelCase） */
-export interface CcBindSnapshot {
-  inProgress: boolean;
-  status: string;
-  message: string;
-  qrUrl?: string | null;
-}
-
-/** `cc_bridge_get_status` 返回（绝不含 management token / app_secret） */
-export interface CcBridgeStatus {
-  configFound: boolean;
-  managementEnabled: boolean;
-  managementReachable: boolean;
-  version: string;
-  targetProjectName?: string | null;
-  weixinPlatformPresent: boolean;
-  feishuConfigured: boolean;
-  feishuRunning: boolean;
-  agentMode: string;
-  remoteApprovalSupported: boolean;
-  bind: CcBindSnapshot;
 }
 
 /** `worktree_merge_to_workspace` 返回（对应后端 `worktree_sync::WorkspaceMergeReport`） */
@@ -477,21 +439,6 @@ export interface Rule {
   activatedBy?: string | null;
   risk?: string | null;
   conflictsWith?: string[];
-}
-
-export interface RuleCandidateInput {
-  title?: string | null;
-  statement: string;
-  kind: string;
-  triggers: RuleTrigger[];
-  scope?: string | null;
-  projectId?: string | null;
-  category?: string | null;
-  rationale: string;
-  risk?: string | null;
-  evidence?: RuleEvidence | null;
-  confidence?: number | null;
-  conflictsWith?: string[] | null;
 }
 
 export interface AutonomyOverview {
@@ -894,58 +841,6 @@ export interface InsightProposal {
 
 // ── Step 14：飞书远程入口（与 Rust `feishu/model.rs` 对齐） ──
 
-export interface FeishuStatusView {
-  state: string;
-  detail: string;
-  connectedAt?: number | null;
-  lastInboundAt?: number | null;
-  lastError?: string | null;
-  receivedCount: number;
-  sentCount: number;
-  dedupedCount: number;
-  skippedOfflineCount: number;
-  reconnectCount: number;
-  inflightCount: number;
-}
-
-export interface FeishuConfigView {
-  appId: string;
-  hasAppSecret: boolean;
-  appSecretMasked: string;
-  domain: string;
-  enabled: boolean;
-  allowAllUsersInDm: boolean;
-  allowedUserOpenIds: string[];
-  allowedChatIds: string[];
-  status: FeishuStatusView;
-}
-
-export interface FeishuSaveInputPayload {
-  appId: string;
-  appSecret?: string | null;
-  clearAppSecret?: boolean | null;
-  domain?: string | null;
-  enabled: boolean;
-  allowAllUsersInDm: boolean;
-  allowedUserOpenIds: string[];
-  allowedChatIds: string[];
-}
-
-export interface FeishuBindingRecord {
-  bindingKey: string;
-  taskId: string;
-  projectId: string;
-  label: string;
-  chatId: string;
-  updatedAt: number;
-}
-
-export interface FeishuActivityItem {
-  ts: number;
-  kind: string;
-  summary: string;
-}
-
 // ── Step 13：有界多模型协同（与 Rust `src-tauri/src/collab/mod.rs` camelCase 对齐） ──
 
 export interface CollabPlanItem {
@@ -1002,16 +897,6 @@ export interface CollabRunLimits {
   maxTotalTokens: number;
   maxEstimatedCostUsd: number;
 }
-
-export type CollabStage =
-  | "planning"
-  | "executing"
-  | "fixing"
-  | "reviewing"
-  | "paused_budget"
-  | "done"
-  | "cancelled"
-  | "failed";
 
 export type CollabActiveStage = "planning" | "executing" | "fixing" | "reviewing";
 
@@ -1110,29 +995,10 @@ export interface CollabPendingSteer {
   createdAt: number;
 }
 
-export interface CollabConfigView {
-  maxSubtasks: number;
-  maxDepth: number;
-  defaultMaxFixRounds: number;
-  defaultMaxDurationMinutes: number;
-  defaultMaxTotalTokens: number;
-  defaultMaxEstimatedCostUsd: number;
-}
-
 export interface SessionUsage {
   totalTokens: number;
   contextTokens: number;
   durationSecs: number;
-}
-
-const PERM_LABELS: Record<PermissionMode, string> = {
-  ask: "每次询问",
-  auto_edit: "自动编辑",
-  full_access: "完全授权",
-};
-
-export function permissionModeLabel(mode: PermissionMode, _agent?: AgentType): string {
-  return PERM_LABELS[mode];
 }
 
 /** 本机 Claude Code 直接在该目录产生的会话（不属于 Nezha 的任何任务）。 */

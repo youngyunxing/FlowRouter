@@ -13,7 +13,7 @@ use chrono::{Local, NaiveDate, TimeZone};
 use parking_lot::Mutex;
 use serde_json::Value;
 
-use crate::autonomy::store::{append_jsonl_line, ensure_private_dir};
+use crate::autonomy::store::append_jsonl_line;
 
 use super::catalog;
 
@@ -164,45 +164,11 @@ impl WriterCore {
         Ok(removed)
     }
 
-    /// 仅删除 telemetry 根下固定 `events`（scope=raw/all）与可选 `rollups` 子目录后重建空目录；
-    /// 绝不删除 telemetry 根本身，拒绝符号链接与非目录路径。由单写线程串行调用。
-    pub(crate) fn clear(&self, scope: &str) -> Result<(), String> {
-        if !matches!(scope, "raw" | "all") {
-            return Err(format!("invalid clear scope: {scope} (expected raw|all)"));
-        }
-        let mut targets = vec![self.root.join("events")];
-        if scope == "all" {
-            targets.push(self.root.join("rollups"));
-            targets.push(self.root.join("insights"));
-        }
-        for target in targets {
-            match fs::symlink_metadata(&target) {
-                Ok(meta) => {
-                    if meta.file_type().is_symlink() || !meta.is_dir() {
-                        return Err(format!(
-                            "refuse to clear non-directory or symlink: {}",
-                            target.display()
-                        ));
-                    }
-                    fs::remove_dir_all(&target)
-                        .map_err(|e| format!("remove {}: {e}", target.display()))?;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(format!("stat {}: {e}", target.display())),
-            }
-            ensure_private_dir(&target)?;
-        }
-        Ok(())
-    }
 }
 
 enum WriterMsg {
     Event(Value),
     Flush(mpsc::Sender<()>),
-    Clear {
-        scope: String,
-        ack: mpsc::Sender<Result<(), String>>,
-    },
     Shutdown,
 }
 
@@ -263,9 +229,6 @@ impl TelemetryHandle {
                         WriterMsg::Flush(ack) => {
                             let _ = ack.send(());
                         }
-                        WriterMsg::Clear { scope, ack } => {
-                            let _ = ack.send(core.clear(&scope));
-                        }
                         WriterMsg::Shutdown => break,
                     }
                 }
@@ -312,30 +275,6 @@ impl TelemetryHandle {
         false
     }
 
-    pub(crate) fn clear(&self, scope: &str, timeout: Duration) -> Result<(), String> {
-        let (ack_tx, ack_rx) = mpsc::channel::<Result<(), String>>();
-        let mut msg = WriterMsg::Clear {
-            scope: scope.to_string(),
-            ack: ack_tx,
-        };
-        for _ in 0..200 {
-            match self.tx.try_send(msg) {
-                Ok(()) => {
-                    return ack_rx
-                        .recv_timeout(timeout)
-                        .map_err(|_| "telemetry clear timed out".to_string())?
-                }
-                Err(mpsc::TrySendError::Full(m)) => {
-                    msg = m;
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-                Err(mpsc::TrySendError::Disconnected(_)) => {
-                    return Err("telemetry writer thread is not running".to_string())
-                }
-            }
-        }
-        Err("telemetry clear queue busy".to_string())
-    }
 
     pub(crate) fn shutdown(&self, timeout: Duration) {
         let _ = self.tx.try_send(WriterMsg::Shutdown);
@@ -469,7 +408,7 @@ mod tests {
     }
 
     #[test]
-    fn flush_waits_for_writes_and_clear_serializes() {
+    fn flush_waits_for_writes() {
         let tmp = temp_dir("writer-thread");
         let handle = TelemetryHandle::start(tmp.path.clone(), 180);
         for i in 0..10 {
@@ -486,32 +425,8 @@ mod tests {
         let raw = fs::read_to_string(&files[0]).unwrap();
         assert_eq!(raw.lines().count(), 10, "all 10 events persisted before flush returned");
 
-        handle.clear("all", Duration::from_secs(2)).unwrap();
-        let dir_after = tmp.path.join("events");
-        assert!(dir_after.exists(), "events dir recreated empty");
-        assert_eq!(fs::read_dir(&dir_after).unwrap().count(), 0);
         handle.shutdown(Duration::from_secs(2));
         handle.shutdown(Duration::from_secs(2));
     }
 
-    #[test]
-    fn clear_all_removes_events_rollups_and_insights_dirs() {
-        let tmp = temp_dir("writer-clear-all");
-        let core = WriterCore::new(tmp.path.clone());
-        for d in ["events/task", "rollups/daily", "insights/proposals"] {
-            let dir = tmp.path.join(d);
-            fs::create_dir_all(&dir).unwrap();
-            fs::write(dir.join("dummy.txt"), "x").unwrap();
-        }
-        core.clear("raw").unwrap();
-        assert!(tmp.path.join("rollups").exists(), "raw clear keeps rollups");
-        assert!(tmp.path.join("insights").exists(), "raw clear keeps insights");
-
-        core.clear("all").unwrap();
-        assert!(!tmp.path.join("rollups").join("daily").join("dummy.txt").exists());
-        assert!(!tmp.path.join("insights").join("proposals").join("dummy.txt").exists());
-        assert!(tmp.path.join("events").is_dir());
-        assert!(tmp.path.join("rollups").is_dir());
-        assert!(tmp.path.join("insights").is_dir());
-    }
 }

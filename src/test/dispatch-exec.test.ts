@@ -3,7 +3,6 @@ import {
   buildBracketedPaste,
   classifyTargetForContinue,
   describeBlockReason,
-  describeRecentStatus,
   evaluateAutoJump,
   PASTE_END,
   PASTE_START,
@@ -73,17 +72,10 @@ describe("dispatchExec pure helpers", () => {
     expect(evaluateAutoJump({ ...base, windowVisible: false })).toEqual({ jump: false, blockedReason: "window_hidden" });
   });
 
-  test("block reason and recent status descriptions are localized and non-empty", () => {
+  test("block reason descriptions are localized and non-empty", () => {
     for (const code of ["target_input_required", "untrusted_dir", "low_confidence", "target_missing", "process_alive", "project_unresolved", "fork_confirm", "router_error"]) {
       expect(describeBlockReason(code).length).toBeGreaterThan(5);
     }
-    expect(describeRecentStatus("executed_ok")).toEqual({ label: "已送达", tone: "ok" });
-    expect(describeRecentStatus("queued").label).toBe("排队中");
-    expect(describeRecentStatus("rejected").tone).toBe("muted");
-    expect(describeRecentStatus("decided", false)).toEqual({ label: "待确认", tone: "warn" });
-    expect(describeRecentStatus("decided")).toEqual({ label: "已决策", tone: "muted" });
-    expect(describeRecentStatus("superseded")).toEqual({ label: "已被新消息取代", tone: "muted" });
-    expect(describeRecentStatus("expired")).toEqual({ label: "已过期未执行", tone: "muted" });
     expect(describeBlockReason("casual_greeting")).toContain("直接说要做什么");
   });
 

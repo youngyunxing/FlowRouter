@@ -5,7 +5,6 @@ import type {
   ModelPolicy,
   ModelsState,
   Project,
-  RecentDispatch,
   RouteDecision,
   Task,
 } from "../types";
@@ -44,8 +43,6 @@ export interface UseDispatcherResult {
   draft: string;
   setDraft: React.Dispatch<React.SetStateAction<string>>;
   snapshot: DispatchSnapshot;
-  recent: RecentDispatch[];
-  recentLoading: boolean;
   /** 恒为 true（自动跳转默认开且无开关） */
   autoJump: boolean;
   submit: (text?: string) => Promise<void>;
@@ -63,8 +60,6 @@ export interface UseDispatcherResult {
 export function useDispatcher(args: UseDispatcherArgs): UseDispatcherResult {
   const [open, setOpen] = useState(false);
   const [draft, setDraft] = useState("");
-  const [recent, setRecent] = useState<RecentDispatch[]>([]);
-  const [recentLoading, setRecentLoading] = useState(false);
   const autoJump = true;
 
   const argsRef = useRef(args);
@@ -173,26 +168,13 @@ export function useDispatcher(args: UseDispatcherArgs): UseDispatcherResult {
     }
   }, []);
 
-  const refreshRecent = useCallback(async () => {
-    setRecentLoading(true);
-    try {
-      const list = await invoke<RecentDispatch[]>("dispatcher_recent");
-      setRecent(Array.isArray(list) ? list : []);
-    } catch {
-      /* 最近记录只是便捷快照，失败不打扰 */
-    } finally {
-      setRecentLoading(false);
-    }
-  }, []);
-
   useEffect(() => {
     void refreshSettings();
-    void refreshRecent();
     window.addEventListener("nezha:app-settings-changed", refreshSettings);
     return () => {
       window.removeEventListener("nezha:app-settings-changed", refreshSettings);
     };
-  }, [refreshSettings, refreshRecent]);
+  }, [refreshSettings]);
 
   useEffect(() => {
     return () => executor.dispose();
@@ -202,15 +184,6 @@ export function useDispatcher(args: UseDispatcherArgs): UseDispatcherResult {
   useEffect(() => {
     executor.onTasksChanged(args.tasks);
   }, [args.tasks, executor]);
-
-  // 每次执行计数变化后刷新最近派发列表（节流合并到最新值）。
-  useEffect(() => {
-    if (snapshot.executionCount > 0) void refreshRecent();
-  }, [snapshot.executionCount, refreshRecent]);
-
-  useEffect(() => {
-    if (open) void refreshRecent();
-  }, [open, refreshRecent]);
 
   // 全局 ⌘K：window capture 阶段监听，优先于 xterm 内部按键处理；展开右侧「统一会话」面板并聚焦输入框，不弹模态窗。
   useEffect(() => {
@@ -313,8 +286,6 @@ export function useDispatcher(args: UseDispatcherArgs): UseDispatcherResult {
     draft,
     setDraft,
     snapshot,
-    recent,
-    recentLoading,
     autoJump,
     submit,
     submitTargetedFollowUp,

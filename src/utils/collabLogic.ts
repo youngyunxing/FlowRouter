@@ -11,21 +11,6 @@ import type {
   Task,
 } from "../types";
 
-/** 剥离统一入口协同控制标记：`/collab` 前缀与独立 `--workflow` token，绝不让它们进入模型需求文本。 */
-export function stripCollabFlags(raw: string): { cleanPrompt: string; hasFlag: boolean } {
-  const hasSlash = /^\s*\/collab(?=\s|$)/i.test(raw);
-  const hasWorkflow = /(^|\s)--workflow(?=\s|$)/.test(raw);
-  let text = raw.replace(/^\s*\/collab(?=\s|$)/i, "");
-  text = text.replace(/(^|\s)--workflow(?=\s|$)/g, "$1");
-  text = text
-    .split("\n")
-    .map((line) => line.replace(/[ \t]{2,}/g, " ").trimEnd())
-    .join("\n")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
-  return { cleanPrompt: text, hasFlag: hasSlash || hasWorkflow };
-}
-
 /** 解析文本中 `@项目名` 指定的项目（大小写不敏感全名匹配），找不到返回 null。 */
 export function matchProjectMention(text: string, projects: Project[]): Project | null {
   for (const m of text.matchAll(/@([^\s@#]+)/g)) {
@@ -50,27 +35,6 @@ export function sanitizeRunLimitsJs(input: Partial<CollabRunLimits>): CollabRunL
     maxTotalTokens: clamp(input.maxTotalTokens, 200_000, 10_000_000, 1_500_000),
     maxEstimatedCostUsd: clamp(input.maxEstimatedCostUsd, 0.5, 50, 5),
   };
-}
-
-export function estimateCostUsd(tokens: number): number {
-  return Math.round((tokens / 1_000_000) * 5 * 100) / 100;
-}
-
-/** 预算检查（2026-12-26 用户拍板：预算不限，Token/成本/时间都不再触发暂停，自动一直做下去）。 */
-export function checkBudgetWindowJs(
-  _limits: CollabRunLimits,
-  _windowStartedAtMs: number,
-  _nowMs: number,
-  _usedTotalTokens: number,
-): string | null {
-  return null;
-}
-
-export function extendLimitsForResumeJs(limits: CollabRunLimits): CollabRunLimits {
-  return sanitizeRunLimitsJs({
-    ...limits,
-    maxFixRounds: Math.min(50, Math.max(10, limits.maxFixRounds + 5)),
-  });
 }
 
 export interface TurnEvalState {
@@ -482,21 +446,6 @@ export function listCollabRunsForProject(runs: readonly CollabRunRecord[], proje
   return runs.filter((r) => r.projectId === projectId && r.stage !== "cancelled").sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
-/**
- * 实际展示给用户的协同 run：用户显式点选/下拉切到的 run 优先（绝不因有另一条 active/paused run 而忽略用户点击），
- * 未显式选择或该 run 已取消/删除时回退 pickCollabRunForProject。
- */
-export function resolveCollabRunForProject(
-  runs: readonly CollabRunRecord[],
-  projectId: string,
-  preferredRunId?: string | null,
-): CollabRunRecord | null {
-  if (preferredRunId) {
-    const hit = runs.find((r) => r.runId === preferredRunId && r.projectId === projectId && r.stage !== "cancelled");
-    if (hit) return hit;
-  }
-  return pickCollabRunForProject(runs, projectId);
-}
 
 /** 防卡死看门狗阈值：连续 15 分钟无「会话 JSONL 字节/mtime、token、任务状态/updatedAt」任一实质变化才暂停（总时长不限）。 */
 export const STALL_NO_PROGRESS_MS = 15 * 60 * 1000;

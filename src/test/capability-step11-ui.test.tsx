@@ -2,7 +2,6 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import type { CapabilityCandidate, CapabilityEntry, CapabilityInstallCard } from "../types";
 import { CapabilityTab } from "../components/autonomy/CapabilityTab";
-import { AutonomySettingsPanel } from "../components/app-settings/AutonomySettingsPanel";
 
 const { invokeMock, openUrlMock } = vi.hoisted(() => ({ invokeMock: vi.fn(), openUrlMock: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: invokeMock }));
@@ -276,23 +275,4 @@ describe("Step 11 能力发现、安装评估卡与受管包管理 UI", () => {
     });
   });
 
-  test("设置面板新增能力获取开关发送 camelCase patch", async () => {
-    invokeMock.mockImplementation(async (cmd: string) => {
-      if (cmd === "load_app_settings") {
-        return { capability_strict_mcp: false, autonomy_auto_install_l2: false };
-      }
-      if (cmd === "save_autonomy_settings") {
-        return { capability_strict_mcp: true, autonomy_auto_install_l2: false };
-      }
-      return null;
-    });
-    render(<AutonomySettingsPanel />);
-    const sw = await screen.findByRole("switch", { name: "纯净 MCP 模式（--strict-mcp-config）" });
-    expect(sw.getAttribute("aria-checked")).toBe("false");
-    fireEvent.click(sw);
-    await waitFor(() => {
-      const saves = invokeMock.mock.calls.filter(([c]) => c === "save_autonomy_settings");
-      expect(saves[saves.length - 1][1]).toEqual({ patch: { capabilityStrictMcp: true } });
-    });
-  });
 });

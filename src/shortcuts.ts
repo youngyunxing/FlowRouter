@@ -15,14 +15,6 @@ export function normalizeSendShortcut(value: unknown): SendShortcut {
   return value === "enter" || value === "mod_enter" ? value : DEFAULT_SEND_SHORTCUT;
 }
 
-export function getSendShortcutLabel(shortcut: SendShortcut): string {
-  return getSendShortcutKeys(shortcut).join("");
-}
-
-export function getNewlineShortcutLabel(shortcut: SendShortcut): string {
-  return getNewlineShortcutKeys(shortcut).join("");
-}
-
 export function getSendShortcutKeys(shortcut: SendShortcut): string[] {
   if (shortcut === "enter") {
     return ["↵"];
@@ -85,35 +77,6 @@ export function isHideWindowShortcut(event: PromptKeyEventLike): boolean {
 export function isDispatcherToggleShortcut(event: PromptKeyEventLike): boolean {
   if (!event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return false;
   return typeof event.key === "string" && event.key.toLowerCase() === "k";
-}
-
-export function shouldInsertPromptNewlineKey(
-  event: PromptKeyEventLike,
-  shortcut: SendShortcut,
-): boolean {
-  if (event.key !== "Enter") {
-    return false;
-  }
-  if (shortcut !== "enter" || event.shiftKey) {
-    return false;
-  }
-  return event.metaKey && !event.ctrlKey;
-}
-
-export function shouldSubmitPromptKey(event: PromptKeyEventLike, shortcut: SendShortcut): boolean {
-  if (event.key !== "Enter") {
-    return false;
-  }
-
-  if (shortcut === "enter") {
-    return !event.shiftKey && !event.metaKey && !event.ctrlKey;
-  }
-
-  if (event.shiftKey) {
-    return false;
-  }
-
-  return event.metaKey;
 }
 
 export interface UnifiedEnterKeyLike {

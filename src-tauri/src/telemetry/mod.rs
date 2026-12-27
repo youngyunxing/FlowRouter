@@ -200,27 +200,6 @@ pub(crate) fn flush_and_shutdown(timeout: Duration) {
     }
 }
 
-#[tauri::command]
-pub async fn telemetry_record_ui(
-    kind: String,
-    project_id: Option<String>,
-    task_id: Option<String>,
-    data: Value,
-) -> Result<(), String> {
-    if kind != catalog::kind::FEEDBACK_UI {
-        return Err("telemetry_record_ui only allows feedback.ui".to_string());
-    }
-    catalog::validate(&kind, &data)?;
-    emit(
-        &kind,
-        task_id.as_deref(),
-        project_id.as_deref(),
-        None,
-        "user",
-        data,
-    );
-    Ok(())
-}
 
 #[tauri::command]
 pub async fn telemetry_query(
@@ -232,32 +211,6 @@ pub async fn telemetry_query(
         .map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
-pub async fn telemetry_rollup_daily(date: Option<String>) -> Result<rollup::DailyRollup, String> {
-    let root = runtime_root();
-    tokio::task::spawn_blocking(move || {
-        let date_str = date
-            .filter(|d| !d.trim().is_empty())
-            .unwrap_or_else(|| writer::today_local().format("%Y-%m-%d").to_string());
-        rollup::rollup_for_date_to_disk(&root, &date_str)
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
-pub async fn telemetry_clear(scope: String) -> Result<(), String> {
-    let root = runtime_root();
-    tokio::task::spawn_blocking(move || {
-        if let Some(rt) = RUNTIME.get() {
-            rt.handle.clear(&scope, Duration::from_secs(5))
-        } else {
-            writer::WriterCore::new(root).clear(&scope)
-        }
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
 
 #[cfg(test)]
 mod tests {

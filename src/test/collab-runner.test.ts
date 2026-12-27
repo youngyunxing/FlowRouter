@@ -3,7 +3,6 @@ import type { CollabPlan, CollabReview, CollabRunRecord, Project, Task, TaskStat
 import {
   buildExecutorPrompt,
   buildUserFollowUpPrompt,
-  checkBudgetWindowJs,
   computeEffectivePassJs,
   evaluateExecutorTurn,
   formatLiveTurnStatusNote,
@@ -13,7 +12,6 @@ import {
   pickCollabRunForProject,
   recoverInterruptedRun,
   resolveResumeStage,
-  stripCollabFlags,
   STALL_NO_PROGRESS_MS,
 } from "../utils/collabLogic";
 import { CollabRunner, type CollabRunnerCallbacks, type CollabRunnerClock, type CollabRunnerIO } from "../utils/collabRunner";
@@ -164,14 +162,6 @@ describe("collabLogic 纯函数边界", () => {
     expect(isBudgetPauseReason("Planner 调用失败/超时：辅助模型调用超时（120 秒）")).toBe(false);
     expect(isBudgetPauseReason("页面重新加载或应用重启中断了自动编排")).toBe(false);
     expect(isBudgetPauseReason(null)).toBe(false);
-
-    // 总时长不再触发预算暂停（无论字段 0 还是旧值 30，跑多久都不因时间停）
-    const limits = { maxSubtasks: 4, maxFixRounds: 1, maxDurationMinutes: 30, maxTotalTokens: 1_000_000, maxEstimatedCostUsd: 5 };
-    expect(checkBudgetWindowJs(limits, 0, 600 * 60_000, 1000)).toBeNull();
-    expect(checkBudgetWindowJs({ ...limits, maxDurationMinutes: 0 }, 0, 9999 * 60_000, 1000)).toBeNull();
-    // 预算不限：Token 超旧上限也不暂停
-    expect(checkBudgetWindowJs(limits, 0, 1000, 1_000_001)).toBeNull();
-    expect(checkBudgetWindowJs(limits, 0, 1000, 1_000_000_000)).toBeNull();
 
     // 实质进展比较：字节/mtime/token/状态任一变化即活跃；全同则未变化
     const s0 = { bytesSum: 100, mtimeSum: 500, totalTokens: 10, stateKey: "running:1" };
@@ -569,15 +559,6 @@ describe("collabLogic 纯函数边界", () => {
     expect(hubTexts.some((t) => t.includes("开始第 1 轮独立审查"))).toBe(true);
     expect(hubTexts.some((t) => t.includes("独立审查结果：暂未通过") && t.includes("空密码未拦截"))).toBe(true);
     expect(hubTexts.some((t) => t.includes("🎉 任务完成了") && t.includes("独立审查已通过"))).toBe(true);
-  });
-
-  test("stripCollabFlags 剥离 /collab 与 --workflow 且保留正文与换行", () => {
-    const r = stripCollabFlags("/collab 重构并发模块 --workflow\n保持 API 兼容");
-    expect(r.hasFlag).toBe(true);
-    expect(r.cleanPrompt).toBe("重构并发模块\n保持 API 兼容");
-    expect(stripCollabFlags("普通需求").hasFlag).toBe(false);
-    // 不是独立 token 时不误删
-    expect(stripCollabFlags("参数为 --workflow-test 的测试").hasFlag).toBe(false);
   });
 
   test("matchProjectMention 按 @项目名 匹配项目", () => {

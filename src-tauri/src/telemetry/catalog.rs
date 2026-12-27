@@ -23,7 +23,6 @@ pub(crate) mod kind {
     pub(crate) const TASK_CANCELLED: &str = "task.cancelled";
     pub(crate) const HOOK_ERROR: &str = "hook.error";
     pub(crate) const TELEMETRY_DROPPED: &str = "telemetry.dropped";
-    pub(crate) const FEEDBACK_UI: &str = "feedback.ui";
 }
 
 pub(crate) struct CatalogEntry {

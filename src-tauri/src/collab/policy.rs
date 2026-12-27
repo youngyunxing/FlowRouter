@@ -2,18 +2,12 @@
 
 use super::{CollabReviewFinding, CollabRunLimits};
 
-/// 总时长默认不限（0）。`maxDurationMinutes` 字段仅为兼容旧 `CollabRunRecord` JSON 保留，预算检查已不读它。
-pub(crate) const DEFAULT_MAX_DURATION_MIN: u32 = 0;
-pub(crate) const DEFAULT_MAX_TOTAL_TOKENS: u64 = 1_500_000;
 pub(crate) const DEFAULT_MAX_COST_USD: f64 = 5.0;
 
 pub(crate) fn effective_max_subtasks(policy_max: u32) -> u32 {
     policy_max.clamp(1, 4)
 }
 
-pub(crate) fn effective_max_depth(policy_depth: u32) -> u32 {
-    policy_depth.min(1)
-}
 
 pub(crate) fn sanitize_limits(
     max_subtasks: u32,
@@ -57,32 +51,6 @@ pub(crate) fn compute_effective_pass_for_mode(verdict: &str, findings: &[CollabR
     }
 }
 
-/// 预算检查（2026-12-26 用户拍板：预算不限、不设 Token/成本/时间暂停，自动一直做下去）。
-/// 保留函数签名兼容 `collab_check_budget` 命令与旧调用方，恒返回 None 不触发预算暂停。
-pub(crate) fn check_budget_window(
-    _limits: &CollabRunLimits,
-    _window_started_at_ms: i64,
-    _now_ms: i64,
-    _used_total_tokens: u64,
-) -> Option<String> {
-    None
-}
-
-pub(crate) fn estimate_cost_usd(tokens: u64) -> f64 {
-    let raw = (tokens as f64 / 1_000_000.0) * 5.0;
-    (raw * 100.0).round() / 100.0
-}
-
-/// 用户点击「追加预算继续」时扩展预算并滚动预算窗口（仍保持各项硬上限夹紧）。
-pub(crate) fn extend_limits_for_resume(limits: &CollabRunLimits) -> CollabRunLimits {
-    sanitize_limits(
-        limits.max_subtasks,
-        limits.max_fix_rounds.saturating_add(1),
-        limits.max_duration_minutes,
-        limits.max_total_tokens.saturating_add(1_000_000),
-        limits.max_estimated_cost_usd + 5.0,
-    )
-}
 
 /// 验证命令白名单解析（直接 exec 不经 shell）：禁一切 shell 元字符与引号拼接，仅允许普通程序与参数。
 pub(crate) fn parse_direct_command(cmd: &str) -> Result<(String, Vec<String>), String> {
@@ -134,7 +102,6 @@ mod tests {
     fn limits_and_parallel_and_depth_clamps() {
         assert_eq!(effective_max_subtasks(10), 4);
         assert_eq!(effective_max_subtasks(0), 1);
-        assert_eq!(effective_max_depth(5), 1);
 
         assert!(resolve_parallel_allowed(Some(5), true));
         assert!(resolve_parallel_allowed(Some(4), true), "difficulty 4 allowed to parallel when requested");
@@ -174,15 +141,6 @@ mod tests {
         assert!(!compute_effective_pass_for_mode("pass", std::slice::from_ref(&med), Some("strict")));
     }
 
-    #[test]
-    fn budget_window_unlimited_never_pauses_for_tokens_cost_or_time() {
-        let limits = sanitize_limits(4, 1, 30, 1_000_000, 5.0);
-        assert!(check_budget_window(&limits, 0, 9999 * 60_000, u64::MAX / 2).is_none(), "Token 与时长均不限，绝不触发预算暂停");
-        assert!(check_budget_window(&limits, 0, 10, 10_000_000_000).is_none(), "成本估算再高也不触发预算暂停");
-        assert!(check_budget_window(&limits, 0, 31 * 60_000, 1_000_001).is_none());
-        let ext = extend_limits_for_resume(&limits);
-        assert_eq!(ext.max_duration_minutes, limits.max_duration_minutes);
-    }
 
     #[test]
     fn direct_command_rejects_shell_metacharacters() {

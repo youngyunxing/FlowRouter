@@ -16,23 +16,6 @@ export function projectNameKey(value: string): string {
   return normalizeProjectNameInput(value).normalize("NFKC").toLowerCase();
 }
 
-export function findProjectByName<T extends Pick<Project, "name">>(
-  projects: readonly T[],
-  name: string,
-): T | undefined {
-  // Preserve the old case-insensitive lookup before falling back to compatibility
-  // normalization. This keeps canonically equivalent but visibly distinct existing
-  // projects addressable (for example, "API" and "ＡＰＩ").
-  const directKey = normalizeProjectNameInput(name).toLowerCase();
-  const directMatch = projects.find(
-    (project) => normalizeProjectNameInput(project.name).toLowerCase() === directKey,
-  );
-  if (directMatch) return directMatch;
-
-  const key = projectNameKey(name);
-  return projects.find((project) => projectNameKey(project.name) === key);
-}
-
 export function validateProjectName(
   input: string,
   projects: readonly Pick<Project, "id" | "name">[],

@@ -1217,11 +1217,6 @@ fn current_view() -> model::FeishuConfigView {
 }
 
 #[tauri::command]
-pub async fn feishu_get_config() -> Result<model::FeishuConfigView, String> {
-    Ok(current_view())
-}
-
-#[tauri::command]
 pub async fn feishu_save_config(app: AppHandle, input: FeishuSaveInput) -> Result<model::FeishuConfigView, String> {
     if let Some(d) = input.domain.as_deref() {
         if !model::is_valid_domain_input(d) {
@@ -1295,91 +1290,6 @@ pub async fn feishu_save_config(app: AppHandle, input: FeishuSaveInput) -> Resul
 }
 
 #[tauri::command]
-pub async fn feishu_connect(app: AppHandle) -> Result<model::FeishuConfigView, String> {
-    let cfg = tokio::task::spawn_blocking(|| -> Result<FeishuConfig, String> {
-        let dir = config::feishu_dir_prod()?;
-        let mut cfg = config::load_config_in(&dir);
-        if cfg.app_id.trim().is_empty() || cfg.app_secret.trim().is_empty() {
-            return Err("请先保存 App ID 与 App Secret 再连接".to_string());
-        }
-        cfg.enabled = true;
-        config::save_config_in(&dir, &cfg)?;
-        Ok(cfg)
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-    rt().lock().config_cache = cfg.clone();
-    start_connection_inner(app, cfg);
-    Ok(current_view())
-}
-
-#[tauri::command]
-pub async fn feishu_disconnect() -> Result<model::FeishuConfigView, String> {
-    stop_connection_inner();
-    tokio::task::spawn_blocking(|| {
-        if let Ok(dir) = config::feishu_dir_prod() {
-            let mut cfg = config::load_config_in(&dir);
-            cfg.enabled = false;
-            let _ = config::save_config_in(&dir, &cfg);
-            let mut st = config::load_local_state_in(&dir);
-            st.last_offline_ts = Some(now_ms());
-            let _ = config::save_local_state_in(&dir, &st);
-        }
-    })
-    .await
-    .map_err(|e| e.to_string())?;
-    {
-        let mut g = rt().lock();
-        g.config_cache.enabled = false;
-        g.status.state = "disconnected".to_string();
-        g.status.detail = "已手动断开连接（App 完全退出后同样不响应）".to_string();
-        g.status.connected_at = None;
-    }
-    Ok(current_view())
-}
-
-#[tauri::command]
-pub async fn feishu_test_connection(input: Option<FeishuSaveInput>) -> Result<Value, String> {
-    let cfg = tokio::task::spawn_blocking(move || -> Result<FeishuConfig, String> {
-        let old = config::feishu_dir_prod().map(|d| config::load_config_in(&d)).unwrap_or_default();
-        let inp = input.unwrap_or_default();
-        if let Some(d) = inp.domain.as_deref() {
-            if !model::is_valid_domain_input(d) {
-                return Err("域名仅支持官方 Feishu / Lark 域名".to_string());
-            }
-        }
-        let app_id = if inp.app_id.trim().is_empty() { old.app_id } else { inp.app_id.trim().to_string() };
-        let secret = inp.app_secret.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).unwrap_or(old.app_secret);
-        Ok(FeishuConfig { app_id, app_secret: secret, domain: model::normalize_feishu_domain(&inp.domain.unwrap_or(old.domain)), ..Default::default() })
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-
-    if cfg.app_id.is_empty() || cfg.app_secret.is_empty() {
-        return Ok(json!({ "ok": false, "stage": "credential", "error": "请先填写 App ID 与 App Secret（或先保存）" }));
-    }
-    let token_res = ws::fetch_tenant_token(&cfg).await;
-    if let Err(e) = token_res {
-        return Ok(json!({ "ok": false, "stage": "tenant_token", "error": e, "tips": "检查 App ID / App Secret 是否正确，应用是否为企业自建应用。" }));
-    }
-    match ws::fetch_ws_endpoint(&cfg).await {
-        Ok(ep) => Ok(json!({
-            "ok": true,
-            "serviceId": ep.service_id,
-            "pingIntervalSec": ep.ping_interval_sec,
-            "message": "凭证与长连接接入点均校验通过！",
-            "tips": "请确认飞书开发者后台已：① 添加「机器人」能力；② 事件订阅添加「接收消息 im.message.receive_v1」和「卡片回传交互 card.action.trigger」；③ 订阅方式选择「使用长连接接收事件」并发布应用版本。"
-        })),
-        Err(e) => Ok(json!({
-            "ok": false,
-            "stage": "ws_endpoint",
-            "error": e,
-            "tips": "App ID/Secret 有效，但长连接接入点未通过。请到飞书开发者后台「事件与回调 → 回调配置 → 订阅方式」先选「使用长连接接收回调」并保存（首次保存需本机长连接在线，可先保存设置点连接后再保存后台配置）。"
-        })),
-    }
-}
-
-#[tauri::command]
 pub async fn feishu_report_execution(input: RecordExecutionInput) -> Result<bool, String> {
     let now = now_ms();
     let taken = {
@@ -1419,37 +1329,6 @@ pub async fn feishu_report_execution(input: RecordExecutionInput) -> Result<bool
     let kind_log = if is_progress { "排队进度回执" } else { "最终结果回执" };
     reply_card_safe(&cfg, &reply_to, &card, kind_log).await;
     Ok(true)
-}
-
-#[tauri::command]
-pub async fn feishu_list_bindings() -> Result<Vec<FeishuBindingRecord>, String> {
-    Ok(rt().lock().bindings_cache.clone())
-}
-
-#[tauri::command]
-pub async fn feishu_unbind(binding_key: String) -> Result<Vec<FeishuBindingRecord>, String> {
-    if binding_key.trim().is_empty() || binding_key.len() > 240 || binding_key.chars().any(|c| c.is_control()) {
-        return Err("非法 bindingKey".to_string());
-    }
-    let next = {
-        let mut g = rt().lock();
-        g.bindings_cache.retain(|b| b.binding_key != binding_key);
-        g.bindings_cache.clone()
-    };
-    let to_save = next.clone();
-    tokio::task::spawn_blocking(move || -> Result<(), String> {
-        let dir = config::feishu_dir_prod()?;
-        config::save_bindings_in(&dir, &to_save)?;
-        Ok(())
-    })
-    .await
-    .map_err(|e| e.to_string())??;
-    Ok(next)
-}
-
-#[tauri::command]
-pub async fn feishu_list_activity() -> Result<Vec<model::FeishuActivityItem>, String> {
-    Ok(rt().lock().activities.iter().take(50).cloned().collect())
 }
 
 #[cfg(test)]

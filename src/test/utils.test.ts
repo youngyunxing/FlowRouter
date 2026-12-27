@@ -6,7 +6,6 @@ import {
   getGitStatusColor,
   getGitStatusLabel,
   getFileColor,
-  CODE_EXTS,
 } from "../utils";
 
 // ── shortenPath ──────────────────────────────────────────────────────────────
@@ -130,21 +129,6 @@ describe("getFileColor", () => {
   it("ext 参数优先于从文件名推断的扩展名", () => {
     // 传入 ext="rs" 覆盖从 "foo.ts" 推断的 "ts"
     expect(getFileColor("foo.ts", "rs")).toBe("var(--icon-file-rust)");
-  });
-});
-
-// ── CODE_EXTS ─────────────────────────────────────────────────────────────────
-
-describe("CODE_EXTS", () => {
-  it("包含常见代码扩展名", () => {
-    expect(CODE_EXTS.has("ts")).toBe(true);
-    expect(CODE_EXTS.has("rs")).toBe(true);
-    expect(CODE_EXTS.has("py")).toBe(true);
-  });
-
-  it("不包含图片等非代码扩展名", () => {
-    expect(CODE_EXTS.has("png")).toBe(false);
-    expect(CODE_EXTS.has("pdf")).toBe(false);
   });
 });
 

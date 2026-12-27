@@ -541,53 +541,6 @@ pub(crate) fn start_session_archive_worker() {
     });
 }
 
-#[tauri::command]
-pub async fn session_archive_status() -> Result<serde_json::Value, String> {
-    tokio::task::spawn_blocking(|| {
-        let dir = ensure_archive_dir()?;
-        let mut files = 0usize;
-        let mut bytes = 0u64;
-        if let Ok(rd) = fs::read_dir(&dir) {
-            for e in rd.flatten() {
-                let p = e.path();
-                if p.extension().and_then(|s| s.to_str()) == Some("jsonl") {
-                    if let Ok(m) = fs::metadata(&p) {
-                        if m.is_file() {
-                            files += 1;
-                            bytes += m.len();
-                        }
-                    }
-                }
-            }
-        }
-        let index = load_index(&dir);
-        let mut archived_count = 0;
-        let mut pinned_count = 0;
-        let mut skipped_count = 0;
-        let mut pending_count = 0;
-        for e in index.entries.values() {
-            match e.decision.as_str() {
-                "archived" => archived_count += 1,
-                "pinned" => pinned_count += 1,
-                "skipped" => skipped_count += 1,
-                _ => pending_count += 1,
-            }
-        }
-        Ok(serde_json::json!({
-            "dir": dir.to_string_lossy(),
-            "archivedFiles": files,
-            "archivedBytes": bytes,
-            "smart": {
-                "archivedCount": archived_count,
-                "pinnedCount": pinned_count,
-                "skippedCount": skipped_count,
-                "pendingCount": pending_count,
-            }
-        }))
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
 
 #[tauri::command]
 pub async fn session_archive_set_pin(session_path: String, pinned: bool) -> Result<serde_json::Value, String> {

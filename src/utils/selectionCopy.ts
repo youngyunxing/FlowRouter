@@ -16,11 +16,6 @@ export function getActiveSelectedText(): string {
   return sel ? sel.toString() : "";
 }
 
-/** 是否存在非空文本选区（用于点击卡片时防误跳转）。 */
-export function hasNonEmptySelection(): boolean {
-  return getActiveSelectedText().trim().length > 0;
-}
-
 /** 当前选区是否落在指定容器内（检查 commonAncestorContainer 与 anchorNode，兼容跨节点拖选）。 */
 export function selectionIntersectsElement(container: HTMLElement | null): boolean {
   if (!container || typeof window === "undefined" || typeof window.getSelection !== "function") return false;

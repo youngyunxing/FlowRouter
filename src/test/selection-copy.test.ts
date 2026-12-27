@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   getActiveSelectedText,
-  hasNonEmptySelection,
   isEditableOrTerminalTarget,
   pickCopyTextForContainer,
   selectionIntersectsElement,
@@ -54,7 +53,6 @@ describe("selectionCopy 选区纯函数", () => {
     outside.textContent = "别的区域文字";
     document.body.append(box, outside);
 
-    expect(hasNonEmptySelection()).toBe(false);
     expect(pickCopyTextForContainer(box, "完整文本")).toEqual({ text: "完整文本", isPartial: false });
 
     // 选中 box 里的子区间

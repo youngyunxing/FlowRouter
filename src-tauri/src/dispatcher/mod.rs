@@ -607,13 +607,6 @@ async fn run_llm_router(
     (gate_llm(request_id, parsed, params), router_base)
 }
 
-#[tauri::command]
-pub async fn dispatcher_recent() -> Result<Vec<RecentDispatch>, String> {
-    tokio::task::spawn_blocking(audit::recent_snapshot)
-        .await
-        .map_err(|e| e.to_string())
-}
-
 const FEEDBACK_KINDS: [&str; 4] = ["reassign", "new_session", "edit_prompt", "revert_jump"];
 
 #[tauri::command]

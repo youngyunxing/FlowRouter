@@ -1121,19 +1121,6 @@ pub(crate) fn resolve_difficulty_choice(
 }
 
 #[tauri::command]
-pub async fn models_evaluate_difficulty(
-    prompt: String,
-    difficulty: Option<u32>,
-) -> Result<DifficultyModelChoice, String> {
-    tokio::task::spawn_blocking(move || {
-        let policy = load_models_internal().policy;
-        Ok(resolve_difficulty_choice(difficulty, Some(&prompt), &policy))
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
-
-#[tauri::command]
 pub async fn models_probe_model(id: String) -> Result<ModelProbeResult, String> {
     let (cli_arg, base_id) = tokio::task::spawn_blocking({
         let id = id.clone();

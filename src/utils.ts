@@ -124,28 +124,6 @@ export function getFileColor(name: string, ext?: string): string {
   }
 }
 
-// ── 文件类型扩展名集合 ────────────────────────────────────────────────────────
-
-export const CODE_EXTS = new Set([
-  "ts",
-  "tsx",
-  "js",
-  "jsx",
-  "rs",
-  "py",
-  "go",
-  "java",
-  "c",
-  "cpp",
-  "h",
-  "css",
-  "html",
-  "vue",
-  "svelte",
-  "swift",
-  "kt",
-]);
-
 /** markdown 文件判据：预览/编辑开关、主区域标签都要用。 */
 export function isMarkdownFile(fileName: string): boolean {
   const ext = fileName.split(".").pop()?.toLowerCase();

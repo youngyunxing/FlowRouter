@@ -215,17 +215,6 @@ pub struct CollabPendingSteer {
     pub created_at: i64,
 }
 
-#[derive(Serialize, Clone, Debug, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct CollabConfigView {
-    pub max_subtasks: u32,
-    pub max_depth: u32,
-    pub default_max_fix_rounds: u32,
-    pub default_max_duration_minutes: u32,
-    pub default_max_total_tokens: u64,
-    pub default_max_estimated_cost_usd: f64,
-}
-
 #[derive(Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct ReviewerInput {
@@ -984,23 +973,6 @@ fn build_verify_whitelist_env() -> Vec<(String, String)> {
 }
 
 // ── Tauri 命令 ────────────────────────────────────────────────────────────────
-
-#[tauri::command]
-pub async fn collab_get_config() -> Result<CollabConfigView, String> {
-    tokio::task::spawn_blocking(|| {
-        let f = crate::model_provider::load_models_internal();
-        Ok(CollabConfigView {
-            max_subtasks: policy::effective_max_subtasks(f.policy.max_subtasks),
-            max_depth: policy::effective_max_depth(f.policy.max_delegation_depth),
-            default_max_fix_rounds: 10,
-            default_max_duration_minutes: policy::DEFAULT_MAX_DURATION_MIN,
-            default_max_total_tokens: policy::DEFAULT_MAX_TOTAL_TOKENS,
-            default_max_estimated_cost_usd: policy::DEFAULT_MAX_COST_USD,
-        })
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
 
 #[tauri::command]
 pub async fn collab_run_planner(
@@ -1786,35 +1758,6 @@ pub async fn collab_save_run(run: CollabRunRecord) -> Result<CollabRunRecord, St
     .map_err(|e| e.to_string())?
 }
 
-/// 供前端或外部查询做同源预算判定（使用与 `policy` 完全一致的口径与追加规则）。
-#[tauri::command]
-pub async fn collab_check_budget(
-    limits: CollabRunLimits,
-    window_started_at: i64,
-    used_total_tokens: u64,
-    for_resume: Option<bool>,
-) -> Value {
-    let now_ms = chrono::Local::now().timestamp_millis();
-    let clean = policy::sanitize_limits(
-        limits.max_subtasks,
-        limits.max_fix_rounds,
-        limits.max_duration_minutes,
-        limits.max_total_tokens,
-        limits.max_estimated_cost_usd,
-    );
-    let reason = policy::check_budget_window(&clean, window_started_at, now_ms, used_total_tokens);
-    let next_limits = if reason.is_some() && for_resume.unwrap_or(false) {
-        policy::extend_limits_for_resume(&clean)
-    } else {
-        clean.clone()
-    };
-    json!({
-        "paused": reason.is_some(),
-        "reason": reason,
-        "estimatedCostUsd": policy::estimate_cost_usd(used_total_tokens),
-        "limits": next_limits,
-    })
-}
 
 #[tauri::command]
 pub async fn collab_list_runs(limit: Option<u32>) -> Result<Vec<CollabRunRecord>, String> {

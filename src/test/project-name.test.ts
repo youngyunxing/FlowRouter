@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
 import {
-  findProjectByName,
   normalizeProjectNameInput,
   projectNameKey,
   validateProjectName,
@@ -42,17 +41,4 @@ describe("project name rules", () => {
     });
   });
 
-  it("resolves mentions with the same canonical key used by validation", () => {
-    expect(findProjectByName(projects, "ａｐｉ")).toEqual(projects[1]);
-  });
-
-  it("prefers a direct match when existing names share a canonical key", () => {
-    const compatibleProjects = [
-      { id: "ascii", name: "API" },
-      { id: "fullwidth", name: "ＡＰＩ" },
-    ];
-
-    expect(findProjectByName(compatibleProjects, "api")).toEqual(compatibleProjects[0]);
-    expect(findProjectByName(compatibleProjects, "ａｐｉ")).toEqual(compatibleProjects[1]);
-  });
 });

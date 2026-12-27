@@ -445,20 +445,6 @@ pub async fn read_text_file(path: String, project_path: String) -> Result<TextFi
     .map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
-pub async fn read_file_content(path: String, project_path: String) -> Result<String, String> {
-    validate_path_within(&path, &project_path, true)?;
-
-    let meta = std::fs::metadata(&path).map_err(|e| e.to_string())?;
-    if meta.len() > 2 * 1024 * 1024 {
-        return Err(format!(
-            "File too large ({:.1} MB)",
-            meta.len() as f64 / 1024.0 / 1024.0
-        ));
-    }
-    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-    Ok(decode_text_bytes(&bytes).0)
-}
 
 #[tauri::command]
 pub async fn write_text_file(
@@ -514,15 +500,6 @@ pub async fn read_image_preview(path: String, project_path: String) -> Result<Im
     .map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
-pub async fn write_file_content(path: String, content: String, project_path: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        validate_path_within(&path, &project_path, false)?;
-        std::fs::write(&path, content).map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
 
 #[tauri::command]
 pub async fn create_file(path: String, project_path: String) -> Result<(), String> {
@@ -633,36 +610,6 @@ pub async fn delete_path(path: String, project_path: String) -> Result<(), Strin
     .map_err(|e| e.to_string())?
 }
 
-#[tauri::command]
-pub async fn list_project_files(project_path: String) -> Result<Vec<String>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let mut cmd = std::process::Command::new("git");
-        let output = cmd
-            .args([
-                "-c",
-                "core.quotePath=false",
-                "ls-files",
-                "-c",
-                "-o",
-                "--exclude-standard",
-            ])
-            .current_dir(&project_path)
-            .output()
-            .map_err(|e| e.to_string())?;
-
-        let mut files: Vec<String> = String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .filter(|l| !l.is_empty())
-            .map(|l| l.to_string())
-            .collect();
-
-        files.sort();
-        files.dedup();
-        Ok(files)
-    })
-    .await
-    .map_err(|e| e.to_string())?
-}
 
 fn relative_git_path_is_safe(path: &str) -> bool {
     let path = Path::new(path);

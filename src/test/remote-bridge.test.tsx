@@ -47,7 +47,6 @@ describe("远程入口面板（微信+飞书都直连统一入口，无开关无
     expect(container.querySelectorAll("input").length).toBe(0);
     expect(container.querySelectorAll('[role="switch"]').length).toBe(0);
     expect(invokeMock.mock.calls.some(([c]) => c === "remote_hub_get_status")).toBe(true);
-    expect(invokeMock.mock.calls.some(([c]) => c === "cc_bridge_start_feishu_bind")).toBe(false);
     expect(screen.getByTestId("rb-wechat-pill").textContent).toContain("直连统一入口");
     expect(screen.getByTestId("rb-feishu-pill").textContent).toContain("直连统一入口");
     expect(screen.getByTestId("rb-pending-count").textContent).toBe("2");

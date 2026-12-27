@@ -5,7 +5,6 @@ import type { CollabRunRecord, Task } from "../types";
 import {
   listCollabRunsForProject,
   pickCollabRunForProject,
-  resolveCollabRunForProject,
 } from "../utils/collabLogic";
 import { CollabStatusBanner } from "../components/collab/CollabStatusBanner";
 import { I18nProvider } from "../i18n";
@@ -80,18 +79,10 @@ const videoRun = mkRun({
 afterEach(() => cleanup());
 
 describe("协同总入口切换解析（真实双 run 场景）", () => {
-  test("未显式选择时默认挑活跃/暂停的 run；显式点 done 协同后优先返回该 done run", () => {
+  test("默认挑活跃/暂停的 run，列表按更新时间排序且排除已取消", () => {
     const runs = [videoRun, mlRun];
-    // 旧行为根因：pickCollabRunForProject 永远优先返回 paused_budget 的 run_ml
     expect(pickCollabRunForProject(runs, "p1")?.runId).toBe("run_ml");
-    // 修复后：点 run_video 主项，展示的就是 run_video
-    expect(resolveCollabRunForProject(runs, "p1", "run_video")?.runId).toBe("run_video");
-    expect(resolveCollabRunForProject(runs, "p1", "run_ml")?.runId).toBe("run_ml");
-    // 未选择 / 选择不存在 / 选择已取消时安全回退默认
-    expect(resolveCollabRunForProject(runs, "p1", undefined)?.runId).toBe("run_ml");
-    expect(resolveCollabRunForProject(runs, "p1", "missing")?.runId).toBe("run_ml");
     const cancelled = mkRun({ runId: "run_c", stage: "cancelled", updatedAt: 9_999 });
-    expect(resolveCollabRunForProject([...runs, cancelled], "p1", "run_c")?.runId).toBe("run_ml");
     expect(listCollabRunsForProject([...runs, cancelled], "p1").map((r) => r.runId)).toEqual(["run_ml", "run_video"]);
     expect(pickCollabRunForProject([cancelled], "p1")).toBeNull();
   });
@@ -102,7 +93,11 @@ describe("协同总入口切换解析（真实双 run 场景）", () => {
       const [preferredRunId, setPreferredRunId] = useState<string | null>(null);
       const [focusNonce, setFocusNonce] = useState(0);
       const [panel, setPanel] = useState<"unified" | "files">("unified");
-      const resolved = resolveCollabRunForProject([mlRun, videoRun], "p1", preferredRunId);
+      const allRuns = [mlRun, videoRun];
+      const resolved = preferredRunId
+        ? allRuns.find((r) => r.runId === preferredRunId && r.projectId === "p1" && r.stage !== "cancelled") ??
+          pickCollabRunForProject(allRuns, "p1")
+        : pickCollabRunForProject(allRuns, "p1");
       const options = listCollabRunsForProject([mlRun, videoRun], "p1");
       const activeForLeft = panel === "unified" ? resolved?.runId ?? null : null;
       const openHub = (runId: string) => {

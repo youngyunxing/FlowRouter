@@ -1,19 +1,11 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import type { Project, Task } from "../types";
-import { CollabConfirmDialog } from "../components/collab/CollabConfirmDialog";
+import type { Task } from "../types";
 import { CollabStatusBanner } from "../components/collab/CollabStatusBanner";
-import { DispatcherDialog } from "../components/dispatcher/DispatcherDialog";
-import type { useDispatcher } from "../hooks/useDispatcher";
 import type { CollabRunRecord } from "../types";
 
 const { invokeMock } = vi.hoisted(() => ({ invokeMock: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: invokeMock }));
-
-const projects: Project[] = [
-  { id: "p1", name: "Nezha", path: "/tmp/nezha", lastOpenedAt: 1 },
-  { id: "p2", name: "量化", path: "/tmp/quant", lastOpenedAt: 2 },
-];
 
 function makeRun(overrides: Partial<CollabRunRecord> = {}): CollabRunRecord {
   return {
@@ -84,75 +76,6 @@ beforeEach(() => {
 
 afterEach(() => cleanup());
 
-describe("CollabConfirmDialog 预算确认卡", () => {
-  test("剥离控制标记、按 @项目名 预选中项目、提交生成正确 StartConfig", async () => {
-    const onStart = vi.fn();
-    const onClose = vi.fn();
-    render(
-      <CollabConfirmDialog
-        open
-        prefillPrompt="/collab @量化 批量迁移数据库 --workflow"
-        activeProjectId="p1"
-        projects={projects}
-        runs={[]}
-        onClose={onClose}
-        onStart={onStart}
-        onShowRun={() => {}}
-      />,
-    );
-    const ta = screen.getByLabelText("协同需求原文") as HTMLTextAreaElement;
-    expect(ta.value).toBe("@量化 批量迁移数据库");
-
-    await waitFor(() => {
-      const active = screen.getByRole("button", { name: "量化" });
-      expect(active.getAttribute("aria-pressed")).toBe("true");
-    });
-    // 等模型评估完成（默认难度 5 → modelId kimi-k3）
-    await waitFor(() => {
-      expect(screen.getByTestId("collab-model-choice").textContent).toContain("预估难度 5/5");
-    });
-    // 难度 5 可开启并行 worktree 开关
-    const parSwitch = screen.getByRole("switch", { name: "并行 worktree 子任务" });
-    fireEvent.click(parSwitch);
-    expect(parSwitch.getAttribute("aria-checked")).toBe("true");
-
-    fireEvent.click(screen.getByTestId("collab-confirm-start"));
-    expect(onStart).toHaveBeenCalledTimes(1);
-    const cfg = onStart.mock.calls[0][0] as {
-      projectId: string;
-      objective: string;
-      parallelWorkers: boolean;
-      modelId: string | null;
-    };
-    expect(cfg.projectId).toBe("p2");
-    expect(cfg.objective).toBe("@量化 批量迁移数据库");
-    expect(cfg.objective).not.toContain("--workflow");
-    expect(cfg.modelId).toBe("kimi-k3");
-    expect(cfg.parallelWorkers).toBe(true);
-  });
-
-  test("历史协同记录可点击查看进度并关闭弹窗", async () => {
-    const onShow = vi.fn();
-    const onClose = vi.fn();
-    render(
-      <CollabConfirmDialog
-        open
-        prefillPrompt="测试"
-        activeProjectId="p1"
-        projects={projects}
-        runs={[makeRun()]}
-        onClose={onClose}
-        onStart={() => {}}
-        onShowRun={onShow}
-      />,
-    );
-    fireEvent.click(screen.getByText(/进行中 \/ 历史协同记录/));
-    const list = await screen.findByTestId("collab-history-list");
-    fireEvent.click(within(list).getByRole("button", { name: "查看" }));
-    expect(onShow).toHaveBeenCalledWith("run_ui_1");
-    expect(onClose).toHaveBeenCalled();
-  });
-});
 
 describe("CollabStatusBanner 协同状态卡", () => {
   const task: Task = {
@@ -379,70 +302,5 @@ describe("CollabStatusBanner 协同状态卡", () => {
     fireEvent.click(screen.getByRole("button", { name: "收起协同卡片（不取消任务）" }));
     expect(onClose).toHaveBeenCalledTimes(1);
     expect(onCancel).toHaveBeenCalledTimes(1);
-  });
-});
-
-describe("DispatcherDialog 协同入口与 --workflow 拦截", () => {
-  function fakeDispatcher(draft: string, submitSpy: ReturnType<typeof vi.fn>): ReturnType<typeof useDispatcher> {
-    return {
-      open: true,
-      setOpen: vi.fn(),
-      draft,
-      setDraft: vi.fn(),
-      autoJump: true,
-      toggleAutoJump: vi.fn(),
-      recent: [],
-      submit: submitSpy,
-      confirm: vi.fn(),
-      feedback: vi.fn(),
-      cancelQueued: vi.fn(),
-      jumpToTaskOnly: vi.fn(),
-      clearBanner: vi.fn(),
-      snapshot: {
-        phase: "idle",
-        decision: null,
-        banner: null,
-        lastMessage: "",
-        lastTone: "info",
-        queue: [],
-        queueNote: "",
-      },
-    } as unknown as ReturnType<typeof useDispatcher>;
-  }
-
-  test("点击「多模型协同」chip 或输入 --workflow 发送时改走 onOpenCollab 而不走普通 submit", () => {
-    const submitSpy = vi.fn();
-    const onOpenCollab = vi.fn();
-    const { rerender } = render(
-      <DispatcherDialog
-        dispatcher={fakeDispatcher("普通需求", submitSpy)}
-        tasks={[]}
-        projects={projects}
-        onOpenCollab={onOpenCollab}
-      />,
-    );
-    fireEvent.click(screen.getByTestId("open-collab-chip"));
-    expect(onOpenCollab).toHaveBeenCalledWith("普通需求");
-    expect(submitSpy).not.toHaveBeenCalled();
-
-    rerender(
-      <DispatcherDialog
-        dispatcher={fakeDispatcher("复杂迁移 --workflow", submitSpy)}
-        tasks={[]}
-        projects={projects}
-        onOpenCollab={onOpenCollab}
-      />,
-    );
-    fireEvent.click(screen.getByRole("button", { name: "发送" }));
-    expect(onOpenCollab).toHaveBeenLastCalledWith("复杂迁移 --workflow");
-    expect(submitSpy).not.toHaveBeenCalled();
-  });
-
-  test("未传 onOpenCollab 时普通发送仍走原 submit（向后兼容）", () => {
-    const submitSpy = vi.fn();
-    render(<DispatcherDialog dispatcher={fakeDispatcher("普通需求", submitSpy)} tasks={[]} projects={projects} />);
-    expect(screen.queryByTestId("open-collab-chip")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "发送" }));
-    expect(submitSpy).toHaveBeenCalledTimes(1);
   });
 });
