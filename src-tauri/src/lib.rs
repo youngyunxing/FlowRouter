@@ -359,6 +359,7 @@ pub fn run() {
             wechat::wechat_import_from_cc_connect,
             unified_session::unified_session_list_records,
             unified_session::unified_session_record_activity,
+            unified_session::unified_session_reconcile_queue,
             feishu::feishu_save_config,
             hooks::get_hook_status,
             hooks::get_hook_readiness,

@@ -186,6 +186,17 @@ export function useDispatcher(args: UseDispatcherArgs): UseDispatcherResult {
     executor.onTasksChanged(args.tasks);
   }, [args.tasks, executor, startupReady]);
 
+  // 启动就绪后与派发队列变化时，收口已不在当前队列中的历史孤儿 queued 记录（后端含 120s 宽限保护在途预写卡）。
+  const queueSnapshot = snapshot.queue;
+  useEffect(() => {
+    if (!startupReady) return;
+    const timer = setTimeout(() => {
+      const activeRequestIds = executor.getSnapshot().queue.map((q) => q.requestId);
+      void invoke("unified_session_reconcile_queue", { activeRequestIds }).catch(() => {});
+    }, 1500);
+    return () => clearTimeout(timer);
+  }, [startupReady, queueSnapshot, executor]);
+
   // 全局 ⌘K：window capture 阶段监听，优先于 xterm 内部按键处理；展开右侧「统一会话」面板并聚焦输入框，不弹模态窗。
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {

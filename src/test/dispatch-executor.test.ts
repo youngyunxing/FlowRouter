@@ -114,6 +114,7 @@ function setup(initialTasks: Task[], decideImpl: (n: number) => RouteDecision | 
   const createCalls: DispatchCreateTaskInput[] = [];
   const forkCalls: Array<{ id: string; name: string }> = [];
   const resumeResult = { ok: true };
+  const activities: Array<{ kind: string; requestId: string; replyText?: string | null }> = [];
   const sendBehavior: { onFirstInput?: () => void } = {};
   const clock = new ManualClock();
   let decideCount = 0;
@@ -168,10 +169,13 @@ function setup(initialTasks: Task[], decideImpl: (n: number) => RouteDecision | 
       feedbacks.push({ requestId, correction });
     }),
     notify: vi.fn(),
+    onDispatchActivity: (ev) => {
+      activities.push({ kind: ev.kind, requestId: ev.requestId, replyText: ev.replyText });
+    },
   };
 
   const executor = new DispatchExecutor(deps, clock);
-  return { executor, state, clock, deps, sentInputs, records, feedbacks, resumeCalls, createCalls, forkCalls, resumeResult, sendBehavior };
+  return { executor, state, clock, deps, sentInputs, records, feedbacks, resumeCalls, createCalls, forkCalls, resumeResult, sendBehavior, activities };
 }
 
 function setStatus(s: ReturnType<typeof setup>["state"], id: string, status: Task["status"], processAlive?: boolean) {
@@ -293,6 +297,11 @@ describe("DispatchExecutor", () => {
     s.executor.cancelQueued(q[0].id);
     expect(s.executor.getSnapshot().queue).toHaveLength(1);
     expect(s.executor.getSnapshot().queue[0].prompt).toBe("item-2");
+    // 取消排队必须同步发 close_reply_record 关闭后端 queued 记录，防 8s 轮询后卡片复活成孤儿排队
+    const closeEv = s.activities.filter((a) => a.kind === "close_reply_record" && a.requestId === q[0].requestId);
+    expect(closeEv).toHaveLength(1);
+    expect(closeEv[0].replyText).toContain("已手动取消");
+    expect(s.activities.filter((a) => a.kind === "close_reply_record" && a.requestId === q[1].requestId)).toHaveLength(0);
 
     setStatus(s.state, "t1", "idle");
     s.executor.onTasksChanged(s.state.tasks);
@@ -591,6 +600,82 @@ describe("DispatchExecutor", () => {
     expect(s4.createCalls).toHaveLength(1);
     expect(s4.createCalls[0]).toMatchObject({ projectId: "p1", prompt: "干净的新需求" });
     expect(ex4.getSnapshot().queue).toHaveLength(0);
+  });
+
+  test("22. 排队排空被权限确认拦截时绝不假置 delivered/waiting_reply：原位回队，权限解除后自动续发", async () => {
+    const s = setup(
+      [makeTask("t1", { status: "running" })],
+      (n) => makeDecision({ requestId: `req-block${n}`, cleanPrompt: `第${n}条排队事` }),
+    );
+    await s.executor.submitPrompt("第1条");
+    await s.executor.submitPrompt("第2条");
+    const q0 = s.executor.getSnapshot().queue;
+    expect(q0).toHaveLength(2);
+
+    // 排空第 1 条时，粘贴与回车之间竞态弹出权限确认（绝不代按回车）
+    setStatus(s.state, "t1", "idle");
+    s.sendBehavior.onFirstInput = () => setStatus(s.state, "t1", "input_required");
+    s.executor.onTasksChanged(s.state.tasks);
+    await s.clock.advance(400);
+    await settle();
+
+    // 只发了 paste，没有发 "\r"，第 1 条被原位放回队列（attempts=1），第 2 条仍在后面
+    expect(s.sentInputs.map((x) => x.data)).toEqual([`${PASTE_START}第1条排队事${PASTE_END}`]);
+    const q1 = s.executor.getSnapshot().queue;
+    expect(q1).toHaveLength(2);
+    expect(q1[0].requestId).toBe(q0[0].requestId);
+    expect(q1[0].attempts).toBe(1);
+    expect(s.executor.getSnapshot().queueNote).toContain("权限");
+    // 绝不发 delivered（后端会把记录置成 waiting_reply 永远等不到 Stop）
+    expect(s.activities.filter((a) => a.kind === "delivered" && a.requestId === q0[0].requestId)).toHaveLength(0);
+    expect(s.activities.filter((a) => a.kind === "close_reply_record" && a.requestId === q0[0].requestId)).toHaveLength(0);
+
+    // 用户处理完权限回到 idle：latch 到期自动续发第 1 条（粘贴 + 回车），再 FIFO 排空第 2 条
+    setStatus(s.state, "t1", "idle");
+    s.executor.onTasksChanged(s.state.tasks);
+    await s.clock.advance(6000);
+    setStatus(s.state, "t1", "idle");
+    s.executor.onTasksChanged(s.state.tasks);
+    await s.clock.advance(6000);
+
+    expect(s.sentInputs.map((x) => x.data)).toEqual([
+      `${PASTE_START}第1条排队事${PASTE_END}`,
+      `${PASTE_START}第1条排队事${PASTE_END}`,
+      "\r",
+      `${PASTE_START}第2条排队事${PASTE_END}`,
+      "\r",
+    ]);
+    expect(s.activities.filter((a) => a.kind === "delivered" && a.requestId === q0[0].requestId)).toHaveLength(1);
+    expect(s.activities.filter((a) => a.kind === "delivered" && a.requestId === q0[1].requestId)).toHaveLength(1);
+    expect(s.executor.getSnapshot().queue).toHaveLength(0);
+  });
+
+  test("23. 排队排空连续 3 次被权限/终端拒写拦截：停止重试并 close_reply_record 写明原因，绝不永久转圈或假 delivered", async () => {
+    const s = setup([makeTask("t1", { status: "running" })], () => makeDecision({ requestId: "req-hardblock", cleanPrompt: "一直受阻的追问" }));
+    await s.executor.submitPrompt("受阻需求");
+    const rid = s.executor.getSnapshot().queue[0].requestId;
+    expect(rid).toBeTruthy();
+
+    s.deps.sendInput = vi.fn(async (_taskId: string, data: string) => {
+      s.sentInputs.push({ taskId: _taskId, data });
+      if (data !== "\r") setStatus(s.state, "t1", "input_required");
+      return true;
+    });
+
+    for (let i = 0; i < 4; i++) {
+      setStatus(s.state, "t1", "idle");
+      s.executor.onTasksChanged(s.state.tasks);
+      await s.clock.advance(6000);
+    }
+
+    // 从未发 Enter（从未真正提交），队列清空，关单 1 次、delivered 0 次、failed 遥测已记录
+    expect(s.sentInputs.every((x) => x.data !== "\r")).toBe(true);
+    expect(s.executor.getSnapshot().queue).toHaveLength(0);
+    expect(s.activities.filter((a) => a.kind === "delivered" && a.requestId === rid)).toHaveLength(0);
+    const closeEv = s.activities.filter((a) => a.kind === "close_reply_record" && a.requestId === rid);
+    expect(closeEv).toHaveLength(1);
+    expect(closeEv[0].replyText).toContain("未自动送达");
+    expect(s.records.some((r) => r.requestId === rid && r.result === "failed")).toBe(true);
   });
 });
 

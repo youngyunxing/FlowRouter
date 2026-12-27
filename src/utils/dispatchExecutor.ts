@@ -48,6 +48,8 @@ export interface QueuedDispatchItem {
   channel?: string;
   /** 远程来源上下文：排队项直到真正下发到 PTY / resume 成功时才用其回报 status=sent 登记期望回复 */
   remote?: RemoteExecContext;
+  /** 排空写入被权限框/终端拒写拦截的累计次数（达到上限后明确关单告警，绝不无限转圈或静默丢弃） */
+  attempts?: number;
 }
 
 export type DispatcherBanner =
@@ -161,6 +163,7 @@ export interface DispatcherDeps {
 }
 
 const QUEUE_RESCUE_RETRY_MS = 5000;
+const QUEUE_DRAIN_MAX_ATTEMPTS = 3;
 const DISPATCH_QUEUE_STORAGE_KEY = "nezha:dispatch-queue";
 
 function loadPersistedQueue(): QueuedDispatchItem[] {
@@ -192,6 +195,7 @@ function loadPersistedQueue(): QueuedDispatchItem[] {
         projectId: q.projectId,
         queuedAt: q.queuedAt,
         label: typeof q.label === "string" ? q.label : "目标会话",
+        ...(typeof q.attempts === "number" && Number.isFinite(q.attempts) && q.attempts >= 0 ? { attempts: q.attempts } : {}),
         ...(typeof q.channel === "string" ? { channel: q.channel } : {}),
         ...(q.remote && typeof q.remote === "object"
           ? {
@@ -703,6 +707,16 @@ export class DispatchExecutor {
     if (next.length !== this.snap.queue.length) {
       for (const item of this.snap.queue) {
         if (item.id === itemId) {
+          // 必须同步关闭后端 records.json 里的 queued 记录，否则移出 snapshot.queue 后卡片会在下次轮询以孤儿 queued 复活
+          this.emitActivity({
+            kind: "close_reply_record",
+            requestId: item.requestId,
+            prompt: item.prompt,
+            taskId: item.taskId,
+            projectId: item.projectId,
+            taskLabel: item.label,
+            replyText: "已手动取消这条排队消息，未发送到会话。可点下方「回复继续处理」重新发送。",
+          });
           this.reportRemote(item.remote, { status: "immediate", kind: "cancelled", targetTaskId: item.taskId, projectId: item.projectId, message: `排队消息「${item.prompt.slice(0, 24)}」已被取消，未发送。` });
         }
       }
@@ -1373,27 +1387,64 @@ export class DispatchExecutor {
         await this.runOnTaskChain(tid, async () => {
           const current = this.deps.getTasks().find((t) => t.id === tid);
           if (!current || classifyTargetForContinue(current) !== "send") return;
-          const item = this.snap.queue.find((q) => q.taskId === tid);
-          if (!item) return;
+          const itemIdx = this.snap.queue.findIndex((q) => q.taskId === tid);
+          if (itemIdx < 0) return;
+          const item = this.snap.queue[itemIdx];
           this.patch({ queue: this.snap.queue.filter((q) => q.id !== item.id) });
           const startedAt = this.timing.now();
           const r = await this.deliverPasteNow(current, item.prompt, item.channel ?? "desktop");
-          this.emitActivity({ kind: "delivered", requestId: item.requestId, prompt: item.prompt, taskId: tid, projectId: item.projectId, taskLabel: item.label });
+
+          const armDrainLatch = () => {
+            this.latches.set(tid, this.timing.now());
+            const prevTimer = this.latchTimers.get(tid);
+            if (prevTimer !== undefined) this.timing.cancelScheduled(prevTimer);
+            const timer = this.timing.schedule(() => {
+              this.latchTimers.delete(tid);
+              this.latches.delete(tid);
+              this.onTasksChanged(this.deps.getTasks());
+            }, DRAIN_LATCH_TIMEOUT_MS);
+            this.latchTimers.set(tid, timer);
+          };
+
           if (r.result === "sent") {
+            this.emitActivity({ kind: "delivered", requestId: item.requestId, prompt: item.prompt, taskId: tid, projectId: item.projectId, taskLabel: item.label });
             this.reportRemote(item.remote, { status: "sent", targetTaskId: tid, projectId: item.projectId, message: "排队消息已发送到会话" });
-          } else {
-            this.reportRemote(item.remote, { status: "immediate", kind: "input_required", targetTaskId: tid, projectId: item.projectId, message: `排队消息排空时「${item.label}」弹出了权限/提问确认，本条未写入；请先回复「允许」或「拒绝」处理权限后重发。` });
+            armDrainLatch();
+            await this.safeRecord({ requestId: item.requestId, action: "continue_active", result: "sent", targetTaskId: tid, targetProjectId: item.projectId, durationMs: this.timing.now() - startedAt });
+            // 排队排空不自动跳屏（避免几分钟后用户看别的东西时被拽走），只温和提示。
+            if ((item.channel ?? "desktop") === "desktop") this.deps.notify(`排队消息已发送到「${item.label}」`, "success");
+            return;
           }
-          this.latches.set(tid, this.timing.now());
-          const timer = this.timing.schedule(() => {
-            this.latchTimers.delete(tid);
-            this.latches.delete(tid);
-            this.onTasksChanged(this.deps.getTasks());
-          }, DRAIN_LATCH_TIMEOUT_MS);
-          this.latchTimers.set(tid, timer);
-          await this.safeRecord({ requestId: item.requestId, action: "continue_active", result: r.result, targetTaskId: tid, targetProjectId: item.projectId, durationMs: this.timing.now() - startedAt });
-          // 排队排空不自动跳屏（避免几分钟后用户看别的东西时被拽走），只温和提示。
-          if ((item.channel ?? "desktop") === "desktop") this.deps.notify(`排队消息已发送到「${item.label}」`, r.result === "sent" ? "success" : "warning");
+
+          // 未真正提交到终端（竞态弹出 input_required 未按回车 / 终端拒写）：绝不发 delivered 假置 waiting_reply。
+          // 原位放回队列有限重试（若用户在粘贴期间已手动取消该条，则尊重取消不再放回）。
+          const attempts = (item.attempts ?? 0) + 1;
+          if (attempts < QUEUE_DRAIN_MAX_ATTEMPTS) {
+            const stillCancelled = this.snap.queue.some((q) => q.id === item.id || q.requestId === item.requestId);
+            if (stillCancelled) return;
+            const requeued = [...this.snap.queue];
+            requeued.splice(Math.min(itemIdx, requeued.length), 0, { ...item, attempts });
+            this.patch({
+              queue: requeued,
+              queueNote: "目标会话正等待权限/提问确认或终端未就绪，排队已暂停，处理后会自动继续。",
+            });
+            armDrainLatch();
+            return;
+          }
+
+          // 达到重试上限：明确关单写明原因并告警，绝不静默丢弃或永久转圈
+          this.emitActivity({
+            kind: "close_reply_record",
+            requestId: item.requestId,
+            prompt: item.prompt,
+            taskId: tid,
+            projectId: item.projectId,
+            taskLabel: item.label,
+            replyText: "未自动送达：多次尝试仍被权限/提问确认或终端状态拦截，已停止自动重试。请处理确认后点下方「回复继续处理」重发。",
+          });
+          this.reportRemote(item.remote, { status: "immediate", kind: "input_required", targetTaskId: tid, projectId: item.projectId, message: `排队消息「${item.label}」因目标会话权限/提问确认未解除或终端未写入未能送达，已停止自动重试；请先处理确认后重发。` });
+          await this.safeRecord({ requestId: item.requestId, action: "continue_active", result: "failed", targetTaskId: tid, targetProjectId: item.projectId, durationMs: this.timing.now() - startedAt, error: "排队写入未送达（目标权限确认未解除或终端拒写）" });
+          if ((item.channel ?? "desktop") === "desktop") this.deps.notify(`排队消息未能自动提交到「${item.label}」，请处理权限/提问确认后重发`, "warning");
         });
       } finally {
         this.draining.delete(tid);

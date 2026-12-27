@@ -19,6 +19,8 @@ const MAX_RECORDS: usize = 200;
 const MAX_USER_CHARS: usize = 600;
 const MAX_REPLY_CHARS: usize = 3000;
 const DUP_REPLY_WINDOW_MS: i64 = 120_000;
+/// 孤儿 `queued` 记录收口宽限期：保护 `followUpOnTask` 预写 `queued` 卡后到 `enqueueItem` 入队之间的在途窗口。
+const ORPHAN_QUEUED_GRACE_MS: i64 = 120_000;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -448,6 +450,42 @@ pub(crate) fn close_task_waiting_records(app: &AppHandle, task_id: &str, note: &
     }
 }
 
+/// 纯函数：把超过宽限期仍停留在 `queued`、但其 `requestId` 已不在前端当前派发队列（`active_request_ids`）中的孤儿记录
+/// 收口为 `completed` 并写明未自动送达原因（保留一键「回复继续处理」入口）。绝不触碰 `waiting_reply` / `collab` 或在队记录。
+pub(crate) fn close_orphan_queued_records_in(
+    list: &mut Vec<UnifiedSessionRecord>,
+    active_request_ids: &std::collections::HashSet<String>,
+    now: i64,
+) -> bool {
+    let mut changed = false;
+    for r in list.iter_mut() {
+        if r.status != "queued" {
+            continue;
+        }
+        if now.saturating_sub(r.created_at) < ORPHAN_QUEUED_GRACE_MS {
+            continue;
+        }
+        let in_queue = r
+            .request_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|rid| active_request_ids.contains(rid))
+            .unwrap_or(false);
+        if in_queue {
+            continue;
+        }
+        r.status = "completed".into();
+        r.reply_text = Some(
+            "这条排队消息未在当前派发队列中（旧版排队超时/取消或重启前未恢复遗留），未自动发送；可点下方「回复继续处理」重新发送。".into(),
+        );
+        r.finished_at = Some(now);
+        r.updated_at = now;
+        changed = true;
+    }
+    changed
+}
+
 /// 纯函数：剔除已退役来源（`terminal` 旧终端直聊、`unified_hub` 旧版驻留直连执行卡），
 /// 统一会话只保留当前统一入口派发/协同记录；返回是否剔除了条目。
 pub(crate) fn prune_retired_records(list: &mut Vec<UnifiedSessionRecord>) -> bool {
@@ -597,6 +635,33 @@ pub async fn unified_session_record_activity(app: AppHandle, activity: UnifiedAc
         notify_changed(&app);
     }
     Ok(())
+}
+
+#[tauri::command]
+pub async fn unified_session_reconcile_queue(app: AppHandle, active_request_ids: Vec<String>) -> Result<u32, String> {
+    let now = chrono::Local::now().timestamp_millis();
+    let ids: std::collections::HashSet<String> = active_request_ids
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let closed = tokio::task::spawn_blocking(move || {
+        let mut closed_count = 0u32;
+        mutate_records(|list| {
+            let before = list.iter().filter(|r| r.status == "completed").count();
+            let changed = close_orphan_queued_records_in(list, &ids, now);
+            let after = list.iter().filter(|r| r.status == "completed").count();
+            closed_count = after.saturating_sub(before) as u32;
+            changed
+        })?;
+        Ok::<u32, String>(closed_count)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    if closed > 0 {
+        notify_changed(&app);
+    }
+    Ok(closed)
 }
 
 /// 在 `Stop` 输出安静、状态落为 `awaiting_review` 后调用（后台线程执行，绝不阻塞 event_watcher）。
@@ -931,5 +996,34 @@ mod tests {
         assert!(prompt_texts_match("[from: ou_abc]\n修复   登录 bug", "修复 登录 bug"));
         assert!(!prompt_texts_match("修 A", "修 B"));
         assert!(!prompt_texts_match("", "修 B"));
+    }
+
+    #[test]
+    fn orphan_queued_records_close_with_reason_while_active_and_fresh_and_waiting_stay_untouched() {
+        let now = 10_000_000i64;
+        let mut list: Vec<UnifiedSessionRecord> = Vec::new();
+        // 1) 8.4h 前的孤儿 queued（不在当前队列）→ 收口
+        assert!(apply_activity_in(&mut list, &act("queued", "r-orphan", "t1", "参考 cc-connect 定时"), 1_000));
+        // 2) 8.4h 前但仍真实在当前队列中的 queued → 不动
+        assert!(apply_activity_in(&mut list, &act("queued", "r-in-queue", "t1", "仍在队列里"), 1_100));
+        // 3) 宽限期内的刚预写追问（不在当前队列快照里）→ 不动
+        assert!(apply_activity_in(&mut list, &act("queued", "r-fresh", "t1", "刚点发送的追问"), now - 5_000));
+        // 4) waiting_reply 记录 → 绝不由本函数关闭
+        assert!(apply_activity_in(&mut list, &act("waiting_reply", "r-waiting", "t1", "正在等回复"), 1_200));
+
+        let active: std::collections::HashSet<String> = ["r-in-queue".to_string()].into_iter().collect();
+        assert!(close_orphan_queued_records_in(&mut list, &active, now));
+
+        let orphan = by_rid(&list, "r-orphan");
+        assert_eq!(orphan.status, "completed");
+        assert_eq!(orphan.finished_at, Some(now));
+        assert!(orphan.reply_text.as_deref().unwrap().contains("回复继续处理"), "给出可重发指引");
+
+        assert_eq!(by_rid(&list, "r-in-queue").status, "queued", "仍在队列中的记录不受影响");
+        assert_eq!(by_rid(&list, "r-fresh").status, "queued", "宽限期内预写卡不误关");
+        assert_eq!(by_rid(&list, "r-waiting").status, "waiting_reply", "等待回复卡不受影响");
+
+        // 幂等：再次对账返回 false
+        assert!(!close_orphan_queued_records_in(&mut list, &active, now + 1));
     }
 }
