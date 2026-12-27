@@ -901,9 +901,10 @@ fn is_allowed_session_search_path(canonical: &Path) -> bool {
         crate::session_archive::archive_dir_path(),
     ];
     global_roots.into_iter().flatten().any(|root| {
-        root.canonicalize()
-            .map(|root| canonical.starts_with(root))
-            .unwrap_or(false)
+        // 根目录存在时用 canonicalize 解析软链后比较；不存在时（如全新 CI runner 上还没有
+        // ~/.claude/projects）退回字面路径比较——真实文件 canonicalize 都过不了，不会放宽安全边界。
+        let root = root.canonicalize().unwrap_or(root);
+        canonical.starts_with(root)
     })
 }
 
