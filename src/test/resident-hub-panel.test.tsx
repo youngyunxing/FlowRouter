@@ -21,6 +21,7 @@ function makeDispatcher(phase: "idle" | "routing" = "idle") {
       phase,
       queue: [],
       queueNote: null,
+      pendingPrompts: [],
       decision: null,
       lastMessage: null,
       lastTone: null,
@@ -86,18 +87,41 @@ describe("统一入口驻留总控主会话面板", () => {
     expect(invokeMock.mock.calls.some(([c]) => c === "unified_hub_session_turn")).toBe(false);
   });
 
-  test("驻留总控判断中：显示「正在理解需求并匹配会话」且按钮进入主会话判断中", async () => {
-    render(
-      <UnifiedSessionPanel
-        dispatcher={makeDispatcher("routing")}
-        tasks={[]}
-        projects={projects}
-        onOpenTarget={vi.fn()}
-      />,
-    );
+  test("驻留总控判断中：显示「正在理解需求并匹配会话」，输入框不被锁死仍可继续发送", async () => {
+    const base = makeDispatcher("routing");
+    const submitSpy = base.submit as ReturnType<typeof vi.fn>;
+    function Harness() {
+      const [draft, setDraft] = useState("");
+      const dispatcher = { ...base, draft, setDraft } as unknown as ReturnType<typeof useDispatcher>;
+      return (
+        <UnifiedSessionPanel dispatcher={dispatcher} tasks={[]} projects={projects} onOpenTarget={vi.fn()} />
+      );
+    }
+    render(<Harness />);
     await screen.findByText("驻留总控主会话正在理解需求并匹配会话…");
-    expect(screen.getByTestId("us-send-btn").textContent).toContain("主会话判断中…");
-    expect((screen.getByTestId("us-send-btn") as HTMLButtonElement).disabled).toBe(true);
+    const ta = screen.getByLabelText("统一会话需求输入") as HTMLTextAreaElement;
+    fireEvent.change(ta, { target: { value: "另一件无关的事" } });
+    const btn = screen.getByTestId("us-send-btn") as HTMLButtonElement;
+    expect(btn.disabled).toBe(false);
+    expect(btn.textContent).toContain("发送");
+    fireEvent.click(btn);
+    await waitFor(() => expect(submitSpy).toHaveBeenCalledTimes(1));
+  });
+
+  test("多条待判断需求在时间线显示判断/排队状态", async () => {
+    const base = makeDispatcher("routing");
+    (base.snapshot as unknown as Record<string, unknown>).pendingPrompts = [
+      { id: "pr-1", requestId: "req-a", prompt: "第一条需求", status: "routing", createdAt: 100 },
+      { id: "pr-2", requestId: "req-b", prompt: "第二条无关需求", status: "queued", createdAt: 200 },
+    ];
+    render(
+      <UnifiedSessionPanel dispatcher={base} tasks={[]} projects={projects} onOpenTarget={vi.fn()} />,
+    );
+    await screen.findByText("第一条需求");
+    expect(screen.getByText("第二条无关需求")).toBeTruthy();
+    expect(screen.getByText("驻留总控判断中…")).toBeTruthy();
+    expect(screen.getByText("等待判断")).toBeTruthy();
+    expect(screen.getByText(/另有 1 条需求排队等待判断/)).toBeTruthy();
   });
 
   test("远程消息正在由驻留总控排队判断时显示排队提示", async () => {

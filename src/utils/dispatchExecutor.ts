@@ -55,6 +55,14 @@ export type DispatcherBanner =
   | { kind: "jumped"; requestId: string; projectId: string; taskId: string; title: string; prevView: ViewSnapshot }
   | { kind: "goTo"; requestId: string; projectId: string; taskId: string; title: string; note?: string };
 
+export interface PendingPromptItem {
+  id: string;
+  requestId: string;
+  prompt: string;
+  status: "queued" | "routing" | "needs_confirm";
+  createdAt: number;
+}
+
 export interface DispatchSnapshot {
   phase: "idle" | "routing" | "confirm" | "executing" | "done" | "error";
   decision: RouteDecision | null;
@@ -63,6 +71,8 @@ export interface DispatchSnapshot {
   lastTone: "info" | "success" | "warning" | "error";
   queue: QueuedDispatchItem[];
   queueNote: string | null;
+  /** 已提交、尚未完成路由判断（或等待用户确认）的输入：后台按 FIFO 逐条判断，但输入不再被阻塞 */
+  pendingPrompts: PendingPromptItem[];
   banner: DispatcherBanner | null;
   executionCount: number;
 }
@@ -174,12 +184,30 @@ export class DispatchExecutor {
     lastTone: "info",
     queue: [],
     queueNote: null,
+    pendingPrompts: [],
     banner: null,
     executionCount: 0,
   };
   private listeners = new Set<() => void>();
-  private submitSeq = 0;
   private itemSeq = 0;
+  private promptSeq = 0;
+  private promptByRequestId = new Map<string, string>();
+  private routeQueue: Array<{
+    item: PendingPromptItem;
+    projectIdHint?: string;
+    channel: string;
+    startEpoch: number;
+    prevView: ViewSnapshot;
+    rawPrompt: string;
+    resolve: () => void;
+  }> = [];
+  private routeProcessing = false;
+  private confirmQueue: Array<{
+    decision: RouteDecision;
+    prompt: string;
+    lastMessage?: string;
+    lastTone?: DispatchSnapshot["lastTone"];
+  }> = [];
   /** requestId → 用户点击「回复继续处理」时被回复的那张时间线记录 id（供卡片展示「↩ 回复：…」引用脉络） */
   private replyToByRequestId = new Map<string, string>();
   private taskChains = new Map<string, Promise<unknown>>();
@@ -231,7 +259,54 @@ export class DispatchExecutor {
   }
 
   dismissConfirm() {
-    this.patch({ phase: "idle", decision: null });
+    const cur = this.snap.decision;
+    if (cur) {
+      this.removeConfirm(cur.requestId);
+      this.removePendingPrompt(cur.requestId);
+      this.promptByRequestId.delete(cur.requestId);
+    }
+    if (!this.showNextConfirm()) this.patch({ phase: "idle", decision: null });
+  }
+
+  private removeConfirm(requestId: string) {
+    const idx = this.confirmQueue.findIndex((c) => c.decision.requestId === requestId);
+    if (idx >= 0) this.confirmQueue.splice(idx, 1);
+  }
+
+  private showNextConfirm(): boolean {
+    const head = this.confirmQueue[0];
+    if (!head) return false;
+    this.patch({
+      phase: "confirm",
+      decision: head.decision,
+      lastSubmittedPrompt: head.prompt,
+      lastMessage: head.lastMessage ?? "",
+      lastTone: head.lastTone ?? "info",
+    });
+    return true;
+  }
+
+  private enqueueConfirm(
+    decision: RouteDecision,
+    prompt: string,
+    lastMessage?: string,
+    lastTone?: DispatchSnapshot["lastTone"],
+  ) {
+    if (this.confirmQueue.some((c) => c.decision.requestId === decision.requestId)) return;
+    const wasEmpty = this.confirmQueue.length === 0;
+    this.confirmQueue.push({ decision, prompt, lastMessage, lastTone });
+    if (wasEmpty) this.showNextConfirm();
+  }
+
+  private updatePendingPrompt(requestId: string, patch: Partial<PendingPromptItem>) {
+    if (!this.snap.pendingPrompts.some((p) => p.requestId === requestId)) return;
+    const next = this.snap.pendingPrompts.map((p) => (p.requestId === requestId ? { ...p, ...patch } : p));
+    this.patch({ pendingPrompts: next });
+  }
+
+  private removePendingPrompt(requestId: string) {
+    if (!this.snap.pendingPrompts.some((p) => p.requestId === requestId)) return;
+    this.patch({ pendingPrompts: this.snap.pendingPrompts.filter((p) => p.requestId !== requestId) });
   }
 
   private async safeRecord(input: RecordExecutionInput) {
@@ -266,24 +341,109 @@ export class DispatchExecutor {
       this.patch({ phase: "confirm", decision: null, lastSubmittedPrompt: "", lastMessage: "请先输入你的需求", lastTone: "warning" });
       return;
     }
-    if (this.snap.phase === "routing") return;
-    const seq = ++this.submitSeq;
     const requestId = uid();
+    const item: PendingPromptItem = {
+      id: `pr-${this.timing.now()}-${++this.promptSeq}`,
+      requestId,
+      prompt,
+      status: "queued",
+      createdAt: this.timing.now(),
+    };
     const startEpoch = this.deps.getUserNavEpoch();
     const prevView = this.deps.getCurrentView();
-    this.patch({ phase: "routing", decision: null, lastSubmittedPrompt: rawPrompt, lastMessage: "", lastTone: "info" });
+    this.promptByRequestId.set(requestId, rawPrompt);
+    this.patch({
+      pendingPrompts: [...this.snap.pendingPrompts, item],
+      ...(this.snap.phase === "confirm"
+        ? {}
+        : { phase: "routing" as const, decision: null, lastSubmittedPrompt: rawPrompt, lastMessage: "", lastTone: "info" as const }),
+    });
+    const done = new Promise<void>((resolve) => {
+      this.routeQueue.push({ item, projectIdHint: projectIdHint ?? undefined, channel, startEpoch, prevView, rawPrompt, resolve });
+    });
+    void this.drainRouteQueue();
+    await done;
+  }
+
+  /**
+   * 路由队列：驻留总控是单会话连续记忆，判断本身按 FIFO 串行（与后端锁一致，避免乱序）；
+   * 但每条需求判断完成后立即异步派发（runRoute 不阻塞下一条判断），不同目标会话/项目/协同可并行执行，
+   * 同一目标会话仍由 runOnTaskChain + 按 taskId 队列保证顺序与不交错写 PTY。
+   */
+  private async drainRouteQueue(): Promise<void> {
+    if (this.routeProcessing) return;
+    this.routeProcessing = true;
     try {
-      const d = await this.deps.decide({ requestId, prompt, projectIdHint: projectIdHint ?? undefined });
-      if (seq !== this.submitSeq || this.disposed) return;
-      if (!d.autoExecute) {
-        this.patch({ phase: "confirm", decision: d });
-        return;
+      while (this.routeQueue.length > 0) {
+        const job = this.routeQueue.shift()!;
+        if (this.disposed) {
+          job.resolve();
+          continue;
+        }
+        this.updatePendingPrompt(job.item.requestId, { status: "routing" });
+        if (job.channel === "desktop" && this.snap.phase !== "confirm") {
+          this.patch({ phase: "routing", decision: null, lastSubmittedPrompt: job.rawPrompt, lastMessage: "", lastTone: "info" });
+        }
+        let d: RouteDecision;
+        try {
+          d = await this.deps.decide({
+            requestId: job.item.requestId,
+            prompt: job.item.prompt,
+            projectIdHint: job.projectIdHint,
+          });
+        } catch (err) {
+          if (this.disposed) {
+            job.resolve();
+            continue;
+          }
+          this.removePendingPrompt(job.item.requestId);
+          this.patch({
+            phase: "error",
+            lastMessage: err instanceof Error ? err.message : String(err),
+            lastTone: "error",
+          });
+          job.resolve();
+          continue;
+        }
+        if (this.disposed) {
+          job.resolve();
+          continue;
+        }
+        if (!d.autoExecute) {
+          this.updatePendingPrompt(job.item.requestId, { status: "needs_confirm" });
+          this.enqueueConfirm(d, job.rawPrompt);
+          job.resolve();
+          continue;
+        }
+        if (job.channel === "desktop" && this.snap.phase !== "confirm") {
+          this.patch({ phase: "executing", decision: d });
+        }
+        const ctx: RouteCtx = {
+          startEpoch: job.startEpoch,
+          prevView: job.prevView,
+          userConfirmed: false,
+          channel: job.channel,
+        };
+        // 异步派发：执行/新建/唤醒/排队不阻塞后续需求的路由判断
+        void this.runRoute(d, job.item.prompt, ctx)
+          .catch((err) => {
+            if (!this.disposed) {
+              this.patch({
+                phase: "error",
+                lastMessage: err instanceof Error ? err.message : String(err),
+                lastTone: "error",
+              });
+            }
+          })
+          .finally(() => {
+            this.removePendingPrompt(job.item.requestId);
+            this.promptByRequestId.delete(job.item.requestId);
+            job.resolve();
+          });
       }
-      this.patch({ phase: "executing", decision: d });
-      await this.runRoute(d, prompt, { startEpoch, prevView, userConfirmed: false, channel });
-    } catch (err) {
-      if (seq !== this.submitSeq || this.disposed) return;
-      this.patch({ phase: "error", lastMessage: err instanceof Error ? err.message : String(err), lastTone: "error" });
+    } finally {
+      this.routeProcessing = false;
+      if (this.routeQueue.length > 0 && !this.disposed) void this.drainRouteQueue();
     }
   }
 
@@ -421,8 +581,16 @@ export class DispatchExecutor {
       userConfirmed: true,
       channel: "desktop",
     };
+    const promptForRun = this.promptByRequestId.get(base.requestId) ?? this.snap.lastSubmittedPrompt;
+    this.removeConfirm(base.requestId);
+    this.updatePendingPrompt(base.requestId, { status: "routing" });
     this.patch({ phase: "executing", decision: d });
-    await this.runRoute(d, this.snap.lastSubmittedPrompt, ctx);
+    await this.runRoute(d, promptForRun, ctx);
+    this.removePendingPrompt(base.requestId);
+    this.promptByRequestId.delete(base.requestId);
+    if (!this.showNextConfirm() && this.snap.phase === "confirm") {
+      this.patch({ phase: "idle", decision: null });
+    }
   }
 
   jumpToTaskOnly(projectId: string, taskId: string) {
@@ -444,7 +612,12 @@ export class DispatchExecutor {
       }
     }
     if (correction !== "revert_jump") {
-      this.patch({ phase: "idle", decision: null });
+      if (reqId) {
+        this.removeConfirm(reqId);
+        this.removePendingPrompt(reqId);
+        this.promptByRequestId.delete(reqId);
+      }
+      if (!this.showNextConfirm()) this.patch({ phase: "idle", decision: null });
     }
   }
 
@@ -486,6 +659,19 @@ export class DispatchExecutor {
   private patchChannel(ctx: { channel: string; quiet?: boolean }, value: Partial<DispatchSnapshot>) {
     if (ctx.channel !== "desktop") return;
     if (ctx.quiet && (value.phase === "confirm" || value.phase === "done")) return;
+    if (value.phase === "confirm" && value.decision) {
+      const prompt =
+        this.promptByRequestId.get(value.decision.requestId) ??
+        this.snap.lastSubmittedPrompt;
+      this.enqueueConfirm(value.decision, prompt, value.lastMessage, value.lastTone);
+      return;
+    }
+    // 有确认卡待处理时，不让其他并发路由的收尾把确认卡/确认态冲掉
+    if (this.confirmQueue.length > 0) {
+      const { phase: _phase, decision: _decision, ...rest } = value;
+      if (Object.keys(rest).length > 0) this.patch(rest);
+      return;
+    }
     this.patch(value);
   }
 

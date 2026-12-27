@@ -473,6 +473,62 @@ describe("DispatchExecutor", () => {
     expect(s.createCalls).toHaveLength(0);
     expect(s.executor.getSnapshot().decision?.blockReason).toBe("project_unresolved");
   });
+
+  test("19. 两条无关需求：第一条派发慢不阻塞第二条判断与派发（不同会话并行，不互相等待）", async () => {
+    const s = setup([makeTask("t1"), makeTask("t2")], () => makeDecision());
+    (s.deps.decide as ReturnType<typeof vi.fn>).mockImplementation(async (req: { prompt: string; requestId: string }) =>
+      req.prompt === "一"
+        ? makeDecision({ requestId: req.requestId, taskId: "t1", cleanPrompt: "一" })
+        : makeDecision({ requestId: req.requestId, taskId: "t2", cleanPrompt: "二" }),
+    );
+    let releaseT1!: () => void;
+    const t1Gate = new Promise<void>((resolve) => (releaseT1 = resolve));
+    const sent: Array<{ taskId: string; data: string }> = [];
+    s.deps.sendInput = vi.fn(async (taskId: string, data: string) => {
+      sent.push({ taskId, data });
+      if (taskId === "t1" && data.startsWith(PASTE_START)) await t1Gate;
+      return true;
+    });
+
+    // 连续提交两条无关需求（不等待第一条完成）
+    const p1 = s.executor.submitPrompt("一", "p1", "desktop");
+    const p2 = s.executor.submitPrompt("二", "p1", "desktop");
+    await settle();
+
+    // 第一条的执行还卡在慢速写入，但第二条已经被判断并派发到另一个会话
+    expect((s.deps.decide as ReturnType<typeof vi.fn>).mock.calls).toHaveLength(2);
+    expect(sent.some((x) => x.taskId === "t2" && x.data.startsWith(PASTE_START))).toBe(true);
+    expect(s.executor.getSnapshot().pendingPrompts.some((p) => p.requestId && p.prompt === "一")).toBe(true);
+
+    releaseT1();
+    await s.clock.advance(300);
+    await Promise.all([p1, p2]);
+    expect(sent.some((x) => x.taskId === "t1" && x.data === "\r")).toBe(true);
+    expect(sent.some((x) => x.taskId === "t2" && x.data === "\r")).toBe(true);
+    expect(s.executor.getSnapshot().pendingPrompts).toHaveLength(0);
+  });
+
+  test("20. 待确认（clarify）不阻塞后续无关需求判断与派发；关闭确认后清掉对应待判断项", async () => {
+    const s = setup([makeTask("t2")], () => makeDecision());
+    (s.deps.decide as ReturnType<typeof vi.fn>).mockImplementation(async (req: { prompt: string; requestId: string }) =>
+      req.prompt === "模糊需求"
+        ? makeDecision({ requestId: req.requestId, action: "clarify", autoExecute: false, taskId: undefined, cleanPrompt: "模糊需求" })
+        : makeDecision({ requestId: req.requestId, taskId: "t2", cleanPrompt: "明确需求" }),
+    );
+    const p1 = s.executor.submitPrompt("模糊需求");
+    const p2 = s.executor.submitPrompt("明确需求");
+    await s.clock.advance(300);
+    await Promise.all([p1, p2]);
+
+    expect(s.sentInputs.some((x) => x.taskId === "t2" && x.data.startsWith(PASTE_START))).toBe(true);
+    expect(s.executor.getSnapshot().phase).toBe("confirm");
+    expect(s.executor.getSnapshot().pendingPrompts).toHaveLength(1);
+    expect(s.executor.getSnapshot().pendingPrompts[0]).toMatchObject({ prompt: "模糊需求", status: "needs_confirm" });
+
+    s.executor.dismissConfirm();
+    expect(s.executor.getSnapshot().pendingPrompts).toHaveLength(0);
+    expect(s.executor.getSnapshot().phase).toBe("idle");
+  });
 });
 
 describe("idle auto-sleep queue resume", () => {

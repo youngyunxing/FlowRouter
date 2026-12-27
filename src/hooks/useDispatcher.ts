@@ -198,7 +198,7 @@ export function useDispatcher(args: UseDispatcherArgs): UseDispatcherResult {
   const submit = useCallback(
     async (text?: string) => {
       const content = (text ?? draft).trim();
-      if (!content || executor.getSnapshot().phase === "routing") return;
+      if (!content) return;
 
       const hint = argsRef.current.activeProjectId;
       setDraft("");

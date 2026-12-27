@@ -192,6 +192,7 @@ export function UnifiedSessionPanel({
     };
   }, [loadRecords, loadHubState]);
 
+  const pendingPrompts = useMemo(() => snapshot.pendingPrompts ?? [], [snapshot.pendingPrompts]);
   const rows = useMemo<TimelineRow[]>(() => {
     const byReq = new Map<string, UnifiedSessionRecord>();
     for (const r of records) {
@@ -202,6 +203,19 @@ export function UnifiedSessionPanel({
     const byRecordId = new Map<string, UnifiedSessionRecord>(records.map((r) => [r.id, r]));
     const queueReqIds = new Set(snapshot.queue.map((q) => q.requestId));
     const out: TimelineRow[] = [];
+
+    // 已提交尚未完成判断的需求：立即可见（不阻塞继续输入），按 FIFO 等驻留总控逐条判断
+    for (const p of pendingPrompts) {
+      if (byReq.has(p.requestId) || queueReqIds.has(p.requestId)) continue;
+      out.push({
+        key: `p:${p.id}`,
+        queueSeq: -1,
+        title: "驻留总控 · 需求判断",
+        userText: p.prompt,
+        status: p.status === "routing" ? "routing_route" : p.status === "needs_confirm" ? "needs_confirm" : "pending_route",
+        createdAt: p.createdAt,
+      });
+    }
 
     for (const q of snapshot.queue) {
       const rec = byReq.get(q.requestId);
@@ -270,7 +284,7 @@ export function UnifiedSessionPanel({
     // 正序（旧的在上、最新在底部输入框上方）；同毫秒的排队项按 FIFO 序号保持先排在前
     out.sort((a, b) => a.createdAt - b.createdAt || a.queueSeq - b.queueSeq || a.key.localeCompare(b.key));
     return out;
-  }, [records, snapshot.queue, tasks, projects, collabRuns]);
+  }, [records, snapshot.queue, pendingPrompts, tasks, projects, collabRuns]);
 
   const tailRow = rows.length > 0 ? rows[rows.length - 1] : undefined;
   const tailSig = tailRow
@@ -286,7 +300,8 @@ export function UnifiedSessionPanel({
   }, [tailSig]);
 
   const busy = snapshot.phase === "routing" || snapshot.phase === "executing";
-  const routing = snapshot.phase === "routing";
+  const routing = snapshot.phase === "routing" || pendingPrompts.some((p) => p.status === "routing");
+  const pendingRouteCount = pendingPrompts.filter((p) => p.status !== "needs_confirm").length;
   const showConfirmPanel = snapshot.phase === "confirm";
 
   const handleSend = () => {
@@ -328,9 +343,8 @@ export function UnifiedSessionPanel({
       return;
     }
 
-    if (routing) return;
     stickToBottomRef.current = true;
-    // 全部交给驻留总控主会话判断路由（实际工作由 DispatchExecutor 派给任务会话/协同）
+    // 全部交给驻留总控主会话判断路由（实际工作由 DispatchExecutor 派给任务会话/协同）；不阻塞继续发送
     void submit();
   };
 
@@ -376,34 +390,43 @@ export function UnifiedSessionPanel({
             const liveTask = row.taskId ? tasks.find((t) => t.id === row.taskId) : undefined;
             const isQueued = row.status === "queued";
             const isWaiting = row.status === "waiting_reply";
+            const isPendingRoute = row.status === "pending_route" || row.status === "routing_route" || row.status === "needs_confirm";
             const badge = row.isCollabReply
               ? row.status === "waiting_reply"
                 ? "协同回复中…"
                 : "协同总控回复"
-              : isQueued
-                ? row.queuePos
-                  ? `排队第 ${row.queuePos} 位`
-                  : "排队待发"
-                : isWaiting
-                  ? liveTask?.status === "input_required"
-                    ? "等权限/提问确认"
-                    : "正在回复…"
-                  : row.status === "completed"
-                    ? "已完成"
-                    : row.status === "collab"
-                      ? row.collabStageText ?? "多模型协同"
-                      : "已派发";
+              : row.status === "routing_route"
+                ? "驻留总控判断中…"
+                : row.status === "pending_route"
+                  ? "等待判断"
+                  : row.status === "needs_confirm"
+                    ? "待确认"
+                    : isQueued
+                      ? row.queuePos
+                        ? `排队第 ${row.queuePos} 位`
+                        : "排队待发"
+                      : isWaiting
+                        ? liveTask?.status === "input_required"
+                          ? "等权限/提问确认"
+                          : "正在回复…"
+                        : row.status === "completed"
+                          ? "已完成"
+                          : row.status === "collab"
+                            ? row.collabStageText ?? "多模型协同"
+                            : "已派发";
             const tone = row.isCollabReply
               ? "info"
-              : isQueued
-                ? "warn"
-                : isWaiting
-                  ? "info"
-                  : row.status === "completed" || row.collabStageOk
-                    ? "ok"
-                    : row.collabStageText
-                      ? "info"
-                      : "muted";
+              : row.status === "routing_route"
+                ? "info"
+                : row.status === "pending_route" || row.status === "needs_confirm" || isQueued
+                  ? "warn"
+                  : isWaiting
+                    ? "info"
+                    : row.status === "completed" || row.collabStageOk
+                      ? "ok"
+                      : row.collabStageText
+                        ? "info"
+                        : "muted";
             const needExpand = Boolean(row.replyText && row.replyText.length > 420);
             const shownReply = row.replyText && !expanded[row.key] ? row.replyText.slice(0, 420) : row.replyText;
             const testKey = row.key.replace(":", "-");
@@ -419,6 +442,7 @@ export function UnifiedSessionPanel({
                 onClick={(e) => {
                   // 用户在卡片里拖选了文字时不触发跳转（拖选松手也会派发 click）
                   if (selectionIntersectsElement(e.currentTarget)) return;
+                  if (isPendingRoute) return;
                   onOpenTarget({
                     projectId: row.projectId,
                     taskId: row.taskId,
@@ -509,11 +533,17 @@ export function UnifiedSessionPanel({
                   </div>
                 ) : (
                   <div className="us-reply-pending">
-                    {isQueued
-                      ? `正在排队：等前面的会话回复完自动按顺序发送（当前排第 ${row.queuePos ?? 1} 位）`
-                      : liveTask?.status === "input_required"
-                        ? "会话正等待权限或提问确认，处理完后继续回复（点这条可去处理）"
-                        : "正在等待该会话回复，回复完成后自动回填到这里…"}
+                    {isPendingRoute
+                      ? row.status === "routing_route"
+                        ? "驻留总控正在判断这条需求交给哪个会话…"
+                        : row.status === "needs_confirm"
+                          ? "需要你确认目标会话（可在下方确认卡片选择）"
+                          : "已收到，等待驻留总控按顺序判断（前面的判断很快完成，不影响其他会话并行执行）…"
+                      : isQueued
+                        ? `正在排队：等前面的会话回复完自动按顺序发送（当前排第 ${row.queuePos ?? 1} 位）`
+                        : liveTask?.status === "input_required"
+                          ? "会话正等待权限或提问确认，处理完后继续回复（点这条可去处理）"
+                          : "正在等待该会话回复，回复完成后自动回填到这里…"}
                   </div>
                 )}
 
@@ -580,6 +610,11 @@ export function UnifiedSessionPanel({
           <div className="us-note" data-tone="info" data-testid="dispatcher-routing-indicator">
             <Loader2 size={12} className="us-spin" />
             <span>驻留总控主会话正在理解需求并匹配会话…</span>
+          </div>
+        )}
+        {pendingRouteCount > 1 && (
+          <div className="us-note" data-tone="info" data-testid="us-route-queue-note">
+            <span>另有 {pendingRouteCount - 1} 条需求排队等待判断（可继续发送；不同会话/协同会并行执行）</span>
           </div>
         )}
         {snapshot.queueNote && (
@@ -682,11 +717,11 @@ export function UnifiedSessionPanel({
               type="button"
               className="us-send-btn"
               data-testid="us-send-btn"
-              disabled={!draft.trim() || (!replyTarget && routing)}
+              disabled={!draft.trim()}
               onClick={handleSend}
             >
-              {!replyTarget && routing ? <Loader2 size={12} className="us-spin" /> : <Send size={12} />}
-              {replyTarget ? "发送" : routing ? "主会话判断中…" : "发送"}
+              <Send size={12} />
+              {replyTarget ? "发送" : "发送"}
             </button>
           </div>
         </div>
