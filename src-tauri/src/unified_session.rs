@@ -598,8 +598,87 @@ fn mutate_records<F: FnOnce(&mut Vec<UnifiedSessionRecord>) -> bool>(f: F) -> Re
     Ok(changed)
 }
 
-fn notify_changed(app: &AppHandle) {
+pub(crate) fn notify_changed(app: &AppHandle) {
     let _ = app.emit("unified-session:changed", ());
+}
+
+/// 纯函数：协同进入终态（`done`/`paused`/`failed`/`cancelled`）时，把统一会话对应 `collab` 卡的
+/// `reply_text` 从「已自动进入多模型协同…」更新为最终审查/合并结论，并持久绑定 `collab_run_id`。
+/// 匹配优先级与前端 `matchCollabRunForUnifiedRecord` 一致：先按 `collab_run_id` / `request_id` 精确匹配，
+/// 未命中再按同项目 `created_at` 与 `started_at` 最近（≤60s）匹配，兼容早期未写 `collab_run_id` 的旧卡。
+pub(crate) fn sync_collab_terminal_card_in(
+    list: &mut Vec<UnifiedSessionRecord>,
+    run_id: &str,
+    project_id: &str,
+    started_at: i64,
+    stage: &str,
+    status_note: &str,
+    now: i64,
+) -> bool {
+    let label = match stage {
+        "done" => "已完成",
+        "paused" => "已暂停",
+        "failed" => "失败",
+        "cancelled" => "已取消",
+        _ => return false,
+    };
+    let rid = run_id.trim();
+    if rid.is_empty() {
+        return false;
+    }
+    let note_clean = clean_reply_text(status_note);
+    let body = if note_clean.is_empty() {
+        "详细进度与审查结论请点开协同总控视图查看。".to_string()
+    } else {
+        note_clean
+    };
+    let next_reply = truncate_chars(&format!("协同{label}：{body}"), MAX_REPLY_CHARS).0;
+
+    let exact_idx = list.iter().position(|r| {
+        r.status == "collab"
+            && (r.collab_run_id.as_deref() == Some(rid) || r.request_id.as_deref() == Some(rid))
+    });
+    let target_idx = exact_idx.or_else(|| {
+        list.iter()
+            .enumerate()
+            .filter(|(_, r)| {
+                r.status == "collab"
+                    && (project_id.is_empty()
+                        || r.project_id.as_deref().map(|s| s.is_empty() || s == project_id).unwrap_or(true))
+                    && (r.created_at - started_at).abs() <= 60_000
+            })
+            .min_by_key(|(_, r)| (r.created_at - started_at).abs())
+            .map(|(i, _)| i)
+    });
+
+    let Some(idx) = target_idx else { return false; };
+    let r = &mut list[idx];
+    let reply_changed = r.reply_text.as_deref() != Some(next_reply.as_str());
+    let bind_changed = r.collab_run_id.as_deref() != Some(rid);
+    if !reply_changed && !bind_changed {
+        return false;
+    }
+    r.reply_text = Some(next_reply);
+    r.collab_run_id = Some(rid.to_string());
+    r.updated_at = now;
+    true
+}
+
+/// 同步包装：供 `collab_save_run` 后台落盘时调用；返回是否有卡片变更（调用方据此广播刷新事件）。
+pub(crate) fn sync_collab_terminal_card_sync(
+    run_id: &str,
+    project_id: &str,
+    started_at: i64,
+    stage: &str,
+    status_note: &str,
+) -> Result<bool, String> {
+    if !matches!(stage, "done" | "paused" | "failed" | "cancelled") {
+        return Ok(false);
+    }
+    let now = chrono::Local::now().timestamp_millis();
+    mutate_records(|list| {
+        sync_collab_terminal_card_in(list, run_id, project_id, started_at, stage, status_note, now)
+    })
 }
 
 #[tauri::command]
@@ -1025,5 +1104,64 @@ mod tests {
 
         // 幂等：再次对账返回 false
         assert!(!close_orphan_queued_records_in(&mut list, &active, now + 1));
+    }
+
+    #[test]
+    fn collab_terminal_card_backfills_reply_and_binds_run_id_idempotently() {
+        let mut list = vec![
+            // 模拟实机旧卡：request_id 是早期 requestId 而非 runId，collab_run_id 为空，created_at 与 started_at 差 11ms
+            UnifiedSessionRecord {
+                id: "us_c1".into(),
+                request_id: Some("cb0c9dd4-022b".into()),
+                task_id: None,
+                project_id: Some("p1".into()),
+                task_title: "多模型协同".into(),
+                user_text: "做个小市值复盘链路".into(),
+                reply_text: Some("已自动进入多模型协同（Planner → Executor → 交叉 Reviewer）…".into()),
+                session_id: None,
+                session_path: None,
+                status: "collab".into(),
+                source: "unified".into(),
+                created_at: 1_000_000,
+                updated_at: 1_000_000,
+                finished_at: Some(1_000_000),
+                collab_run_id: None,
+                reply_to_record_id: None,
+            },
+            // 无关的其他项目 collab 卡不被误改
+            UnifiedSessionRecord {
+                id: "us_other".into(),
+                request_id: Some("other".into()),
+                task_id: None,
+                project_id: Some("p2".into()),
+                task_title: "多模型协同".into(),
+                user_text: "别的项目".into(),
+                reply_text: None,
+                session_id: None,
+                session_path: None,
+                status: "collab".into(),
+                source: "unified".into(),
+                created_at: 1_000_005,
+                updated_at: 1_000_005,
+                finished_at: None,
+                collab_run_id: Some("run_other".into()),
+                reply_to_record_id: None,
+            },
+        ];
+
+        // 非终态不动
+        assert!(!sync_collab_terminal_card_in(&mut list, "run_abc", "p1", 1_000_011, "executing", "执行中", 1_010_000));
+        // 终态 done 触发回填 + 精确绑定 collab_run_id
+        assert!(sync_collab_terminal_card_in(&mut list, "run_abc", "p1", 1_000_011, "done", "Reviewer 审查通过。本次新合入 2 项", 1_020_000));
+        assert_eq!(list[0].collab_run_id.as_deref(), Some("run_abc"));
+        assert!(list[0].reply_text.as_deref().unwrap().contains("协同已完成：Reviewer 审查通过。本次新合入 2 项"));
+        assert_eq!(list[1].collab_run_id.as_deref(), Some("run_other"));
+        assert!(list[1].reply_text.is_none(), "其他项目卡片不被误改");
+
+        // 幂等：相同结论再次调用返回 false（不触发多余写盘与事件）
+        assert!(!sync_collab_terminal_card_in(&mut list, "run_abc", "p1", 1_000_011, "done", "Reviewer 审查通过。本次新合入 2 项", 1_030_000));
+        // 异步自动合入随后追加 status_note 时同步刷新卡片
+        assert!(sync_collab_terminal_card_in(&mut list, "run_abc", "p1", 1_000_011, "done", "Reviewer 审查通过。主工作区成果核对：本次新合入 1 项", 1_040_000));
+        assert!(list[0].reply_text.as_deref().unwrap().contains("主工作区成果核对"));
     }
 }

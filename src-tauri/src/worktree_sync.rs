@@ -230,15 +230,30 @@ pub(crate) fn merge_worktrees_to_main_sync(
         }
     }
 
-    let mut summary = format!("已自动合入 {} 项子任务改动到主工作区（未 commit，主分支 HEAD 不变）", report.applied.len());
-    if !report.skipped_already.is_empty() {
-        summary.push_str(&format!("，{} 项此前已在工作区", report.skipped_already.len()));
-    }
-    if !report.skipped_empty.is_empty() {
-        summary.push_str(&format!("，{} 项无文件改动", report.skipped_empty.len()));
-    }
+    // 口径透明：区分「本次新合入」「此前已在主工作区」（整体差值重复套用会返回 0 新合入，不代表没合过），
+    // 并对未套用项列出分支名，避免用户误以为整个协同成果没进主工作区。
+    let total_targets = report.applied.len()
+        + report.skipped_already.len()
+        + report.skipped_empty.len()
+        + report.conflicted.len();
+    let mut summary = format!(
+        "主工作区成果核对（共核对 {total_targets} 项，未 commit，主分支 HEAD 不变）：本次新合入 {} 项、此前已在主工作区 {} 项、无文件改动 {} 项",
+        report.applied.len(),
+        report.skipped_already.len(),
+        report.skipped_empty.len(),
+    );
     if !report.conflicted.is_empty() {
-        summary.push_str(&format!("；{} 项因重叠冲突暂未合入（原 worktree 保留未丢代码）", report.conflicted.len()));
+        let branches: Vec<String> = report
+            .conflicted
+            .iter()
+            .take(3)
+            .map(|c| c.branch.clone())
+            .collect();
+        summary.push_str(&format!(
+            "；{} 项的剩余差异与主工作区局部重叠未整体套用（其主体改动可能已在主工作区；原 worktree 保留未丢代码：{}）",
+            report.conflicted.len(),
+            branches.join("、")
+        ));
     }
     summary.push_str("。说「提交」我再自动提交");
     report.summary = summary;
@@ -543,10 +558,12 @@ mod tests {
         assert_eq!(fs::read_to_string(repo.join("c_uncommitted.txt")).unwrap(), "uncommitted in worktree\n");
         assert_eq!(fs::read_to_string(repo.join("z_only.txt")).unwrap(), "only worker2 touches this\n");
 
-        // 幂等：再跑一次不重复应用，全部归入 skipped_already
+        // 幂等：再跑一次不重复应用，全部归入 skipped_already，文案必须说清「此前已在主工作区」而非让人误解什么都没合
         let r2 = merge_worktrees_to_main_sync(&repo, &targets, &tmp_dir);
         assert_eq!(r2.applied.len(), 0);
         assert_eq!(r2.skipped_already.len(), 2);
+        assert!(r2.summary.contains("本次新合入 0 项、此前已在主工作区 2 项"), "幂等摘要文案必须透明：{}", r2.summary);
+        assert!(r1.summary.contains("本次新合入 2 项、此前已在主工作区 0 项"));
         assert_eq!(git_str(&repo, &["rev-parse", "HEAD"]).unwrap(), head_before);
     }
 

@@ -1613,11 +1613,23 @@ pub(crate) fn sanitize_run_for_save(mut run: CollabRunRecord) -> Result<CollabRu
 }
 
 #[tauri::command]
-pub async fn collab_save_run(run: CollabRunRecord) -> Result<CollabRunRecord, String> {
+pub async fn collab_save_run(app: tauri::AppHandle, run: CollabRunRecord) -> Result<CollabRunRecord, String> {
     tokio::task::spawn_blocking(move || {
         let clean = sanitize_run_for_save(run)?;
         let dir = store::runs_root()?;
         store::save_run_in(&dir, &clean)?;
+        // 协同终态时把最终审查/合入结论同步回填到右侧统一会话卡片（幂等：内容未变返回 false 不写盘不广播）
+        let changed = crate::unified_session::sync_collab_terminal_card_sync(
+            &clean.run_id,
+            &clean.project_id,
+            clean.started_at,
+            &clean.stage,
+            &clean.status_note,
+        )
+        .unwrap_or(false);
+        if changed {
+            crate::unified_session::notify_changed(&app);
+        }
         Ok(clean)
     })
     .await
