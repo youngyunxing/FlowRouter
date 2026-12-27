@@ -29,6 +29,8 @@ const HOOK_SCRIPT: &str = include_str!("nezha-hook.mjs");
 const TRASH_SCRIPT: &str = include_str!("nezha-trash.py");
 
 const NEZHA_MARKER_FIELD: &str = "_nezha_managed";
+/// `--settings` 自有配置文件注入的环境标记：已加载本文件的托管会话跳过全局重复命令，避免每次事件启动两个 Node 进程。
+const DEDICATED_HOOKS_ENV: &str = "NEZHA_DEDICATED_HOOKS";
 /// marker 的值（uninject 只要求它是字符串；带上值便于将来区分版本）
 const NEZHA_MARKER_VERSION: &str = "1";
 
@@ -149,13 +151,25 @@ fn hook_command(script: &str) -> String {
     format!("node \"{}\"", script)
 }
 
+/// 全局 settings 专用命令：先判 `NEZHA_DEDICATED_HOOKS=1`（`--settings` 通道已加载时由 shell 内建 exit 直接退出，
+/// 不 spawn 第二个 Node 进程），否则 `exec node` 正常执行以覆盖手动终端 `claude`。
+fn global_hook_command(script: &str) -> String {
+    format!(
+        "if [ \"${}\" = \"1\" ]; then exit 0; fi; exec {}",
+        DEDICATED_HOOKS_ENV,
+        hook_command(script)
+    )
+}
+
 /// 构造 Nezha 自有 Claude settings 值。
 ///
 /// - `include_hooks=true`:写入 hooks(数组型,Claude 会跨来源 merge + 按 command 去重),
 ///   不覆盖用户配置。
 /// - `force_default_tui=true`:写入 `"tui": "default"` 标量字段——**有意覆盖**用户
-///   ~/.claude/settings.json 中的 tui 字段,强制走 classic 渲染。这是该 settings
-///   通道唯一的标量 key,其余字段一律不写。
+///   ~/.claude/settings.json 中的 tui 字段,强制走 classic 渲染。
+/// - `include_hooks=true` 时同时写入 `"env": {"NEZHA_DEDICATED_HOOKS": "1"}`：Claude 会把该变量传给
+///   hook 子进程，使全局 `~/.claude/settings.json` 里的受管 hook 命令检测到它后直接 `exit 0`（不启动第二个 node），
+///   而手动在普通终端里敲 `claude`（未加载本 `--settings` 文件）仍走全局通道上报。
 fn build_claude_settings_value(
     _node_path: &str,
     script: &str,
@@ -175,6 +189,7 @@ fn build_claude_settings_value(
             hooks.insert((*event).to_string(), Value::Array(vec![entry.clone()]));
         }
         root.insert("hooks".to_string(), Value::Object(hooks));
+        root.insert("env".to_string(), serde_json::json!({ DEDICATED_HOOKS_ENV: "1" }));
     }
     Value::Object(root)
 }
@@ -295,7 +310,7 @@ fn inject_claude_value(mut root: Value, script: &str) -> Value {
     }
     let entry = serde_json::json!({
         NEZHA_MARKER_FIELD: NEZHA_MARKER_VERSION,
-        "hooks": [{ "type": "command", "command": hook_command(script) }],
+        "hooks": [{ "type": "command", "command": global_hook_command(script) }],
     });
     let root_obj = root.as_object_mut().expect("just ensured object");
     let hooks = root_obj
@@ -612,10 +627,11 @@ mod tests {
     #[test]
     fn claude_settings_value_hooks_only() {
         let v = build_claude_settings_value("/node", "/script.mjs", true, false);
-        // 仅 include_hooks=true 时顶层只有 hooks,无 tui 等标量 key
+        // include_hooks=true 时写入 hooks 与 env 去重标记（无 tui 字段）
         let root = v.as_object().expect("object");
-        assert_eq!(root.len(), 1);
+        assert_eq!(root.len(), 2);
         assert!(root.contains_key("hooks"));
+        assert_eq!(v["env"][DEDICATED_HOOKS_ENV].as_str(), Some("1"));
         for event in CLAUDE_EVENTS {
             let arr = v["hooks"][event].as_array().expect("array");
             assert_eq!(arr.len(), 1);
@@ -637,9 +653,10 @@ mod tests {
     fn claude_settings_value_force_tui_with_hooks() {
         let v = build_claude_settings_value("/node", "/script.mjs", true, true);
         let root = v.as_object().expect("object");
-        assert_eq!(root.len(), 2);
+        assert_eq!(root.len(), 3);
         assert_eq!(root.get("tui").and_then(|t| t.as_str()), Some("default"));
         assert!(root.contains_key("hooks"));
+        assert_eq!(v["env"][DEDICATED_HOOKS_ENV].as_str(), Some("1"));
     }
 
     #[test]
@@ -659,6 +676,37 @@ mod tests {
     }
 
     // ── Claude 旧版注入清理(迁移)────────────────────────────────────────────
+
+    #[test]
+    fn global_hook_guard_skips_node_in_shell_when_dedicated_env_is_one() {
+        let script = "/tmp/nezha-hook-test.mjs";
+        let cmd = global_hook_command(script);
+        // 用无副作用的 echo 替换 node 命令做真实 /bin/sh 行为验证
+        let test_cmd = cmd.replace(&hook_command(script), "echo NODE_RAN");
+        let out_guarded = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&test_cmd)
+            .env(DEDICATED_HOOKS_ENV, "1")
+            .output()
+            .expect("run sh");
+        assert!(out_guarded.status.success());
+        assert!(out_guarded.stdout.is_empty(), "专用 settings 会话全局命令必须零输出直接退出，不得启动 node");
+
+        let out_manual = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(&test_cmd)
+            .env_remove(DEDICATED_HOOKS_ENV)
+            .output()
+            .expect("run sh");
+        assert!(out_manual.status.success());
+        assert_eq!(String::from_utf8_lossy(&out_manual.stdout).trim(), "NODE_RAN", "手动非托管会话仍执行全局 hook");
+
+        // 带 marker 的全局命令可被 uninject 精确清掉
+        let inj = inject_claude_value(serde_json::json!({}), script);
+        assert_eq!(inj["hooks"]["Stop"][0]["hooks"][0]["command"].as_str(), Some(cmd.as_str()));
+        let un = uninject_claude_value(inj);
+        assert_eq!(un["hooks"]["Stop"].as_array().map(Vec::len), Some(0));
+    }
 
     #[test]
     fn claude_uninject_removes_nezha_only() {
