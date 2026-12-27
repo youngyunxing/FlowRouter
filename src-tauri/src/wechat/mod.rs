@@ -829,6 +829,17 @@ pub async fn wechat_import_from_cc_connect(app: AppHandle) -> Result<WeChatImpor
     Ok(WeChatImportResult { status: get_wechat_status(), allowed_users_count: cfg.allowed_user_ids.len(), imported_cursor, warning })
 }
 
+/// 已持久化非空 `context_token` 的微信聊天 user_id 列表（即 `handle_incoming` 传入的 `chat_key`）。
+/// 仅返回键名供告警目标兜底合并，绝不外泄 `context_token` 值本身。
+pub(crate) fn bound_wechat_chat_keys() -> Vec<String> {
+    let st = load_persisted_state();
+    st.context_tokens
+        .into_iter()
+        .filter(|(k, v)| !k.trim().is_empty() && !v.trim().is_empty())
+        .map(|(k, _)| k)
+        .collect()
+}
+
 pub(crate) async fn send_wechat_text(user_id: &str, text: &str) -> Result<(), String> {
     let user_id = user_id.trim().to_string();
     if user_id.is_empty() {

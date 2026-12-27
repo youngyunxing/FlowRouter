@@ -1168,7 +1168,8 @@ pub(crate) fn on_task_input_required(task_id: &str) {
     // 持久化 attention kind + 给 30 分钟内活跃聊天的权限推送建立「聊天→任务」绑定（即便本次文案在 10min 去重期内不重发也要登记绑定）
     let (should_notify, peers) = mutate_state(|st| {
         st.attention_kinds.insert(task_id.to_string(), kind.clone());
-        st.peers.retain(|p| now.saturating_sub(p.updated_at) < PERM_PEER_RECENT_MS + 24 * 3600 * 1000);
+        // 注意：绝不按 24.5h 删除 st.peers！st.peers 是跨天告警（remote_hub_notify_peers）的唯一持久化目标表之一，
+        // upsert_peer 已按最近活跃排序截断 50 条；下方 recent_peers 仅用于本次「权限/提问提醒」的近 30min 过滤。
         let recent_peers: Vec<RemotePeer> = st.peers.iter().filter(|p| now.saturating_sub(p.updated_at) < PERM_PEER_RECENT_MS).cloned().collect();
         if kind == "permission_prompt" {
             for p in &recent_peers {
@@ -1620,13 +1621,41 @@ pub(crate) fn select_human_notify_targets(peers: &[RemotePeer]) -> Vec<RemotePee
     out
 }
 
+/// 纯函数：合并 `state.json` 的 `st.peers` 与微信已持久化 `context_token` 的绑定聊天（其 `chat_key` 即 user_id），
+/// 返回 `(补全后的 st.peers, 去重截断后的告警推送目标)`。用于当 `st.peers` 曾被历史 24.5h 清理逻辑清空时立即自愈恢复微信告警目标。
+pub(crate) fn merge_human_notify_peers(
+    st_peers: &[RemotePeer],
+    wechat_bound_chat_keys: &[String],
+    now: i64,
+) -> (Vec<RemotePeer>, Vec<RemotePeer>) {
+    let mut merged = st_peers.to_vec();
+    for key in wechat_bound_chat_keys {
+        let k = key.trim();
+        if k.is_empty() || merged.iter().any(|p| p.channel == "wechat" && p.chat_key == k) {
+            continue;
+        }
+        merged.push(RemotePeer { channel: "wechat".into(), chat_key: k.to_string(), context_token: None, updated_at: now });
+    }
+    merged.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    merged.truncate(50);
+    let targets = select_human_notify_targets(&merged);
+    (merged, targets)
+}
+
 #[tauri::command]
 pub async fn remote_hub_notify_peers(text: String) -> Result<u32, String> {
     let clean = truncate_chars(text.trim(), 1200).0;
     if clean.is_empty() {
         return Ok(0);
     }
-    let peers = mutate_state(|st| select_human_notify_targets(&st.peers)).unwrap_or_default();
+    let wechat_keys = crate::wechat::bound_wechat_chat_keys();
+    let now = chrono::Local::now().timestamp_millis();
+    let peers = mutate_state(|st| {
+        let (merged, targets) = merge_human_notify_peers(&st.peers, &wechat_keys, now);
+        st.peers = merged;
+        targets
+    })
+    .unwrap_or_else(|_| merge_human_notify_peers(&read_state().peers, &wechat_keys, now).1);
     let mut sent = 0u32;
     for p in peers {
         if send_remote_text(&p.channel, &p.chat_key, &clean).await.is_ok() {
@@ -2070,5 +2099,30 @@ mod tests {
         let many: Vec<RemotePeer> = (0..80).map(|i| peer("feishu", &format!("k{i}"), 10 * 24 * 3600 * 1000)).collect();
         assert_eq!(select_human_notify_targets(&many).len(), 50);
         assert!(select_human_notify_targets(&[]).is_empty());
+    }
+
+    #[test]
+    fn human_notify_recovers_wechat_targets_when_state_peers_were_pruned() {
+        let now = 200_000_000i64;
+        // 实机复现：历史 24.5h retain 把 state.json 的 peers 清空，但微信 contextTokens 里本人绑定仍在
+        let wx_keys = vec!["wx-bound-self".to_string(), "  ".to_string(), "wx-bound-self".to_string()];
+        let (healed, targets) = merge_human_notify_peers(&[], &wx_keys, now);
+        assert_eq!(healed.len(), 1);
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].channel, "wechat");
+        assert_eq!(targets[0].chat_key, "wx-bound-self");
+        assert!(targets[0].context_token.is_none(), "兜底合并不拷贝/外泄 token");
+
+        // 自愈回填后，即便后续 st.peers 无新入站（updated_at 很久），select_human_notify_targets 仍不过滤
+        let later = now + 10 * 24 * 3600 * 1000;
+        let (_, targets_10d) = merge_human_notify_peers(&healed, &[], later);
+        assert_eq!(targets_10d.len(), 1, "超过 10 天未入站也不被过滤");
+        assert_eq!(targets_10d[0].chat_key, "wx-bound-self");
+
+        // 与已有飞书 peer 合并去重，50 条上限仍生效
+        let fs_peer = RemotePeer { channel: "feishu".into(), chat_key: "oc_self".into(), context_token: None, updated_at: now - 1000 };
+        let (m2, t2) = merge_human_notify_peers(&[fs_peer], &wx_keys, now);
+        assert_eq!(t2.len(), 2, "wechat 兜底 + feishu 原有各 1 个");
+        assert_eq!(m2.len(), 2);
     }
 }
