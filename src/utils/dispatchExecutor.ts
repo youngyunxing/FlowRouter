@@ -17,7 +17,6 @@ import {
   evaluateAutoJump,
   isValidModelTier,
   PASTE_ENTER_DELAY_MS,
-  QUEUE_MAX_AGE_MS,
   resolveModelIdForDispatch,
 } from "./dispatchExec";
 import { collabShortTitle } from "./collabLogic";
@@ -161,6 +160,8 @@ export interface DispatcherDeps {
   }) => void;
 }
 
+const QUEUE_RESCUE_RETRY_MS = 5000;
+
 const DEFAULT_TIMING: DispatchTiming = {
   now: () => Date.now(),
   sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
@@ -214,6 +215,8 @@ export class DispatchExecutor {
   private draining = new Set<string>();
   private latches = new Map<string, number>();
   private latchTimers = new Map<string, unknown>();
+  private rescuingTargets = new Set<string>();
+  private rescueRetryTimers = new Map<string, unknown>();
   private bannerTimer: unknown = null;
   private disposed = false;
 
@@ -235,6 +238,8 @@ export class DispatchExecutor {
     if (this.bannerTimer !== null) this.timing.cancelScheduled(this.bannerTimer);
     for (const id of this.latchTimers.values()) this.timing.cancelScheduled(id);
     this.latchTimers.clear();
+    for (const id of this.rescueRetryTimers.values()) this.timing.cancelScheduled(id);
+    this.rescueRetryTimers.clear();
   }
 
   private patch(partial: Partial<DispatchSnapshot>) {
@@ -1092,40 +1097,38 @@ export class DispatchExecutor {
   onTasksChanged(tasks: Task[]) {
     if (this.disposed) return;
     const now = this.timing.now();
-    const expired = new Set(this.snap.queue.filter((q) => now - q.queuedAt > QUEUE_MAX_AGE_MS).map((q) => q.id));
-    const deadTaskIds = new Set<string>();
+
+    // 「排队消息必须送达」：目标会话结束/取消/失败/被删或无会话可唤醒时绝不丢弃，统一走自动兜底：
+    // 原会话仍有 session 的交给 startResumeDrainOne 唤醒续发；无可唤醒会话的在原项目自动新建会话并发送，
+    // 同目标其余排队项顺延到新会话继续按序排空（createTask 失败则保留队列并定时重试）。
+    const rescueTaskIds = new Set<string>();
     for (const item of this.snap.queue) {
-      if (expired.has(item.id)) continue;
       const t = tasks.find((x) => x.id === item.taskId);
-      const canWakeDone = Boolean(t && t.status === "done" && (t.claudeSessionId || t.claudeSessionPath));
-      if (!t || t.deleted || t.status === "cancelled" || t.status === "failed" || (t.status === "done" && !canWakeDone) || (t.status === "interrupted" && !t.processAlive)) {
-        deadTaskIds.add(item.taskId);
+      const hasSession = Boolean(t && !t.deleted && (t.claudeSessionId || t.claudeSessionPath));
+      const ended = Boolean(t && !t.deleted && (
+        t.status === "done" ||
+        t.status === "cancelled" ||
+        t.status === "failed" ||
+        (t.status === "interrupted" && !t.processAlive)
+      ));
+      if (!t || t.deleted) {
+        rescueTaskIds.add(item.taskId);
+      } else if (ended && !hasSession) {
+        rescueTaskIds.add(item.taskId);
       }
     }
-    if (expired.size || deadTaskIds.size) {
-      const removed = this.snap.queue.filter((q) => expired.has(q.id) || deadTaskIds.has(q.taskId));
-      for (const item of removed) {
-        void this.safeRecord({ requestId: item.requestId, action: "continue_active", result: "failed", targetTaskId: item.taskId, targetProjectId: item.projectId, error: expired.has(item.id) ? "排队超时未执行" : "排队目标会话已结束或退出" });
-        this.reportRemote(item.remote, {
-          status: "immediate",
-          kind: "cancelled",
-          targetTaskId: item.taskId,
-          projectId: item.projectId,
-          message: expired.has(item.id) ? `排队等待超时，发给「${item.label}」的这条消息未能自动发送，请重发一次。` : `目标会话「${item.label}」已结束或取消，这条排队消息未发送。`,
-        });
-      }
-      this.patch({ queue: this.snap.queue.filter((q) => !expired.has(q.id) && !deadTaskIds.has(q.taskId)), queueNote: "部分排队消息因目标会话结束或超时已取消。" });
-      if (removed.some((q) => (q.channel ?? "desktop") === "desktop")) {
-        this.deps.notify("部分排队消息因目标会话结束或超时未能发送。", "warning");
-      }
-    }
+    for (const tid of rescueTaskIds) this.rescueQueuedItemsForTarget(tid);
 
     const taskIds = [...new Set(this.snap.queue.map((q) => q.taskId))];
     for (const tid of taskIds) {
+      if (this.rescuingTargets.has(tid)) continue;
       const t = tasks.find((x) => x.id === tid);
-      if (!t) continue;
+      if (!t || t.deleted) continue;
       if (t.status === "input_required") {
-        if (this.snap.queueNote !== "目标会话正在等待权限/提问确认，排队已暂停，处理后会继续。") {
+        if (
+          this.snap.queueNote !== "目标会话正在等待权限/提问确认，排队已暂停，处理后会继续。" &&
+          this.snap.queueNote !== "原会话已结束，正在自动新建会话重试发送排队消息…"
+        ) {
           this.patch({ queueNote: "目标会话正在等待权限/提问确认，排队已暂停，处理后会继续。" });
         }
         continue;
@@ -1141,17 +1144,93 @@ export class DispatchExecutor {
         }
       }
       if (this.draining.has(tid)) continue;
-      // 空闲自动休眠导致进程已正常退出（done 且有 session id）：队列项不丢，自动 resume 唤醒续发队首消息
-      if (t.status === "done" && (t.claudeSessionId || t.claudeSessionPath)) {
+      // 已有 session 的终态任务（done 自动休眠 / cancelled / failed / 已退出的 interrupted）：自动唤醒续发队首消息
+      if (
+        (t.status === "done" || t.status === "cancelled" || t.status === "failed" || (t.status === "interrupted" && !t.processAlive)) &&
+        (t.claudeSessionId || t.claudeSessionPath)
+      ) {
         this.startResumeDrainOne(tid);
         continue;
       }
       if (t.status !== "idle" && t.status !== "awaiting_review") continue;
       this.startDrainOne(tid);
     }
-    if (taskIds.length === 0 && this.snap.queueNote && this.snap.queue.length === 0) {
+    if (this.snap.queue.length === 0 && this.snap.queueNote) {
       this.patch({ queueNote: null });
     }
+  }
+
+  private scheduleQueueRescueRetry(oldTaskId: string) {
+    if (this.disposed) return;
+    if (this.rescueRetryTimers.has(oldTaskId)) return;
+    const timer = this.timing.schedule(() => {
+      this.rescueRetryTimers.delete(oldTaskId);
+      if (!this.disposed) this.rescueQueuedItemsForTarget(oldTaskId);
+    }, QUEUE_RESCUE_RETRY_MS);
+    this.rescueRetryTimers.set(oldTaskId, timer);
+  }
+
+  private rescueQueuedItemsForTarget(oldTaskId: string) {
+    if (this.disposed || this.rescuingTargets.has(oldTaskId)) return;
+    const first = this.snap.queue.find((q) => q.taskId === oldTaskId);
+    if (!first) return;
+    this.rescuingTargets.add(oldTaskId);
+    void (async () => {
+      const ok = await this.deliverQueuedItemViaNewTask(first, oldTaskId);
+      if (!ok) {
+        this.patch({ queueNote: "原会话已结束，正在自动新建会话重试发送排队消息…" });
+        this.scheduleQueueRescueRetry(oldTaskId);
+      }
+    })().finally(() => {
+      this.rescuingTargets.delete(oldTaskId);
+    });
+  }
+
+  /** 目标会话不可用时的兜底：在原项目自动新建会话并把这条排队消息作为初始需求送达（同目标其余排队项顺延到新会话）。 */
+  private async deliverQueuedItemViaNewTask(item: QueuedDispatchItem, oldTaskId: string): Promise<boolean> {
+    const projects = this.deps.getProjects();
+    const oldTask = this.deps.getTasks().find((t) => t.id === oldTaskId);
+    const projectId = [item.projectId, oldTask?.projectId, projects[0]?.id].find(
+      (pid): pid is string => Boolean(pid && projects.some((p) => p.id === pid)),
+    );
+    if (!projectId) return false;
+    let newTaskId: string | null = null;
+    try {
+      newTaskId = await this.deps.createTask({ projectId, prompt: item.prompt });
+    } catch {
+      newTaskId = null;
+    }
+    if (!newTaskId) return false;
+    const newLabel = this.taskLabel(newTaskId);
+    const nextQueue = this.snap.queue
+      .filter((q) => q.id !== item.id)
+      .map((q) => (q.taskId === oldTaskId ? { ...q, taskId: newTaskId!, label: newLabel } : q));
+    this.patch({ queue: nextQueue, queueNote: null });
+    this.emitActivity({
+      kind: "waiting_reply",
+      requestId: item.requestId,
+      prompt: item.prompt,
+      taskId: newTaskId,
+      projectId,
+      taskLabel: newLabel,
+    });
+    void this.safeRecord({
+      requestId: item.requestId,
+      action: "create_new",
+      result: "created",
+      targetTaskId: newTaskId,
+      targetProjectId: projectId,
+    });
+    this.reportRemote(item.remote, {
+      status: "sent",
+      targetTaskId: newTaskId,
+      projectId,
+      message: "原会话已结束，已自动新建会话并发送这条排队消息",
+    });
+    if ((item.channel ?? "desktop") === "desktop") {
+      this.deps.notify(`原会话已结束，已自动新建会话继续发送：「${item.label}」`, "info");
+    }
+    return true;
   }
 
   private releaseLatch(tid: string) {
@@ -1169,38 +1248,44 @@ export class DispatchExecutor {
       try {
         await this.runOnTaskChain(tid, async () => {
           const current = this.deps.getTasks().find((t) => t.id === tid);
-          if (!current || current.status !== "done") return;
+          if (!current || current.deleted) return;
+          if (!(current.claudeSessionId || current.claudeSessionPath)) return;
           const item = this.snap.queue.find((q) => q.taskId === tid);
           if (!item) return;
           this.patch({ queue: this.snap.queue.filter((q) => q.id !== item.id) });
           const startedAt = this.timing.now();
           const ok = await this.deps.resumeWithPrompt(current, item.prompt, undefined, item.channel ?? "desktop").then(Boolean, () => false);
-          if (ok) this.emitActivity({ kind: "waiting_reply", requestId: item.requestId, prompt: item.prompt, taskId: tid, projectId: item.projectId, taskLabel: item.label });
           if (ok) {
+            this.emitActivity({ kind: "waiting_reply", requestId: item.requestId, prompt: item.prompt, taskId: tid, projectId: item.projectId, taskLabel: item.label });
             this.reportRemote(item.remote, { status: "sent", targetTaskId: tid, projectId: item.projectId, message: "已唤醒休眠会话并继续处理" });
-          } else {
-            this.reportRemote(item.remote, { status: "immediate", kind: "failed", targetTaskId: tid, projectId: item.projectId, message: `唤醒休眠会话「${item.label}」失败，这条排队消息未能发送，请在桌面点「恢复」或稍后重发。` });
+            this.latches.set(tid, this.timing.now());
+            const timer = this.timing.schedule(() => {
+              this.latchTimers.delete(tid);
+              this.latches.delete(tid);
+              this.onTasksChanged(this.deps.getTasks());
+            }, DRAIN_LATCH_TIMEOUT_MS);
+            this.latchTimers.set(tid, timer);
+            await this.safeRecord({
+              requestId: item.requestId,
+              action: "resume_inactive",
+              result: "resumed_with_prompt",
+              targetTaskId: tid,
+              targetProjectId: item.projectId,
+              durationMs: this.timing.now() - startedAt,
+            });
+            if ((item.channel ?? "desktop") === "desktop") {
+              this.deps.notify(`会话已自动休眠退出，已唤醒并继续处理排队消息：「${item.label}」`, "success");
+            }
+            return;
           }
-          this.latches.set(tid, this.timing.now());
-          const timer = this.timing.schedule(() => {
-            this.latchTimers.delete(tid);
-            this.latches.delete(tid);
-            this.onTasksChanged(this.deps.getTasks());
-          }, DRAIN_LATCH_TIMEOUT_MS);
-          this.latchTimers.set(tid, timer);
-          await this.safeRecord({
-            requestId: item.requestId,
-            action: "resume_inactive",
-            result: ok ? "resumed_with_prompt" : "failed",
-            targetTaskId: tid,
-            targetProjectId: item.projectId,
-            durationMs: this.timing.now() - startedAt,
-          });
-          if ((item.channel ?? "desktop") === "desktop") {
-            this.deps.notify(
-              ok ? `会话已自动休眠退出，已唤醒并继续处理排队消息：「${item.label}」` : `唤醒休眠会话失败，一条排队消息未发送`,
-              ok ? "success" : "warning",
-            );
+          // 唤醒失败也绝不丢这条已确认要送达的排队消息：自动新建会话兜底
+          const rescued = await this.deliverQueuedItemViaNewTask(item, tid);
+          if (!rescued) {
+            this.patch({
+              queue: [item, ...this.snap.queue],
+              queueNote: "原会话唤醒失败，正在自动新建会话重试发送排队消息…",
+            });
+            this.scheduleQueueRescueRetry(tid);
           }
         });
       } finally {

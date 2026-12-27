@@ -113,15 +113,16 @@ describe("远程统一入口经 DispatchExecutor 执行（不跳桌面屏、结�
     expect(ex.getSnapshot().queue).toHaveLength(0);
   });
 
-  test("排队目标会话失败/取消：移除队列并即时回报 kind=cancelled 给原远程聊天", async () => {
+  test("排队目标会话失败/取消：消息绝不丢弃，自动唤醒原会话续发并回报 sent 给原远程聊天", async () => {
     const tasks = [task("t1", "running")];
     const { deps, remoteReports } = makeDeps(tasks);
     const ex = new DispatchExecutor(deps);
     await ex.executeRemotePrecomputedDecision(decisionFor("continue_active", "t1"), "远程发来的需求", remote);
     tasks[0] = task("t1", "failed");
     ex.onTasksChanged(tasks);
-    expect(remoteReports).toHaveLength(2);
-    expect(remoteReports[1]).toMatchObject({ status: "immediate", kind: "cancelled", targetTaskId: "t1", chatKey: "wx_user_1" });
+    await vi.waitFor(() => expect(remoteReports).toHaveLength(2));
+    expect(remoteReports[1]).toMatchObject({ status: "sent", targetTaskId: "t1", chatKey: "wx_user_1" });
+    expect(deps.resumeWithPrompt).toHaveBeenCalledTimes(1);
     expect(ex.getSnapshot().queue).toHaveLength(0);
   });
 

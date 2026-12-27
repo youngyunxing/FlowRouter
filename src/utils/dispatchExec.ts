@@ -6,8 +6,6 @@ import type {
 
 /** bracketed paste 提交回车延时（ms）。S0 G0.9 实测延时后单独 `\r` 能作为单条消息完整提交。 */
 export const PASTE_ENTER_DELAY_MS = 200;
-/** FIFO 队列项最长等待时间（10 分钟），超时转失败提示，不无限积压。 */
-export const QUEUE_MAX_AGE_MS = 10 * 60 * 1000;
 /** 排空后的状态翻转闩锁：直到观察到 running/pending/input_required 或超时（5s）才允许排下一条。 */
 export const DRAIN_LATCH_TIMEOUT_MS = 5000;
 

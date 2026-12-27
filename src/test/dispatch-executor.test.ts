@@ -1,6 +1,6 @@
 import { describe, expect, test, vi } from "vitest";
 import type { ModelPolicy, Project, RouteDecision, Task } from "../types";
-import { DRAIN_LATCH_TIMEOUT_MS, PASTE_END, PASTE_START, QUEUE_MAX_AGE_MS } from "../utils/dispatchExec";
+import { DRAIN_LATCH_TIMEOUT_MS, PASTE_END, PASTE_START } from "../utils/dispatchExec";
 import { DispatchExecutor, type DispatchCreateTaskInput, type DispatcherDeps, type ViewSnapshot } from "../utils/dispatchExecutor";
 
 const flushMicrotasks = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
@@ -436,20 +436,46 @@ describe("DispatchExecutor", () => {
     expect(s.executor.getSnapshot().phase).toBe("idle");
   });
 
-  test("16. queue expiry and dead target cancel queued items safely with failure record", async () => {
+  test("16. 排队消息绝不因目标会话结束/取消/失败/删除或超时而丢弃：会话还在就唤醒，否则自动新建会话送达", async () => {
+    // A) 目标 cancelled 但仍有 session：自动 resume 唤醒续发
     const s = setup([makeTask("t1", { status: "running" })], () => makeDecision());
     await s.executor.submitPrompt("需求1");
-    await s.clock.advance(QUEUE_MAX_AGE_MS + 1000);
+    setStatus(s.state, "t1", "cancelled");
     s.executor.onTasksChanged(s.state.tasks);
+    await settle();
     expect(s.executor.getSnapshot().queue).toHaveLength(0);
-    expect(s.records.some((r) => r.result === "failed")).toBe(true);
+    expect(s.resumeCalls).toHaveLength(1);
+    expect(s.resumeCalls[0]).toMatchObject({ id: "t1", initialPrompt: "干净的新需求" });
+    expect(s.records.some((r) => r.result === "failed")).toBe(false);
+    expect(s.records.some((r) => r.result === "resumed_with_prompt")).toBe(true);
 
-    // 目标直接失败终结
-    const s2 = setup([makeTask("t1", { status: "running" })], () => makeDecision());
+    // B) 目标 failed 且无 session：自动在原项目新建会话发送，不丢消息
+    const s2 = setup([makeTask("t1", { status: "running", claudeSessionId: undefined })], () => makeDecision());
     await s2.executor.submitPrompt("需求1");
     setStatus(s2.state, "t1", "failed");
     s2.executor.onTasksChanged(s2.state.tasks);
+    await settle();
     expect(s2.executor.getSnapshot().queue).toHaveLength(0);
+    expect(s2.createCalls).toHaveLength(1);
+    expect(s2.createCalls[0]).toMatchObject({ projectId: "p1", prompt: "干净的新需求" });
+    expect(s2.records.some((r) => r.result === "failed")).toBe(false);
+    expect(s2.records.some((r) => r.result === "created")).toBe(true);
+
+    // C) 目标被删除：同样自动新建会话兜底
+    const s3 = setup([makeTask("t1", { status: "running" })], () => makeDecision());
+    await s3.executor.submitPrompt("需求1");
+    s3.state.tasks = s3.state.tasks.map((t) => (t.id === "t1" ? { ...t, deleted: true } : t));
+    s3.executor.onTasksChanged(s3.state.tasks);
+    await settle();
+    expect(s3.createCalls).toHaveLength(1);
+    expect(s3.executor.getSnapshot().queue).toHaveLength(0);
+
+    // D) 不再因等待超时自动丢弃：长时间等待仍保留在队列里
+    const s4 = setup([makeTask("t1", { status: "running" })], () => makeDecision());
+    await s4.executor.submitPrompt("需求1");
+    await s4.clock.advance(60 * 60 * 1000);
+    s4.executor.onTasksChanged(s4.state.tasks);
+    expect(s4.executor.getSnapshot().queue).toHaveLength(1);
   });
 
   test("17. latch timeout releases if task never enters running (avoids permanent stall)", async () => {
