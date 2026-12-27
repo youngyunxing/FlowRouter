@@ -352,6 +352,8 @@ export function UnifiedSessionPanel({
     }
   }, [tailSig]);
 
+  // 实际生效的驻留模式 = App 传入启用 且 后端 unified-hub-session.json 的 enabled 未关闭（关掉后普通消息回落旧路由）
+  const hubActive = residentHubEnabled && (hubState?.enabled ?? true);
   const busy = snapshot.phase === "routing" || snapshot.phase === "executing";
   const routing = snapshot.phase === "routing";
   const showConfirmPanel = snapshot.phase === "confirm";
@@ -446,7 +448,7 @@ export function UnifiedSessionPanel({
 
     // 驻留主会话模式（2026-12-27 用户拍板）：统一入口的普通消息全部直接发给固定 DeepSeek 驻留会话，
     // 不再走旧 TS 路由/协同分拣；后端按到达顺序 FIFO 排队，输入框不阻塞、可连续发多条。
-    if (residentHubEnabled) {
+    if (hubActive) {
       setDraft("");
       sendToResidentHub(text);
       taRef.current?.focus();
@@ -479,9 +481,9 @@ export function UnifiedSessionPanel({
     <div ref={autoCopyRef} className="us-panel" data-testid="unified-session-panel">
       <div className="us-header">
         <div className="us-header-left">
-          <span className="us-title">{residentHubEnabled ? "驻留主会话" : "统一会话"}</span>
+          <span className="us-title">{hubActive ? "驻留主会话" : "统一会话"}</span>
           <span className="us-hint">
-            {residentHubEnabled
+            {hubActive
               ? `DeepSeek · 连续记忆${hubState && hubState.turnCount > 0 ? ` · 已对话 ${hubState.turnCount} 轮` : ""}`
               : "引用原话 + 回复"}
           </span>
@@ -499,7 +501,7 @@ export function UnifiedSessionPanel({
       <div className="us-history-head">
         <span className="us-history-title">会话记录</span>
         <span className="us-hint">
-          {residentHubEnabled ? `${rows.length} 条 · 点卡片打开主会话完整回放` : `${rows.length} 条 · 点卡片打开对应会话`}
+          {hubActive ? `${rows.length} 条 · 点卡片打开主会话完整回放` : `${rows.length} 条 · 点卡片打开对应会话`}
         </span>
       </div>
 
@@ -514,7 +516,7 @@ export function UnifiedSessionPanel({
       >
         {rows.length === 0 ? (
           <div className="us-empty">
-            {residentHubEnabled
+            {hubActive
               ? "还没有对话。在下方直接说需求即可：固定 DeepSeek 驻留主会话带着连续记忆把事做完后在这里回复你；微信/飞书里发来的消息也会进同一个会话。"
               : "还没有记录。在下方输入第一句需求试试；之后每个会话回复完都会自动带回到这里。"}
           </div>
@@ -748,13 +750,13 @@ export function UnifiedSessionPanel({
       </div>
 
       <div className="us-bottom-dock">
-        {residentHubEnabled && hubBusyCount > 0 && (
+        {hubActive && hubBusyCount > 0 && (
           <div className="us-note" data-tone="info" data-testid="us-hub-busy-note">
             <Loader2 size={12} className="us-spin" />
             <span>驻留主会话正在处理（含排队共 {hubBusyCount} 条），你可以继续发，按顺序自动接着做。</span>
           </div>
         )}
-        {routing && !residentHubEnabled && (
+        {routing && !hubActive && (
           <div className="us-note" data-tone="info" data-testid="dispatcher-routing-indicator">
             <Loader2 size={12} className="us-spin" />
             <span>正在匹配相关会话…</span>
@@ -837,7 +839,7 @@ export function UnifiedSessionPanel({
             placeholder={
               replyTarget
                 ? `继续对「${replyTarget.label}」追问或追加需求…（连续发送都会给它，Enter 发送）`
-                : residentHubEnabled
+                : hubActive
                   ? "直接说需求或追问（固定 DeepSeek 驻留主会话连续记忆、自动用工具做完，连发自动排队）…"
                   : "直接说需求（问协同可写「给协同说…」或直接提协同进展；也可说「用 Kimi」、「提交」）…"
             }
@@ -855,7 +857,7 @@ export function UnifiedSessionPanel({
               <span className="us-hint">
                 {replyTarget
                   ? "回复模式锁定中 · 连发不打断 · 点上方 × 退出"
-                  : residentHubEnabled
+                  : hubActive
                     ? "Enter 发送 · Shift+Enter 换行 · 微信/飞书同一驻留会话"
                     : "Enter 发送 · Shift+Enter 换行 · 自动跳转"}
               </span>
@@ -864,13 +866,13 @@ export function UnifiedSessionPanel({
               type="button"
               className="us-send-btn"
               data-testid="us-send-btn"
-              disabled={!draft.trim() || (!residentHubEnabled && !replyTarget && (routing || collabSteerBusy))}
+              disabled={!draft.trim() || (!hubActive && !replyTarget && (routing || collabSteerBusy))}
               onClick={handleSend}
             >
-              {!residentHubEnabled && !replyTarget && (routing || collabSteerBusy) ? <Loader2 size={12} className="us-spin" /> : <Send size={12} />}
+              {!hubActive && !replyTarget && (routing || collabSteerBusy) ? <Loader2 size={12} className="us-spin" /> : <Send size={12} />}
               {replyTarget
                 ? "发送"
-                : residentHubEnabled
+                : hubActive
                   ? hubBusyCount > 0
                     ? "发送（排队）"
                     : "发送"

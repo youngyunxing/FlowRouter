@@ -229,4 +229,46 @@ describe("统一入口固定 DeepSeek 驻留主会话面板", () => {
     await waitFor(() => expect(onSteer).toHaveBeenCalledWith("给协同说 先别做视频"));
     expect(invokeMock.mock.calls.some(([c]) => c === "unified_hub_session_turn")).toBe(false);
   });
+
+  test("后端状态 enabled=false 时即使 App 传 residentHubEnabled 也回落旧路由（enabled 开关桌面远程一致）", async () => {
+    const baseMock = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === "unified_hub_session_get_state") {
+        return {
+          enabled: false,
+          sessionId: "sess-hub-1",
+          cwd: "/tmp/proj-hub-cwd",
+          modelId: "ds",
+          modelLabel: "DeepSeek",
+          turnCount: 5,
+          runningOrQueued: 0,
+          lastReplyAt: 0,
+        };
+      }
+      return baseMock(cmd, args as { input?: Record<string, unknown> });
+    });
+    const onSteer = vi.fn(async () => true);
+    function DisabledHarness() {
+      const [draft, setDraft] = useState("");
+      const dispatcher = { ...makeDispatcher(), draft, setDraft } as unknown as ReturnType<typeof useDispatcher>;
+      return (
+        <UnifiedSessionPanel
+          dispatcher={dispatcher}
+          tasks={[]}
+          projects={projects}
+          onOpenTarget={vi.fn()}
+          onCollabSteerSubmit={onSteer}
+          residentHubEnabled
+          residentHubProjectId="p1"
+        />
+      );
+    }
+    render(<DisabledHarness />);
+    await waitFor(() => expect(screen.getByText("统一会话")).toBeTruthy());
+    const ta = screen.getByLabelText("统一会话需求输入") as HTMLTextAreaElement;
+    fireEvent.change(ta, { target: { value: "给协同说 先停一下" } });
+    fireEvent.click(screen.getByTestId("us-send-btn"));
+    await waitFor(() => expect(onSteer).toHaveBeenCalledWith("给协同说 先停一下"));
+    expect(invokeMock.mock.calls.some(([c]) => c === "unified_hub_session_turn")).toBe(false);
+  });
 });
