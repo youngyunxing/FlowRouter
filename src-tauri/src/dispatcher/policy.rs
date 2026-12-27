@@ -110,7 +110,7 @@ fn base_decision(
     }
 }
 
-pub(crate) fn gate_target(
+fn gate_target(
     request_id: &str,
     target_task_id: Option<&str>,
     confidence: f64,
@@ -206,7 +206,7 @@ fn non_explicit_fallback(p: &GateParams<'_>, llm_project_id: Option<&str>) -> Op
         .or_else(|| p.default_project_id.clone().filter(|pid| p.known_project_ids.contains(pid)))
 }
 
-pub(crate) fn gate_new(
+fn gate_new(
     request_id: &str,
     llm_project_id: Option<&str>,
     confidence: f64,

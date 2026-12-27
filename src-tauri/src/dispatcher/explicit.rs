@@ -126,64 +126,6 @@ pub(crate) fn strip_control_directives(raw: &str, project_names: &[String]) -> S
     chars_kept.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// 用户写死的硬指令解析（纯函数、0ms、不调模型），仅用于本地显式快路径；
-/// 普通自然语言不解析为硬指令，仍交驻留总控结合会话记忆判断。
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct HardDirectives {
-    pub force_new: bool,
-    pub force_fork: bool,
-    pub session_hint: Option<String>,
-    pub project_name: Option<String>,
-    pub model_tier: Option<String>,
-    pub model_ref: Option<String>,
-}
-
-pub(crate) fn parse_hard_directives(raw: &str, project_names: &[String]) -> HardDirectives {
-    let mut out = HardDirectives::default();
-    for (st, end) in token_spans(raw) {
-        let tok = &raw[st..end];
-        match tok {
-            "/new" => out.force_new = true,
-            "/fork" => out.force_fork = true,
-            "/fast" | "/deep" | "/standard" => {
-                out.model_tier = Some(tok.trim_start_matches('/').to_string());
-            }
-            _ if tok.starts_with("@model:") => {
-                let val = tok.trim_start_matches("@model:").trim();
-                if matches!(val, "fast" | "deep" | "standard") {
-                    out.model_tier = Some(val.to_string());
-                } else if !val.is_empty() && val.chars().count() <= 120 && !val.starts_with('-') {
-                    out.model_ref = Some(val.to_string());
-                }
-            }
-            _ if tok.starts_with('#') && tok.len() > 1 && allowed_at_boundary(raw, st) => {
-                let hint = raw[st + 1..end].trim();
-                if !hint.is_empty() && hint.chars().count() <= 80 && out.session_hint.is_none() {
-                    out.session_hint = Some(hint.to_string());
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let mut names: Vec<&String> = project_names.iter().filter(|n| !n.trim().is_empty()).collect();
-    names.sort_by_key(|n| std::cmp::Reverse(n.chars().count()));
-    for name in names {
-        let needle = format!("@{name}");
-        for (pos, _) in raw.match_indices(&needle) {
-            let after_ok = raw[pos + needle.len()..].chars().next().map(|c| !is_word_like(c)).unwrap_or(true);
-            if allowed_at_boundary(raw, pos) && after_ok {
-                out.project_name = Some(name.clone());
-                break;
-            }
-        }
-        if out.project_name.is_some() {
-            break;
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -212,19 +154,4 @@ mod tests {
         assert!(out.contains("#frag"));
     }
 
-    #[test]
-    fn hard_directives_parse_explicit_markers_and_ignore_email_url() {
-        let h = parse_hard_directives("/new /fast @回测系统 写个回测脚本", &names());
-        assert!(h.force_new);
-        assert_eq!(h.model_tier.as_deref(), Some("fast"));
-        assert_eq!(h.project_name.as_deref(), Some("回测系统"));
-
-        let h2 = parse_hard_directives("帮我看看 #期权面板 进度，发邮件 a@b.com", &names());
-        assert!(!h2.force_new);
-        assert_eq!(h2.session_hint.as_deref(), Some("期权面板"));
-
-        let h3 = parse_hard_directives("参考 https://x.com/#frag 和 @model:ccs-test-id 的实现", &names());
-        assert_eq!(h3.session_hint, None, "URL fragment 不触发 # 指令");
-        assert_eq!(h3.model_ref.as_deref(), Some("ccs-test-id"));
-    }
 }
