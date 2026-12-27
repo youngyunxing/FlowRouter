@@ -93,6 +93,49 @@ fn write_private_tmp(dir: &Path, name_hint: &str, bytes: &[u8]) -> Result<PathBu
     Ok(p)
 }
 
+fn git_output_env(cwd: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<Output, String> {
+    let mut c = Command::new("git");
+    c.args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (k, v) in envs {
+        c.env(k, v);
+    }
+    c.output().map_err(|e| format!("调用 git 失败：{e}"))
+}
+
+fn build_worktree_patch_with_temp_index(wt: &Path, base: &str, tmp_dir: &Path, task_id: &str) -> Result<Vec<u8>, String> {
+    ensure_private_dir(tmp_dir)?;
+    let idx = tmp_dir.join(format!(".merge-idx-{}-{}.tmp", task_id, chrono::Local::now().timestamp_millis()));
+    let idx_str = idx.to_string_lossy().to_string();
+    let _ = fs::remove_file(&idx);
+    let env = [("GIT_INDEX_FILE", idx_str.as_str())];
+    let r = (|| -> Result<Vec<u8>, String> {
+        let rt = git_output_env(wt, &["read-tree", "HEAD"], &env)?;
+        if !rt.status.success() {
+            return Err("临时 index read-tree 失败".to_string());
+        }
+        let add = git_output_env(wt, &["add", "-A"], &env)?;
+        if !add.status.success() {
+            return Err("临时 index add 失败".to_string());
+        }
+        let tree_out = git_output_env(wt, &["write-tree"], &env)?;
+        if !tree_out.status.success() {
+            return Err("临时 write-tree 失败".to_string());
+        }
+        let tree_sha = String::from_utf8_lossy(&tree_out.stdout).trim().to_string();
+        let diff = git_output_env(wt, &["diff", "--binary", "--full-index", base, &tree_sha], &env)?;
+        if !diff.status.success() {
+            return Err("临时 diff 失败".to_string());
+        }
+        Ok(diff.stdout)
+    })();
+    let _ = fs::remove_file(&idx);
+    r
+}
+
 fn same_git_common_dir(project_root: &Path, wt: &Path) -> bool {
     let Ok(a) = git_str(project_root, &["rev-parse", "--path-format=absolute", "--git-common-dir"]) else { return false };
     let Ok(b) = git_str(wt, &["rev-parse", "--path-format=absolute", "--git-common-dir"]) else { return false };
@@ -140,18 +183,9 @@ pub(crate) fn merge_worktrees_to_main_sync(
             continue;
         }
 
-        // intent-to-add：让未跟踪新文件进入 diff，不创建 commit/tree 提交
-        let add_n = git_output(&wt, &["add", "-N", "--", "."]);
-        if !matches!(add_n, Ok(ref o) if o.status.success()) {
-            report.conflicted.push(ConflictedWorktree { task_id: t.task_id.clone(), branch: t.branch.clone(), reason: "读取 worktree 新文件失败".into() });
-            continue;
-        }
+        // 用临时 GIT_INDEX_FILE 生成含未跟踪新文件的完整 diff（绝不再往 worker 真实 index 写 `git add -N` 占位，避免污染 status 与阻止 worktree remove）
         let base = git_str(&wt, &["merge-base", "HEAD", &main_head]).unwrap_or_else(|_| main_head.clone());
-        let patch = git_output(&wt, &["diff", "--binary", "--full-index", &base])
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| o.stdout)
-            .unwrap_or_default();
+        let patch = build_worktree_patch_with_temp_index(&wt, &base, tmp_dir, &t.task_id).unwrap_or_default();
 
         if patch.iter().all(|b| b.is_ascii_whitespace()) {
             report.skipped_empty.push(t.task_id.clone());
@@ -448,6 +482,34 @@ mod tests {
         ok_git(&wt, &["config", "user.email", "test@example.com"]);
         ok_git(&wt, &["config", "user.name", "Test User"]);
         wt
+    }
+
+    #[test]
+    fn merge_does_not_pollute_worker_real_index_with_intent_to_add() {
+        let tmp = temp_dir("wt-merge-no-ita");
+        let repo = tmp.path.join("repo");
+        init_repo(&repo);
+        let tmp_dir = tmp.path.join("priv-tmp");
+        let wt = make_worktree(&repo, "feat-clean-index");
+        fs::write(wt.join("brand_new_uncommitted.txt"), "brand new content in patch\n").unwrap();
+        let status_before = String::from_utf8(test_git(&wt, &["status", "--porcelain"]).stdout).unwrap();
+
+        let targets = vec![WorktreeTarget {
+            task_id: "w-clean".into(),
+            worktree_path: wt.clone(),
+            branch: "feat-clean-index".into(),
+        }];
+        let report = merge_worktrees_to_main_sync(&repo, &targets, &tmp_dir);
+        assert_eq!(report.applied, vec!["w-clean".to_string()], "新文件补丁必须完整合入主工作区：{}", report.summary);
+        assert!(repo.join("brand_new_uncommitted.txt").exists(), "主工作区应包含未跟踪新文件");
+
+        let stage_after = String::from_utf8(test_git(&wt, &["ls-files", "--stage"]).stdout).unwrap();
+        assert!(
+            !stage_after.contains("e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"),
+            "worker 真实 index 绝不能残留 intent-to-add 空 blob 占位：{stage_after}"
+        );
+        let status_after = String::from_utf8(test_git(&wt, &["status", "--porcelain"]).stdout).unwrap();
+        assert_eq!(status_before, status_after, "worker worktree 的 git status 在合并前后必须完全一致（不受索引污染）");
     }
 
     #[test]

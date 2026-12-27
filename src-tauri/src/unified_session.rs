@@ -563,6 +563,22 @@ fn notify_changed(app: &AppHandle) {
     let _ = app.emit("unified-session:changed", ());
 }
 
+/// 供「统一入口驻留主会话」按固定 id 原子 upsert 一条统一会话记录并广播刷新（复用现有锁与落盘清洗）。
+pub(crate) fn upsert_hub_record(app: &AppHandle, rec: UnifiedSessionRecord) -> Result<(), String> {
+    let changed = mutate_records(|list| {
+        if let Some(existing) = list.iter_mut().find(|x| x.id == rec.id) {
+            *existing = rec.clone();
+        } else {
+            list.push(rec.clone());
+        }
+        true
+    })?;
+    if changed {
+        notify_changed(app);
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn unified_session_list_records(limit: Option<usize>) -> Result<Vec<UnifiedSessionRecord>, String> {
     tokio::task::spawn_blocking(move || {

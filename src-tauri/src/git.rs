@@ -1461,38 +1461,67 @@ pub async fn merge_task_worktree(
     .map_err(|e| format!("Merge task panicked: {}", e))?
 }
 
+fn branch_exists_in_repo(repo: &str, branch: &str) -> bool {
+    run_git(repo, &["show-ref", "--verify", "--quiet", &format!("refs/heads/{branch}")])
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+fn remove_task_worktree_sync(cwd: &str, worktree_path: &str, branch: &str, force: bool) -> Result<(), String> {
+    let wt_exists = Path::new(worktree_path).exists();
+    if wt_exists && !force {
+        // 安全默认（合并收尾/普通清理）：绝不硬删未提交或未跟踪改动，分支也只走 -d 已合并删除
+        let st = run_git(worktree_path, &["status", "--porcelain"])?;
+        if st.status.success() && !st.stdout.is_empty() {
+            return Err("worktree 内仍有未提交改动或未跟踪文件，已安全保留未删除；请先合并提交或显式确认丢弃".to_string());
+        }
+    }
+    if wt_exists {
+        let remove_out = if force {
+            run_git(cwd, &["worktree", "remove", "--force", worktree_path])?
+        } else {
+            run_git(cwd, &["worktree", "remove", worktree_path])?
+        };
+        if !remove_out.status.success() {
+            return Err(String::from_utf8_lossy(&remove_out.stderr)
+                .trim()
+                .to_string());
+        }
+    } else {
+        // 目录已被外部清掉但元数据还在：只 prune 元数据，不碰文件
+        let _ = run_git(cwd, &["worktree", "prune"]);
+    }
+
+    if !branch.trim().is_empty() && branch_exists_in_repo(cwd, branch) {
+        let branch_out = if force {
+            run_git(cwd, &["branch", "-D", branch])?
+        } else {
+            run_git(cwd, &["branch", "-d", branch])?
+        };
+        if !branch_out.status.success() {
+            return Err(String::from_utf8_lossy(&branch_out.stderr)
+                .trim()
+                .to_string());
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn remove_task_worktree(
     project_path: String,
     repo_path: Option<String>,
     worktree_path: String,
     branch: String,
+    force_discard: Option<bool>,
 ) -> Result<(), String> {
     let cwd = resolve_repo_path(&project_path, repo_path.as_deref()).await?;
     ensure_path_under_worktrees_root(&cwd, &worktree_path)?;
+    let force = force_discard.unwrap_or(false);
 
-    tokio::task::spawn_blocking(move || -> Result<(), String> {
-        // worktree remove --force 既可移除有未提交修改的工作树，也会清理元数据。
-        let remove_out = run_git(&cwd, &["worktree", "remove", "--force", &worktree_path])?;
-        if !remove_out.status.success() {
-            return Err(String::from_utf8_lossy(&remove_out.stderr)
-                .trim()
-                .to_string());
-        }
-
-        if !branch.trim().is_empty() {
-            // -D 允许删除未合并分支（丢弃语义）。已合并分支也能成功。
-            let branch_out = run_git(&cwd, &["branch", "-D", &branch])?;
-            if !branch_out.status.success() {
-                return Err(String::from_utf8_lossy(&branch_out.stderr)
-                    .trim()
-                    .to_string());
-            }
-        }
-        Ok(())
-    })
-    .await
-    .map_err(|e| format!("Remove worktree task panicked: {}", e))?
+    tokio::task::spawn_blocking(move || remove_task_worktree_sync(&cwd, &worktree_path, &branch, force))
+        .await
+        .map_err(|e| format!("Remove worktree task panicked: {}", e))?
 }
 
 #[derive(serde::Serialize)]
@@ -1580,10 +1609,10 @@ fn accumulate_numstat(stdout: &[u8], additions: &mut i32, deletions: &mut i32) {
 #[cfg(test)]
 mod tests {
     use super::{
-        dir_is_git_repo, discover_git_roots_blocking, git_has_head, git_worktree_root,
-        is_protected_project_relative_path, list_untracked_files, parse_porcelain_z_status,
-        path_to_string, resolve_repo_path_blocking, run_git_check, untracked_files_under_directory,
-        GitFileChange,
+        branch_exists_in_repo, dir_is_git_repo, discover_git_roots_blocking, git_has_head,
+        git_worktree_root, is_protected_project_relative_path, list_untracked_files,
+        parse_porcelain_z_status, path_to_string, remove_task_worktree_sync,
+        resolve_repo_path_blocking, run_git_check, untracked_files_under_directory, GitFileChange,
     };
     use std::{
         fs,
@@ -1864,5 +1893,71 @@ mod tests {
             list_untracked_files(&repo_path).unwrap(),
             vec!["new-file.txt".to_string()]
         );
+    }
+
+    fn init_repo_with_commit(path: &Path) {
+        fs::create_dir_all(path).unwrap();
+        let ok = |args: &[&str]| {
+            let o = Command::new("git").args(args).current_dir(path).output().unwrap();
+            assert!(o.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&o.stderr));
+        };
+        ok(&["init"]);
+        ok(&["config", "user.email", "test@example.invalid"]);
+        ok(&["config", "user.name", "Test"]);
+        ok(&["config", "commit.gpgsign", "false"]);
+        fs::write(path.join("README.md"), "base\n").unwrap();
+        ok(&["add", "README.md"]);
+        ok(&["commit", "-m", "init"]);
+    }
+
+    #[test]
+    fn remove_worktree_safe_default_refuses_dirty_or_untracked_and_never_force_deletes_unmerged_branch() {
+        let tmp = PathBuf::from(std::env::temp_dir()).join(format!("nezha-wt-safe-{}", uuid::Uuid::new_v4()));
+        let repo = tmp.join("repo");
+        init_repo_with_commit(&repo);
+        let repo_s = repo.to_string_lossy().to_string();
+        let wt = repo.join(".nezha").join("worktrees").join("wt-dirty");
+        let wt_s = wt.to_string_lossy().to_string();
+
+        let add = Command::new("git")
+            .args(["worktree", "add", "-b", "feat/dirty", &wt_s])
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(add.status.success(), "{}", String::from_utf8_lossy(&add.stderr));
+
+        // 1) 有未跟踪新文件：force=false 必须拒绝删除，目录与分支都保留
+        fs::write(wt.join("untracked_new.rs"), "important uncommitted work\n").unwrap();
+        let err = remove_task_worktree_sync(&repo_s, &wt_s, "feat/dirty", false).unwrap_err();
+        assert!(err.contains("已安全保留"), "unexpected err: {err}");
+        assert!(wt.join("untracked_new.rs").exists(), "拒绝删除后文件绝不能丢");
+        assert!(branch_exists_in_repo(&repo_s, "feat/dirty"));
+
+        // 2) 目录清干净但分支有未合入 main 的真实 commit：worktree 可移除，但 branch -d 拒绝强删未合并分支
+        fs::remove_file(wt.join("untracked_new.rs")).unwrap();
+        fs::write(wt.join("committed_on_branch.txt"), "branch-only commit\n").unwrap();
+        for args in [
+            vec!["add", "committed_on_branch.txt"],
+            vec!["-c", "user.email=test@example.invalid", "-c", "user.name=Test", "-c", "commit.gpgsign=false", "commit", "-m", "branch only"],
+        ] {
+            let o = Command::new("git").args(&args).current_dir(&wt).output().unwrap();
+            assert!(o.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&o.stderr));
+        }
+        let err2 = remove_task_worktree_sync(&repo_s, &wt_s, "feat/dirty", false).unwrap_err();
+        assert!(branch_exists_in_repo(&repo_s, "feat/dirty"), "未合并分支必须仍在");
+        assert!(!err2.is_empty());
+        assert!(!Path::new(&wt_s).exists(), "干净的 worktree 目录本身可以移除");
+        let show = Command::new("git").args(["show", "feat/dirty:committed_on_branch.txt"]).current_dir(&repo).output().unwrap();
+        assert!(String::from_utf8_lossy(&show.stdout).contains("branch-only commit"), "分支独有提交内容必须完整保留");
+
+        // 3) 只有 force=true（用户显式确认丢弃）才能 -D 删掉未合并分支
+        let add2 = Command::new("git").args(["worktree", "add", "-b", "feat/dirty2", &wt_s]).current_dir(&repo).output().unwrap();
+        assert!(add2.status.success());
+        fs::write(wt.join("temp.txt"), "discard me\n").unwrap();
+        remove_task_worktree_sync(&repo_s, &wt_s, "feat/dirty2", true).unwrap();
+        assert!(!Path::new(&wt_s).exists());
+        assert!(!branch_exists_in_repo(&repo_s, "feat/dirty2"));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

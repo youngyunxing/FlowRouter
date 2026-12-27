@@ -129,6 +129,7 @@ export function ProjectPage({
   renderCollabSessionMain,
   onCollabSteerSubmit,
   onCollabSteerToRun,
+  residentHubEnabled = false,
 }: {
   project: Project;
   visible?: boolean;
@@ -230,6 +231,8 @@ export function ProjectPage({
   onCollabSteerSubmit?: (text: string) => Promise<boolean>;
   /** 右侧时间线卡片「回复继续处理」锁定协同后：直接对指定协同 runId 追问并把回复写回右侧时间线 */
   onCollabSteerToRun?: (runId: string, text: string, opts?: { replyToRecordId?: string }) => Promise<{ ok: boolean; error?: string }>;
+  /** 统一入口使用固定 DeepSeek 的驻留 Claude Code 主会话（连续记忆、后端 FIFO 排队，默认 false 兼容既有调用） */
+  residentHubEnabled?: boolean;
 }) {
   // 会话标签的配色键：按任务 / 本地会话记（见 mainTabs.ts）
   const sessionColorKey = selectedTaskId
@@ -755,6 +758,8 @@ export function ProjectPage({
                   collabRuns={collabRuns}
                   onCollabSteerSubmit={onCollabSteerSubmit}
                   onCollabSteerToRun={onCollabSteerToRun}
+                  residentHubEnabled={residentHubEnabled}
+                  residentHubProjectId={project.id}
                 />
               </ErrorBoundary>
             </div>

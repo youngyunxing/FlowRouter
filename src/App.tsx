@@ -774,12 +774,36 @@ function App() {
       const rawTasks = chunks.flat();
       // 重启不改变会话状态（2026-12-25 用户口径）：退出时后端 APP_EXITING 已保留磁盘原 status；
       // 启动时不再改写为 interrupted，对退出前活跃的任务静默 --resume 接回进程并落回原状态。
-      const { tasks: loadedTasks, changedProjectIds } = preserveActiveTasksOnStartup(rawTasks, activeTaskIds);
-      const startupRestore = selectStartupActiveRestoreTasks(loadedTasks, loadedProjects, activeTaskIds);
+      const { tasks: loadedTasks, changedProjectIds: baseChangedPids } = preserveActiveTasksOnStartup(rawTasks, activeTaskIds);
+      // 启动护栏（2026-12-27）：worktree 目录已不在磁盘上的任务自动清掉 worktreePath/worktreeBranch 并标 discarded，
+      // 防止恢复进程时往已删除目录启动，或内存旧引用再次覆盖磁盘。
+      const wtCheckTasks = loadedTasks.filter((t) => Boolean(t.worktreePath) && t.worktreeDiscarded !== true);
+      const pathExistsMap = new Map<string, boolean>();
+      if (wtCheckTasks.length > 0) {
+        const flags = await invoke<boolean[]>("check_paths_exist", {
+          paths: wtCheckTasks.map((t) => t.worktreePath!),
+        }).catch(() => wtCheckTasks.map(() => true));
+        wtCheckTasks.forEach((t, i) => pathExistsMap.set(t.id, flags[i] !== false));
+      }
+      const staleWtIds = new Set(
+        wtCheckTasks.filter((t) => pathExistsMap.get(t.id) === false).map((t) => t.id),
+      );
+      const reconciledTasks = loadedTasks.map((t) =>
+        staleWtIds.has(t.id)
+          ? { ...t, worktreePath: undefined, worktreeBranch: undefined, worktreeDiscarded: true }
+          : t,
+      );
+      const changedProjectIds = Array.from(
+        new Set([
+          ...baseChangedPids,
+          ...reconciledTasks.filter((t) => staleWtIds.has(t.id)).map((t) => t.projectId),
+        ]),
+      );
+      const startupRestore = selectStartupActiveRestoreTasks(reconciledTasks, loadedProjects, activeTaskIds);
 
       const restoredIds = new Set(startupRestore.map((item) => item.task.id));
       startupResumedTaskIdsRef.current = new Set(restoredIds);
-      const nextTasks = loadedTasks.map((task) =>
+      const nextTasks = reconciledTasks.map((task) =>
         restoredIds.has(task.id)
           ? {
               ...task,
@@ -1205,7 +1229,10 @@ function App() {
     setTasks((prev) => {
       const task = prev.find((x) => x.id === taskId);
       if (!task) return prev;
-      const next = prev.map((x) => (x.id === taskId ? { ...x, worktreeDiscarded: true } : x));
+      // 同时清掉 worktreePath/worktreeBranch（2026-12-27 护栏）：否则后续 resume 还会往已删除的目录起进程
+      const next = prev.map((x) =>
+        x.id === taskId ? { ...x, worktreeDiscarded: true, worktreePath: undefined, worktreeBranch: undefined } : x,
+      );
       persistProjectTasks(task.projectId, next, showToast, formatSaveTasksError);
       return next;
     });
@@ -1224,14 +1251,19 @@ function App() {
         branch: task.worktreeBranch,
         baseBranch: task.baseBranch,
       });
-      // 合并成功后顺手把 worktree 与分支清掉，避免遗留残留
-      await invoke("remove_task_worktree", {
-        projectPath: project.path,
-        repoPath: task.worktreeRepo ?? project.path,
-        worktreePath: task.worktreePath,
-        branch: task.worktreeBranch,
-      }).catch(() => {});
-      markTaskWorktreeDiscarded(taskId);
+      // 合并成功后顺手把 worktree 与分支清掉（安全默认不 force，若仍有未提交内容则如实提醒不标已删）
+      try {
+        await invoke("remove_task_worktree", {
+          projectPath: project.path,
+          repoPath: task.worktreeRepo ?? project.path,
+          worktreePath: task.worktreePath,
+          branch: task.worktreeBranch,
+          forceDiscard: false,
+        });
+        markTaskWorktreeDiscarded(taskId);
+      } catch (e: unknown) {
+        showToast(`分支已合并，但 worktree 暂未删除：${String(e)}`, "warning");
+      }
     } catch (e) {
       showToast(t("toast.worktreeMergeFailed", { error: String(e) }), "error");
     }
@@ -1248,11 +1280,13 @@ function App() {
     });
     if (!ok) return;
     try {
+      // 用户在确认弹窗里已明确选择「丢弃工作树」→ 显式传 forceDiscard: true 走强制丢弃；合并收尾绝不用 true
       await invoke("remove_task_worktree", {
         projectPath: project.path,
         repoPath: task.worktreeRepo ?? project.path,
         worktreePath: task.worktreePath,
         branch: task.worktreeBranch,
+        forceDiscard: true,
       });
       markTaskWorktreeDiscarded(taskId);
     } catch (e) {
@@ -1603,6 +1637,7 @@ function App() {
       repoPath: task.worktreeRepo ?? projectPath,
       worktreePath: task.worktreePath,
       branch: task.worktreeBranch,
+      forceDiscard: false,
     })
       // 删掉的任务记录还留在 tasks.json 里（软删除）—— 工作树没了就必须打上 discarded，
       // 否则从「历史」恢复出来的任务仍会显示「合入 / 丢弃工作树」，点下去只会报错。
@@ -2108,6 +2143,7 @@ function App() {
       const overrideModelId = modelIdOverride ?? task.modelId;
       const nextTask: Task = {
         ...task,
+        worktreePath: task.worktreeDiscarded ? undefined : task.worktreePath,
         status: "pending",
         processAlive: undefined,
         updatedAt: Date.now(),
@@ -2592,6 +2628,7 @@ function App() {
               onOpenCollabHub={(runId) => openCollabSessionInMain(project.id, runId)}
               onCollabSteerSubmit={handleUnifiedCollabSteerFromRight}
               onCollabSteerToRun={sendUnifiedCollabSteerToRun}
+              residentHubEnabled
               onOpenUnifiedRecord={handleOpenUnifiedSessionTarget}
               onUserNavigate={notifyUserNavigate}
             />
