@@ -63,6 +63,15 @@ struct WeChatPersistedState {
     context_tokens: BTreeMap<String, String>,
     #[serde(default)]
     dedup_keys: Vec<String>,
+    /// 每个 user_id 最近一次由入站消息刷新 `context_token` 的时间戳（毫秒）
+    #[serde(default)]
+    context_token_updated_at: BTreeMap<String, i64>,
+    /// 主动发送凭证已失效（`ret=-2, prepare failed`），等待用户在微信给机器人发消息重新激活
+    #[serde(default)]
+    needs_activation: bool,
+    /// 本次过期周期内是否已发过一次性提醒（防每条消息重复轰炸飞书）
+    #[serde(default)]
+    activation_notice_sent: bool,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -75,6 +84,7 @@ pub struct WeChatStatusView {
     pub detail: String,
     pub last_inbound_at: Option<i64>,
     pub last_error: Option<String>,
+    pub needs_activation: bool,
 }
 
 fn default_status() -> WeChatStatusView {
@@ -86,6 +96,72 @@ fn default_status() -> WeChatStatusView {
         detail: "未启用".into(),
         last_inbound_at: None,
         last_error: None,
+        needs_activation: false,
+    }
+}
+
+pub(crate) const WECHAT_ACTIVATION_ERR_TAG: &str = "WECHAT_NEEDS_ACTIVATION";
+
+/// 纯函数：区分「context_token 失效需用户发消息激活」（`ret=-2` + `prepare failed`）与真正的 iLink 限流。
+/// 激活失效等 5–10 分钟不会自愈，必须用户在微信给机器人发一条消息刷新 `context_token`（2026-12-28 用户确认机制）。
+pub(crate) fn is_activation_required_response(ret: i64, errcode: i64, errmsg: &str) -> bool {
+    (ret == -2 || errcode == -2) && errmsg.to_ascii_lowercase().contains("prepare failed")
+}
+
+pub(crate) fn is_wechat_activation_err(err: &str) -> bool {
+    err.contains(WECHAT_ACTIVATION_ERR_TAG)
+}
+
+/// 纯函数：标记进入「需激活」状态（幂等；不动 `activation_notice_sent` 去重位）。
+fn apply_needs_activation_in(st: &mut WeChatPersistedState) {
+    st.needs_activation = true;
+}
+
+/// 纯函数：申领本次过期周期的一次性提醒名额；已发过返回 false（绝不重复刷屏）。
+fn claim_activation_notice_in(st: &mut WeChatPersistedState) -> bool {
+    if st.activation_notice_sent {
+        return false;
+    }
+    st.activation_notice_sent = true;
+    st.needs_activation = true;
+    true
+}
+
+/// 纯函数：收到用户入站消息刷新 token 时清除「需激活」状态；返回是否发生了「过期→恢复」跃迁。
+fn record_inbound_activation_in(st: &mut WeChatPersistedState, user_id: &str, now_ms: i64, has_fresh_token: bool) -> bool {
+    if has_fresh_token {
+        st.context_token_updated_at.insert(user_id.to_string(), now_ms);
+    }
+    if st.needs_activation || st.activation_notice_sent {
+        st.needs_activation = false;
+        st.activation_notice_sent = false;
+        return true;
+    }
+    false
+}
+
+pub(crate) fn note_activation_failure() {
+    let mut st = load_persisted_state();
+    apply_needs_activation_in(&mut st);
+    save_persisted_state(&st);
+    update_status(|s| s.detail = "微信主动发送凭证已失效，待激活期间自动转飞书".into());
+}
+
+pub(crate) fn claim_activation_notice_once() -> bool {
+    let mut st = load_persisted_state();
+    let first = claim_activation_notice_in(&mut st);
+    if first {
+        save_persisted_state(&st);
+    }
+    first
+}
+
+fn clear_activation_state_if_set() {
+    let mut st = load_persisted_state();
+    if st.needs_activation || st.activation_notice_sent {
+        st.needs_activation = false;
+        st.activation_notice_sent = false;
+        save_persisted_state(&st);
     }
 }
 
@@ -104,7 +180,9 @@ fn update_status<F: FnOnce(&mut WeChatStatusView)>(f: F) {
 }
 
 pub(crate) fn get_wechat_status() -> WeChatStatusView {
-    status_slot().lock().clone()
+    let mut s = status_slot().lock().clone();
+    s.needs_activation = load_persisted_state().needs_activation;
+    s
 }
 
 fn wechat_dir() -> Result<PathBuf, String> {
@@ -466,8 +544,20 @@ async fn handle_inbound_message(app: &AppHandle, cfg: &WeChatConfig, m: WeixinMe
     if !ctx_tok.is_empty() {
         state.context_tokens.insert(from.clone(), ctx_tok.clone());
     }
+    // 用户在微信发消息激活：刷新 context_token 时间戳并自动清除「需激活」状态，后续回复恢复走微信
+    let recovered = record_inbound_activation_in(
+        &mut state,
+        &from,
+        chrono::Local::now().timestamp_millis(),
+        !ctx_tok.is_empty(),
+    );
     save_persisted_state(&state);
-    update_status(|s| s.last_inbound_at = Some(chrono::Local::now().timestamp_millis()));
+    update_status(|s| {
+        s.last_inbound_at = Some(chrono::Local::now().timestamp_millis());
+        if recovered {
+            s.detail = "已连接（微信发送通道已激活，正常收发）".into();
+        }
+    });
 
     // 首次本人绑定（TOFU）：仅在配置了「白名单暂空 + 10 分钟绑定窗口有效」时生效，原子消费一次后锁定首条消息发送者
     if cfg.allowed_user_ids.is_empty() && crate::remote_hub::consume_owner_bind_window("wechat") {
@@ -873,10 +963,18 @@ pub(crate) async fn send_wechat_text(user_id: &str, text: &str) -> Result<(), St
         let errcode = resp.get("errcode").and_then(Value::as_i64).unwrap_or(0);
         if ret != 0 || errcode != 0 {
             let errmsg = resp.get("errmsg").and_then(Value::as_str).unwrap_or("");
+            if is_activation_required_response(ret, errcode, errmsg) {
+                note_activation_failure();
+                return Err(format!(
+                    "微信主动发送凭证已失效需重新激活（请在微信给机器人发一条消息激活；{}；ret={ret}, errcode={errcode}）",
+                    WECHAT_ACTIVATION_ERR_TAG
+                ));
+            }
             return Err(format!("微信 sendmessage 被拒（ret={ret}, errcode={errcode}, {}）", truncate_chars(errmsg, 80).0));
         }
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
+    clear_activation_state_if_set();
     Ok(())
 }
 
@@ -984,4 +1082,35 @@ account_id = "acc@im.bot"
         assert!(!err2.contains("super_secret_123"));
         assert!(extract_cc_weixin_from_toml("projects = []").is_err());
     }
+
+    #[test]
+    fn activation_error_classification_and_state_machine_never_confuse_rate_limit() {
+        // 实机日志特征：ret=-2, errcode=0, errmsg="prepare failed" → 需激活而非限流
+        assert!(is_activation_required_response(-2, 0, "prepare failed"));
+        assert!(!is_activation_required_response(-2, 0, "rate limited"));
+        assert!(!is_activation_required_response(0, 0, "prepare failed"));
+
+        let mut st = WeChatPersistedState::default();
+        assert!(!st.needs_activation);
+        assert!(!st.activation_notice_sent);
+
+        // 第一次过期 → 申领提醒 true，第二次同一周期 → false（不刷屏）
+        apply_needs_activation_in(&mut st);
+        assert!(st.needs_activation);
+        assert!(claim_activation_notice_in(&mut st));
+        assert!(!claim_activation_notice_in(&mut st));
+        assert!(!claim_activation_notice_in(&mut st));
+
+        // 用户在微信发消息带新 token → 自动清除过期与提醒去重位并记录刷新时间
+        let recovered = record_inbound_activation_in(&mut st, "u-self", 1_700_000_000_000, true);
+        assert!(recovered);
+        assert!(!st.needs_activation && !st.activation_notice_sent);
+        assert_eq!(st.context_token_updated_at.get("u-self"), Some(&1_700_000_000_000));
+        assert!(!record_inbound_activation_in(&mut st, "u-self", 1_700_000_001_000, true), "幂等不重复报恢复");
+
+        // 旧版 state.json 无新字段也能反序列化（serde default）
+        let legacy: WeChatPersistedState = serde_json::from_str(r#"{"syncBuf":"abc","contextTokens":{}}"#).unwrap();
+        assert!(!legacy.needs_activation && legacy.context_token_updated_at.is_empty());
+    }
+
 }

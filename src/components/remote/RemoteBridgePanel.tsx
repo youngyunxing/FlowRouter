@@ -114,6 +114,11 @@ export function RemoteBridgePanel() {
               {status.wechat.hasToken && <span className="rb-pill">token 已就位</span>}
             </div>
             <div className="rb-help">{status.wechat.detail}</div>
+            {status.wechat.needsActivation && (
+              <div className="rb-help" data-testid="rb-wechat-needs-activation">
+                微信发送凭证待激活：在微信给机器人发任意一句话即可恢复；期间消息自动转飞书，不会漏。
+              </div>
+            )}
             {status.wechat.lastError && <div className="rb-help">最近错误：{status.wechat.lastError}</div>}
             <div className="rb-help">
               发送者白名单：{(status.setup?.wechatAllowedUsersCount ?? 0) > 0 ? `已锁定 ${status.setup?.wechatAllowedUsersCount} 个用户` : "未限定（建议锁定本人）"}

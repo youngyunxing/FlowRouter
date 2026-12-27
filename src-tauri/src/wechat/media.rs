@@ -280,10 +280,18 @@ pub(crate) async fn send_wechat_media(user_id: &str, file_path: &str, caption: O
     let ret = resp.get("ret").and_then(Value::as_i64).unwrap_or(0);
     let errcode = resp.get("errcode").and_then(Value::as_i64).unwrap_or(0);
     if ret != 0 || errcode != 0 {
+        let errmsg = resp.get("errmsg").and_then(Value::as_str).unwrap_or("");
+        // `ret=-2, prepare failed` 是发送凭证失效需用户发消息激活，不是限流，绝不能误导用户「等 5–10 分钟」
+        if crate::wechat::is_activation_required_response(ret, errcode, errmsg) {
+            crate::wechat::note_activation_failure();
+            return Err(format!(
+                "微信发送凭证已失效需重新激活（请在微信给机器人发一条消息激活；{}）",
+                crate::wechat::WECHAT_ACTIVATION_ERR_TAG
+            ));
+        }
         if ret == -2 || errcode == -2 {
             return Err("微信 iLink 发送限流（ret=-2），为保护机器人不被加重处罚未重试，请等 5–10 分钟后再发".into());
         }
-        let errmsg = resp.get("errmsg").and_then(Value::as_str).unwrap_or("");
         return Err(format!("微信 sendmessage 被拒（ret={ret}, errcode={errcode}, {}）", truncate_chars(errmsg, 120).0));
     }
     Ok(format!("已发送{}「{}」", match kind { MediaKind::Image => "图片", MediaKind::Video => "视频", MediaKind::File => "文件" }, file_name))

@@ -620,15 +620,60 @@ fn detect_image_ext(bytes: &[u8]) -> &'static str {
     }
 }
 
-pub(crate) async fn send_remote_text(channel: &str, chat_key: &str, text: &str) -> Result<(), String> {
+/// 纯函数：仅当「微信发送目标是本人私聊」且错误为「发送凭证失效需激活」时才允许自动转飞书本人，
+/// 绝不把他人/外部聊天的回复转去本人飞书，也绝不把真正的限流当成需激活。
+pub(crate) fn should_fallback_wechat_activation_to_feishu(
+    channel: &str,
+    chat_key: &str,
+    self_wechat_user: Option<&str>,
+    err: &str,
+) -> bool {
+    if channel != "wechat" || !crate::wechat::is_wechat_activation_err(err) {
+        return false;
+    }
+    let key = chat_key.trim();
+    if key.is_empty() {
+        return false;
+    }
+    self_wechat_user.map(|u| u.trim() == key).unwrap_or(false)
+}
+
+/// 返回 `(发送结果, 是否由微信降级到了本人飞书)`。降级到本人飞书成功即视为已送达（Ok），
+/// 防止 `pendingReplies` 插回队首反复重试直到超时丢消息。
+pub(crate) async fn send_remote_text_ex(channel: &str, chat_key: &str, text: &str) -> (Result<(), String>, bool) {
     if text.trim().is_empty() {
-        return Ok(());
+        return (Ok(()), false);
     }
     match channel {
-        "wechat" => crate::wechat::send_wechat_text(chat_key, text).await,
-        "feishu" => crate::feishu::send_feishu_text_for_hub(chat_key, text).await,
-        _ => Err(format!("未知远程渠道 {channel}")),
+        "wechat" => {
+            match crate::wechat::send_wechat_text(chat_key, text).await {
+                Ok(()) => (Ok(()), false),
+                Err(e) => {
+                    let self_user = crate::wechat::media::default_self_wechat_user();
+                    if !should_fallback_wechat_activation_to_feishu(channel, chat_key, self_user.as_deref(), &e) {
+                        return (Err(e), false);
+                    }
+                    if crate::wechat::claim_activation_notice_once() {
+                        let _ = crate::feishu::send_feishu_self_text(
+                            "【飞流提醒】微信主动发送凭证已失效：请在微信里给飞流机器人发任意一句话（如「在吗」）重新激活。在你激活前，给你的回复和告警会自动转到飞书发给你，不会漏消息。",
+                        )
+                        .await;
+                    }
+                    let body = format!("[自动转飞书 · 微信待激活]\n{text}");
+                    match crate::feishu::send_feishu_self_text(&body).await {
+                        Ok(()) => (Ok(()), true),
+                        Err(_) => (Err(e), false),
+                    }
+                }
+            }
+        }
+        "feishu" => (crate::feishu::send_feishu_text_for_hub(chat_key, text).await, false),
+        _ => (Err(format!("未知远程渠道 {channel}")), false),
     }
+}
+
+pub(crate) async fn send_remote_text(channel: &str, chat_key: &str, text: &str) -> Result<(), String> {
+    send_remote_text_ex(channel, chat_key, text).await.0
 }
 
 fn upsert_peer(channel: &str, chat_key: &str, context_token: Option<String>, now: i64) {
@@ -1657,9 +1702,18 @@ pub async fn remote_hub_notify_peers(text: String) -> Result<u32, String> {
     })
     .unwrap_or_else(|_| merge_human_notify_peers(&read_state().peers, &wechat_keys, now).1);
     let mut sent = 0u32;
+    let mut feishu_covered_by_fallback = false;
     for p in peers {
-        if send_remote_text(&p.channel, &p.chat_key, &clean).await.is_ok() {
+        // 若前序微信本人消息已因凭证失效转飞书送达，跳过本次循环中后续的飞书目标，防本人飞书收到重复两条
+        if p.channel == "feishu" && feishu_covered_by_fallback {
+            continue;
+        }
+        let (res, fell_back) = send_remote_text_ex(&p.channel, &p.chat_key, &clean).await;
+        if res.is_ok() {
             sent += 1;
+            if fell_back {
+                feishu_covered_by_fallback = true;
+            }
         }
     }
     Ok(sent)
@@ -2124,5 +2178,15 @@ mod tests {
         let (m2, t2) = merge_human_notify_peers(&[fs_peer], &wx_keys, now);
         assert_eq!(t2.len(), 2, "wechat 兜底 + feishu 原有各 1 个");
         assert_eq!(m2.len(), 2);
+    }
+
+    #[test]
+    fn wechat_activation_fallback_only_applies_to_self_and_activation_error() {
+        let activation_err = "微信主动发送凭证已失效需重新激活（WECHAT_NEEDS_ACTIVATION）";
+        assert!(should_fallback_wechat_activation_to_feishu("wechat", "u-self", Some("u-self"), activation_err));
+        assert!(!should_fallback_wechat_activation_to_feishu("wechat", "u-other", Some("u-self"), activation_err), "外部聊天绝不转本人飞书");
+        assert!(!should_fallback_wechat_activation_to_feishu("wechat", "u-self", None, activation_err));
+        assert!(!should_fallback_wechat_activation_to_feishu("wechat", "u-self", Some("u-self"), "微信 iLink 发送限流（ret=-2）"), "真限流不误判为需激活");
+        assert!(!should_fallback_wechat_activation_to_feishu("feishu", "u-self", Some("u-self"), activation_err));
     }
 }

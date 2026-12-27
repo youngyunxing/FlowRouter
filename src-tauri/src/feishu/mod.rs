@@ -518,6 +518,19 @@ pub(crate) async fn send_feishu_media_for_tool(
     media::send_media_to(&cfg, receive_id_type, receive_id, file_path, caption).await
 }
 
+/// 发文本给本人飞书私聊（兼容 App 内运行与 `flow-tool` 独立子进程两种运行环境加载配置）。
+pub(crate) async fn send_feishu_self_text(text: &str) -> Result<(), String> {
+    let mut cfg = config::feishu_dir_prod().map(|d| config::load_config_in(&d)).unwrap_or_default();
+    if cfg.app_id.trim().is_empty() || cfg.app_secret.trim().is_empty() {
+        cfg = rt().lock().config_cache.clone();
+    }
+    if cfg.app_id.trim().is_empty() || cfg.app_secret.trim().is_empty() {
+        return Err("飞书 App ID / App Secret 未配置，无法发送兜底提醒".into());
+    }
+    let oid = default_self_feishu_open_id().ok_or_else(|| "未找到本人飞书 open_id（白名单为空）".to_string())?;
+    ws::send_text_to_open_id(&cfg, &oid, text).await
+}
+
 /// 本人默认飞书 open_id（白名单锁定用户第一个，用于 `flow-tool` 默认发本人私聊）。
 pub(crate) fn default_self_feishu_open_id() -> Option<String> {
     let cfg = config::feishu_dir_prod().map(|d| config::load_config_in(&d)).unwrap_or_default();

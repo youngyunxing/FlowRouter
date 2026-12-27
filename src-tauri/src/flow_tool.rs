@@ -372,7 +372,47 @@ async fn execute_send_file(args: &SendFileArgs) -> (i32, Value) {
     let mut all_ok = true;
     for t in &targets {
         let r = match t.channel.as_str() {
-            "wechat" => crate::wechat::media::send_wechat_media(&t.target_id, &canon_str, args.caption.as_deref()).await,
+            "wechat" => match crate::wechat::media::send_wechat_media(&t.target_id, &canon_str, args.caption.as_deref()).await {
+                Ok(detail) => Ok(detail),
+                Err(e) => {
+                    let self_user = crate::wechat::media::default_self_wechat_user();
+                    let is_self_wx = t.kind == TargetKind::SelfDm
+                        || self_user.as_deref().map(str::trim) == Some(t.target_id.trim());
+                    if is_self_wx && crate::wechat::is_wechat_activation_err(&e) {
+                        // 微信凭证需用户发消息激活（非限流），绝不重试微信；自动把同一文件/caption 转飞书本人私聊
+                        crate::wechat::note_activation_failure();
+                        if crate::wechat::claim_activation_notice_once() {
+                            let _ = crate::feishu::send_feishu_self_text(
+                                "【飞流提醒】微信主动发送凭证已失效：请在微信里给飞流机器人发任意一句话重新激活；激活前发给你的文件会自动转飞书。",
+                            )
+                            .await;
+                        }
+                        if let Some(oid) = defaults.feishu_open_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                            let cap_note = match args.caption.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                                Some(c) => format!("[微信发送凭证已失效自动转飞书]\n{c}"),
+                                None => "微信发送凭证已失效，本文件已自动从微信转飞书送达（在微信给机器人发条消息可恢复微信）".to_string(),
+                            };
+                            match crate::feishu::send_feishu_media_for_tool("open_id", oid, &canon_str, Some(&cap_note)).await {
+                                Ok(detail) => {
+                                    results.push(json!({
+                                        "channel": "feishu",
+                                        "fallbackFrom": "wechat",
+                                        "targetLabel": "本人飞书单聊（微信待激活自动转飞书）",
+                                        "ok": true,
+                                        "detail": detail,
+                                    }));
+                                    continue;
+                                }
+                                Err(fe_err) => Err(format!("{e}；自动转飞书也失败：{fe_err}")),
+                            }
+                        } else {
+                            Err(e)
+                        }
+                    } else {
+                        Err(e)
+                    }
+                }
+            },
             "feishu" => crate::feishu::send_feishu_media_for_tool(&t.feishu_id_type, &t.target_id, &canon_str, args.caption.as_deref()).await,
             other => Err(format!("未知渠道 {other}")),
         };
@@ -719,4 +759,21 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn activation_media_fallback_policy_never_redirects_external_targets() {
+        // 用与 execute_send_file 完全一致的判定式验证
+        let self_user = Some("wx-self");
+        let check = |kind: TargetKind, tid: &str, err: &str| {
+            let is_self_wx = kind == TargetKind::SelfDm || self_user.map(str::trim) == Some(tid.trim());
+            is_self_wx && crate::wechat::is_wechat_activation_err(err)
+        };
+        let act_err = "微信发送凭证已失效（WECHAT_NEEDS_ACTIVATION）";
+        assert!(check(TargetKind::SelfDm, "wx-self", act_err));
+        assert!(check(TargetKind::OriginReply, "wx-self", act_err));
+        assert!(!check(TargetKind::External, "wx-other", act_err), "外部联系人绝不自动转到本人飞书");
+        assert!(!check(TargetKind::OriginReply, "wx-group-other", act_err));
+        assert!(!check(TargetKind::SelfDm, "wx-self", "微信 iLink 发送限流（ret=-2）"), "限流不转飞书乱发");
+    }
+
 }
