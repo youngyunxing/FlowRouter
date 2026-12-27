@@ -4,7 +4,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -188,7 +188,6 @@ pub(crate) fn try_enqueue_tx<T>(
 
 pub(crate) struct TelemetryHandle {
     tx: mpsc::SyncSender<WriterMsg>,
-    retention_days: std::sync::Arc<AtomicU32>,
     dropped: std::sync::Arc<AtomicU64>,
     thread: Mutex<Option<thread::JoinHandle<()>>>,
 }
@@ -196,19 +195,15 @@ pub(crate) struct TelemetryHandle {
 impl TelemetryHandle {
     pub(crate) fn start(root: PathBuf, initial_retention_days: u32) -> std::sync::Arc<Self> {
         let (tx, rx) = mpsc::sync_channel::<WriterMsg>(4096);
-        let retention = std::sync::Arc::new(AtomicU32::new(initial_retention_days));
         let dropped = std::sync::Arc::new(AtomicU64::new(0));
 
-        let thread_retention = std::sync::Arc::clone(&retention);
+        let thread_retention = initial_retention_days;
         let thread_dropped = std::sync::Arc::clone(&dropped);
         let handle = thread::Builder::new()
             .name("nezha-telemetry-writer".to_string())
             .spawn(move || {
                 let core = WriterCore::new(root);
-                let _ = core.cleanup_retention(
-                    thread_retention.load(Ordering::Relaxed),
-                    today_local(),
-                );
+                let _ = core.cleanup_retention(thread_retention, today_local());
                 let mut last_clean_day = today_local();
                 while let Ok(msg) = rx.recv() {
                     match msg {
@@ -216,10 +211,7 @@ impl TelemetryHandle {
                             let now = Local::now().timestamp_millis();
                             let today = today_local();
                             if today != last_clean_day {
-                                let _ = core.cleanup_retention(
-                                    thread_retention.load(Ordering::Relaxed),
-                                    today,
-                                );
+                                let _ = core.cleanup_retention(thread_retention, today);
                                 last_clean_day = today;
                             }
                             if core.write_event_at(&env, now).is_err() {
@@ -237,7 +229,6 @@ impl TelemetryHandle {
 
         std::sync::Arc::new(Self {
             tx,
-            retention_days: retention,
             dropped,
             thread: Mutex::new(Some(handle)),
         })
@@ -245,10 +236,6 @@ impl TelemetryHandle {
 
     pub(crate) fn send_event(&self, env: Value) -> bool {
         try_enqueue_tx(&self.tx, WriterMsg::Event(env), &self.dropped)
-    }
-
-    pub(crate) fn set_retention_days(&self, days: u32) {
-        self.retention_days.store(days, Ordering::Relaxed);
     }
 
     pub(crate) fn dropped_count(&self) -> u64 {

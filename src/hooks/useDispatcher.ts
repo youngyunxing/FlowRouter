@@ -9,7 +9,6 @@ import type {
   Task,
 } from "../types";
 import { isDispatcherToggleShortcut } from "../shortcuts";
-import { parseCommitIntent } from "../utils/nlIntent";
 import {
   DispatchExecutor,
   type DispatchCreateTaskInput,
@@ -33,10 +32,14 @@ export interface UseDispatcherArgs {
   notify: (message: string, tone: "success" | "warning" | "error" | "info") => void;
   /** 多模型协同默认开启：自然语言/复杂需求自动进入协同（返回 true 或协同 runId 表示已接管） */
   autoCollab?: (args: { decision: RouteDecision; prompt: string; modelId?: string }) => Promise<boolean | string>;
-  /** 用户自然语言说「提交」时自动 commit 并合并收尾（旧路由模式在 submit 前拦截；驻留总控模式由主会话判断为 commit_merge 后执行） */
+  /** 驻留总控判断为 commit_merge 时执行自动 commit + 合并收尾 */
   commitAndMerge?: (text: string, opts?: { projectId?: string | null }) => Promise<{ ok: boolean; message: string }>;
-  /** 统一入口是否由驻留总控主会话判断全部意图（含「提交」）：为 true 时 submit 不再本地拦截提交指令，统一交给 dispatcher_decide */
-  residentHubEnabled?: boolean;
+  /** 驻留总控判断为 steer_collab 时把指令交给对应协同总控 */
+  steerCollab?: (
+    runId: string,
+    instruction: string,
+    opts?: { displayPrompt?: string; replyToRecordId?: string | null },
+  ) => Promise<{ ok: boolean; error?: string; replyText?: string }>;
 }
 
 export interface UseDispatcherResult {
@@ -54,7 +57,6 @@ export interface UseDispatcherResult {
   feedback: (correction: Parameters<DispatchExecutor["sendFeedback"]>[0]) => Promise<void>;
   cancelQueued: (id: string) => void;
   dismissConfirm: () => void;
-  executeRemoteDecision: (decision: RouteDecision, prompt: string) => Promise<void>;
   clearBanner: () => void;
   jumpToTaskOnly: (projectId: string, taskId: string) => void;
 }
@@ -89,13 +91,7 @@ export function useDispatcher(args: UseDispatcherArgs): UseDispatcherResult {
       createTask: (input) => argsRef.current.createTask(input),
       forkTask: (sourceTaskId, name) => argsRef.current.forkTask(sourceTaskId, name),
       decide: (request) => invoke("dispatcher_decide", { request }),
-      recordExecution: (input) =>
-        invoke("dispatcher_record_execution", { input }).then(() => {
-          // 旁路上报给飞书适配器：后端只处理在飞书 pending 表内的 requestId，桌面请求立即忽略返回
-          if (input.requestId) {
-            void invoke("feishu_report_execution", { input }).catch(() => {});
-          }
-        }),
+      recordExecution: (input) => invoke("dispatcher_record_execution", { input }).then(() => {}),
       sendFeedback: (requestId, correction) =>
         invoke("dispatcher_feedback", { requestId, correction }),
       notify: (message, tone) => argsRef.current.notify(message, tone),
@@ -117,6 +113,10 @@ export function useDispatcher(args: UseDispatcherArgs): UseDispatcherResult {
         if (!argsRef.current.commitAndMerge) return { ok: false, message: "当前环境未开启自动提交。" };
         return argsRef.current.commitAndMerge(text, opts);
       },
+      steerCollab: async (runId, instruction, opts) => {
+        if (!argsRef.current.steerCollab) return { ok: false, error: "协同总控暂不可用。" };
+        return argsRef.current.steerCollab(runId, instruction, opts);
+      },
     }),
     [],
   );
@@ -137,15 +137,6 @@ export function useDispatcher(args: UseDispatcherArgs): UseDispatcherResult {
           })
           .catch(() => {});
       };
-      attach(
-        listen<{ decision?: RouteDecision; originChannel?: string }>("dispatcher:execute", (ev) => {
-          if (disposed) return;
-          const d = ev.payload?.decision;
-          if (d && d.requestId) {
-            void executor.executePrecomputedDecision(d, d.cleanPrompt ?? "", "feishu");
-          }
-        }),
-      );
       attach(
         listen<{ decision?: RouteDecision; remote?: { channel: string; chatKey: string; userText: string; requestId: string } }>("remote-hub:execute", (ev) => {
           if (disposed) return;
@@ -209,19 +200,6 @@ export function useDispatcher(args: UseDispatcherArgs): UseDispatcherResult {
       const content = (text ?? draft).trim();
       if (!content || executor.getSnapshot().phase === "routing") return;
 
-      // 旧路由模式：用户说「提交」→ 本地自动 commit + 合并收尾；驻留总控模式：全部交给主会话判断（action=commit_merge）
-      if (!argsRef.current.residentHubEnabled && parseCommitIntent(content)) {
-        if (!argsRef.current.commitAndMerge) return;
-        try {
-          const res = await argsRef.current.commitAndMerge(content);
-          argsRef.current.notify(res.message, res.ok ? "success" : "warning");
-          if (res.ok) setDraft("");
-        } catch (err) {
-          argsRef.current.notify(`自动提交失败：${String(err)}`, "error");
-        }
-        return;
-      }
-
       const hint = argsRef.current.activeProjectId;
       setDraft("");
       await executor.submitPrompt(content, hint, "desktop");
@@ -272,17 +250,6 @@ export function useDispatcher(args: UseDispatcherArgs): UseDispatcherResult {
     async (taskId: string, text: string, opts?: { replyToRecordId?: string }) => {
       const content = text.trim();
       if (!content) return { ok: false, error: "请先输入要追问的内容。" };
-      // 定向追问某条任务时保持旧的「提交」快捷语义：走自动 commit 收尾，不当普通消息发给任务会话
-      if (parseCommitIntent(content)) {
-        if (!argsRef.current.commitAndMerge) return { ok: false, error: "当前环境未开启自动提交。" };
-        try {
-          const res = await argsRef.current.commitAndMerge(content);
-          argsRef.current.notify(res.message, res.ok ? "success" : "warning");
-          return res.ok ? { ok: true } : { ok: false, error: res.message };
-        } catch (err) {
-          return { ok: false, error: `自动提交失败：${String(err)}` };
-        }
-      }
       return executor.followUpOnTask(taskId, content, opts);
     },
     [executor],
@@ -301,9 +268,6 @@ export function useDispatcher(args: UseDispatcherArgs): UseDispatcherResult {
     feedback,
     cancelQueued,
     dismissConfirm,
-    async executeRemoteDecision(decision, prompt) {
-      await executor.executePrecomputedDecision(decision, prompt, "feishu");
-    },
     clearBanner,
     jumpToTaskOnly,
   };

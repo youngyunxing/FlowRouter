@@ -4,21 +4,19 @@ use std::collections::HashSet;
 
 use serde_json::Value;
 
-use super::explicit::ExplicitParse;
 use super::index::{sanitize_snippet, ScoredCard, SessionCard};
 use super::router::LlmRouteOut;
 use super::types::{
     RouteCandidate, RouteDecision, ACT_CLARIFY, ACT_COMMIT, ACT_CONTINUE, ACT_FORK, ACT_NEW, ACT_RESUME,
+    ACT_STEER_COLLAB,
 };
 
 pub(crate) const AUTO_CONFIDENCE: f64 = 0.85;
 
 pub(crate) struct GateParams<'a> {
-    pub explicit: &'a ExplicitParse,
-    pub explicit_project_id: Option<String>,
+    /// 仅 fork 动作需要确认语义（由 gate_llm ACT_FORK 分支临时置 true）
+    pub fork_requested: bool,
     pub context_project_id: Option<String>,
-    pub model_tier: Option<String>,
-    pub model_id: Option<String>,
     pub candidates: &'a [ScoredCard],
     pub all_cards: &'a [SessionCard],
     pub known_project_ids: &'a HashSet<String>,
@@ -88,7 +86,7 @@ fn base_decision(
     confidence: f64,
     reason: &str,
     candidates: Vec<RouteCandidate>,
-    p: &GateParams<'_>,
+    _p: &GateParams<'_>,
 ) -> RouteDecision {
     RouteDecision {
         request_id: request_id.to_string(),
@@ -99,13 +97,16 @@ fn base_decision(
         reason: sanitize_snippet(reason, 200),
         candidates,
         task_name: None,
-        model_tier: p.model_tier.clone(),
-        model_id: p.model_id.clone(),
+        model_tier: None,
+        model_id: None,
         difficulty: None,
         risk: None,
         auto_execute: false,
         block_reason: None,
         clean_prompt: None,
+        workflow: None,
+        explicit_model: None,
+        collab_run_id: None,
     }
 }
 
@@ -118,7 +119,7 @@ fn gate_target(
 ) -> RouteDecision {
     let cands = top_session_candidates(p.candidates, 5);
 
-    if p.explicit.force_fork {
+    if p.fork_requested {
         if let Some(target) = target_task_id.and_then(|tid| p.all_cards.iter().find(|c| c.task_id == tid)) {
             let mut d = base_decision(request_id, ACT_FORK, 1.0, reason, cands, p);
             d.task_id = Some(target.task_id.clone());
@@ -179,14 +180,10 @@ fn gate_target(
 }
 
 /// 新建项目解析（确定性顺序）：
-/// 1. 显式 `@项目`（用户明确指定，未信任也如实返回触发 `untrusted_dir`）；
-/// 2. LLM 明确给出的已知项目（非显式来源仅在已通过 Claude 信任确认时采纳）；
-/// 3. 入口上下文 `context_project_id`（非显式来源仅在已信任时采纳，避免卡信任弹窗）；
-/// 4. `default_project_id`（预计算的已信任最近活跃项目；若全员未信任则用它触发 `untrusted_dir` 明示）。
+/// 1. 驻留总控明确给出的已知项目（仅在已通过 Claude 信任确认时采纳）；
+/// 2. 入口上下文 `context_project_id`（仅在已信任时采纳，避免卡信任弹窗）；
+/// 3. `default_project_id`（预计算的已信任最近活跃项目；若全员未信任则用它触发 `untrusted_dir` 明示）。
 fn resolve_new_project_id(p: &GateParams<'_>, llm_project_id: Option<&str>) -> Option<String> {
-    if let Some(ex) = p.explicit_project_id.as_ref().filter(|pid| p.known_project_ids.contains(*pid)) {
-        return Some(ex.clone());
-    }
     let non_explicit_candidates = [
         llm_project_id.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
         p.context_project_id.clone(),
@@ -251,25 +248,7 @@ fn gate_new(
     d
 }
 
-pub(crate) fn decide_direct_target(
-    request_id: &str,
-    target_task_id: Option<&str>,
-    confidence: f64,
-    reason: &str,
-    p: &GateParams<'_>,
-) -> RouteDecision {
-    gate_target(request_id, target_task_id, confidence, reason, p)
-}
 
-pub(crate) fn decide_direct_new(
-    request_id: &str,
-    project_id: Option<&str>,
-    confidence: f64,
-    reason: &str,
-    p: &GateParams<'_>,
-) -> RouteDecision {
-    gate_new(request_id, project_id, confidence, reason, None, None, None, p)
-}
 
 pub(crate) fn decide_clarify_manual(
     request_id: &str,
@@ -379,15 +358,10 @@ pub(crate) fn gate_llm(
             p,
         ),
         ACT_FORK => {
-            // LLM 建议 fork 默认不自动执行；仅低置信不确定时由默认新建策略接管，显式确认语义不变
-            let mut p2_explicit = p.explicit.clone();
-            p2_explicit.force_fork = true;
+            // fork 仍需用户确认（fork_confirm 硬门）；非自动执行
             let p2 = GateParams {
-                explicit: &p2_explicit,
-                explicit_project_id: p.explicit_project_id.clone(),
+                fork_requested: true,
                 context_project_id: p.context_project_id.clone(),
-                model_tier: p.model_tier.clone(),
-                model_id: p.model_id.clone(),
                 candidates: p.candidates,
                 all_cards: p.all_cards,
                 known_project_ids: p.known_project_ids,
@@ -423,6 +397,13 @@ pub(crate) fn gate_llm(
             } else {
                 d.block_reason = Some("project_unresolved".to_string());
             }
+            d
+        }
+        ACT_STEER_COLLAB => {
+            // 指挥已有协同：不派给任务会话，由前端把 cleanPrompt 交给对应协同总控（runId 由 dispatcher 校验后填入）
+            let mut d = base_decision(request_id, ACT_STEER_COLLAB, out.confidence, &out.reason, top_session_candidates(p.candidates, 5), p);
+            d.auto_execute = true;
+            d.block_reason = None;
             d
         }
         _ => decide_clarify_manual(request_id, &out.reason, "low_confidence", p),
@@ -479,7 +460,6 @@ mod tests {
     }
 
     struct Fixture {
-        explicit: ExplicitParse,
         candidates: Vec<ScoredCard>,
         all_cards: Vec<SessionCard>,
         known: HashSet<String>,
@@ -489,11 +469,8 @@ mod tests {
     impl Fixture {
         fn params(&self) -> GateParams<'_> {
             GateParams {
-                explicit: &self.explicit,
-                explicit_project_id: self.explicit.project_name.clone().map(|_| "p1".to_string()),
+                fork_requested: false,
                 context_project_id: None,
-                model_tier: self.explicit.model_tier.clone(),
-                model_id: None,
                 candidates: &self.candidates,
                 all_cards: &self.all_cards,
                 known_project_ids: &self.known,
@@ -510,7 +487,6 @@ mod tests {
             reason: "命中".into(),
         };
         Fixture {
-            explicit: ExplicitParse::default(),
             candidates: vec![sc.clone()],
             all_cards: vec![sc.card.clone(), card("t-input", "p1", "input_required", true), card("t-dead-link", "p1", "interrupted", true)],
             known: ["p1".to_string(), "p2".to_string()].into_iter().collect(),
@@ -600,8 +576,8 @@ mod tests {
     }
 
     #[test]
-    fn llm_chosen_project_beats_context_hint_while_explicit_at_wins() {
-        let mut f = fixture("idle", true);
+    fn llm_chosen_project_beats_context_hint() {
+        let f = fixture("idle", true);
         // 场景：人在 p1 项目里输入「去 p2 项目新建…」，projectIdHint=p1，LLM 选 p2 → 必须落 p2
         let mut p = f.params();
         p.context_project_id = Some("p1".to_string());
@@ -614,26 +590,6 @@ mod tests {
         let d_fallback = gate_llm("r2", llm(ACT_NEW, None, None, 0.92), &p);
         assert_eq!(d_fallback.project_id.as_deref(), Some("p1"), "context hint used as fallback when LLM gives none");
         assert!(d_fallback.auto_execute);
-
-        // 用户显式 @项目 始终最高优先
-        f.explicit.project_name = Some("项目一".to_string());
-        let mut p_explicit = f.params();
-        p_explicit.context_project_id = Some("p2".to_string());
-        let d_explicit = gate_llm("r3", llm(ACT_NEW, None, Some("p2"), 0.95), &p_explicit);
-        assert_eq!(d_explicit.project_id.as_deref(), Some("p1"), "explicit @project always wins");
-    }
-
-    #[test]
-    fn explicit_model_tier_overrides_and_unknown_model_id_ignored() {
-        let mut f = fixture("idle", true);
-        f.explicit.model_tier = Some("deep".to_string());
-        f.explicit.model_ref = Some("not-in-whitelist".to_string());
-        let p_base = f.params();
-        assert_eq!(p_base.model_tier.as_deref(), Some("deep"));
-        assert_eq!(p_base.model_id, None);
-        let d = gate_llm("r", llm(ACT_CONTINUE, Some("t1"), None, 0.95), &p_base);
-        assert_eq!(d.model_tier.as_deref(), Some("deep"));
-        assert_eq!(d.model_id, None, "model id never taken from LLM or unverified string");
     }
 
     #[test]
@@ -711,16 +667,11 @@ mod tests {
         assert_eq!(d_dead.block_reason.as_deref(), Some("process_alive"));
         assert!(!d_dead.auto_execute);
 
-        // 显式分叉确认：fork_confirm 保留确认不转普通新建
-        let mut fx_explicit = f.explicit.clone();
-        fx_explicit.force_fork = true;
+        // 分叉确认：fork_confirm 保留确认不转普通新建
         let fx = f.all_cards.iter().find(|c| c.task_id == "t1").unwrap();
         let p_fx = GateParams {
-            explicit: &fx_explicit,
-            explicit_project_id: None,
+            fork_requested: true,
             context_project_id: None,
-            model_tier: None,
-            model_id: None,
             candidates: &f.candidates,
             all_cards: &f.all_cards,
             known_project_ids: &f.known,
@@ -752,14 +703,10 @@ mod resident_commit_tests {
     fn commit_merge_action_selects_known_or_context_project_and_autoxecutes() {
         let known: HashSet<String> = ["p1".to_string(), "p2".to_string()].into_iter().collect();
         let trusted = known.clone();
-        let explicit = ExplicitParse::default();
         let ctx: Option<String> = Some("p2".to_string());
         let p = GateParams {
-            explicit: &explicit,
-            explicit_project_id: None,
+            fork_requested: false,
             context_project_id: ctx.clone(),
-            model_tier: None,
-            model_id: None,
             candidates: &[],
             all_cards: &[],
             known_project_ids: &known,

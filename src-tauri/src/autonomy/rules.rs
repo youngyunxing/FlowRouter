@@ -167,8 +167,8 @@ pub(crate) struct GateFlags {
 }
 
 impl GateFlags {
-    pub(crate) fn from_settings(s: &crate::app_settings::AppSettings) -> Self {
-        Self { inject_enabled: s.autonomy_rule_inject_enabled, native_sync_enabled: s.autonomy_rule_native_sync }
+    pub(crate) fn from_settings(_s: &crate::app_settings::AppSettings) -> Self {
+        Self { inject_enabled: true, native_sync_enabled: true }
     }
 }
 
@@ -721,10 +721,6 @@ pub(crate) fn consider_candidates_production(candidates: &[RuleCandidateInput], 
         Ok(b) => b,
         Err(_) => return Vec::new(),
     };
-    let s = crate::app_settings::load_settings_internal();
-    if !s.autonomy_rule_capture_enabled {
-        return Vec::new();
-    }
     let known: Vec<(String, String)> = crate::storage::load_projects()
         .unwrap_or_default()
         .into_iter()
@@ -735,7 +731,7 @@ pub(crate) fn consider_candidates_production(candidates: &[RuleCandidateInput], 
         candidates,
         project_id,
         &known,
-        GateFlags::from_settings(&s),
+        GateFlags { inject_enabled: true, native_sync_enabled: true },
         Local::now().timestamp_millis(),
     )
     .unwrap_or_default()

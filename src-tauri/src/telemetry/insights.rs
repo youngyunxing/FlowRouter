@@ -619,7 +619,7 @@ pub(crate) fn maybe_schedule_weekly_review(telemetry_root: &Path) {
     let root = telemetry_root.to_path_buf();
     tauri::async_runtime::spawn(async move {
         let s = crate::app_settings::load_settings_internal();
-        if !s.telemetry_weekly_review || !s.telemetry_enabled {
+        if !s.telemetry_enabled {
             return;
         }
         let root_c = root.clone();

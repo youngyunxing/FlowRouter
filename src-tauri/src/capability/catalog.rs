@@ -606,7 +606,7 @@ async fn audit_local_item_impl(key: String, run_g1: Option<bool>) -> Result<Audi
     .map_err(|e| e.to_string())??
     .ok_or_else(|| format!("未找到本机能力：{key}"))?;
 
-    let want_g1 = run_g1.unwrap_or(crate::app_settings::load_settings_internal().autonomy_auto_audit_enabled);
+    let want_g1 = run_g1.unwrap_or(true);
     let base = super::capability_root()?;
     let audits_dir = base.join("audits");
     let version = item.version.clone().unwrap_or_else(|| "local".to_string());

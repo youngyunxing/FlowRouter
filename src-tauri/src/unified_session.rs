@@ -448,10 +448,11 @@ pub(crate) fn close_task_waiting_records(app: &AppHandle, task_id: &str, note: &
     }
 }
 
-/// 纯函数：剔除历史遗留的 `source == "terminal"` 记录（统一会话只保留统一入口来源），返回是否剔除了条目。
-pub(crate) fn prune_terminal_records(list: &mut Vec<UnifiedSessionRecord>) -> bool {
+/// 纯函数：剔除已退役来源（`terminal` 旧终端直聊、`unified_hub` 旧版驻留直连执行卡），
+/// 统一会话只保留当前统一入口派发/协同记录；返回是否剔除了条目。
+pub(crate) fn prune_retired_records(list: &mut Vec<UnifiedSessionRecord>) -> bool {
     let before = list.len();
-    list.retain(|r| r.source != "terminal");
+    list.retain(|r| r.source != "terminal" && r.source != "unified_hub");
     list.len() != before
 }
 
@@ -546,8 +547,8 @@ fn mutate_records<F: FnOnce(&mut Vec<UnifiedSessionRecord>) -> bool>(f: F) -> Re
     let path = records_file_path()?;
     let mut list: Vec<UnifiedSessionRecord> = read_json_from(&path, Vec::new());
     let mut changed = f(&mut list);
-    // 写盘顺手清理旧 terminal 记录与数字占位标题；即便本轮返回 false 只要清了旧数据也算有变更触发前端刷新
-    if prune_terminal_records(&mut list) {
+    // 写盘顺手清理已退役来源记录与数字占位标题；即便本轮返回 false 只要清了旧数据也算有变更触发前端刷新
+    if prune_retired_records(&mut list) {
         changed = true;
     }
     if backfill_numeric_placeholder_titles_from_storage(&mut list) {
@@ -569,7 +570,7 @@ pub async fn unified_session_list_records(limit: Option<usize>) -> Result<Vec<Un
         let _guard = store_lock().lock();
         let path = records_file_path()?;
         let mut list: Vec<UnifiedSessionRecord> = read_json_from(&path, Vec::new());
-        let mut changed = prune_terminal_records(&mut list);
+        let mut changed = prune_retired_records(&mut list);
         if backfill_numeric_placeholder_titles_from_storage(&mut list) {
             changed = true;
         }
@@ -822,7 +823,13 @@ mod tests {
         legacy.reply_text = None;
         legacy.finished_at = None;
         list.push(legacy);
-        assert!(prune_terminal_records(&mut list));
+        // 旧 unified_hub 直连执行卡也一并退役清理
+        let mut legacy_hub = list[0].clone();
+        legacy_hub.id = "us_old_hub".into();
+        legacy_hub.source = "unified_hub".into();
+        legacy_hub.status = "completed".into();
+        list.push(legacy_hub);
+        assert!(prune_retired_records(&mut list));
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].id, "us_old_u");
         assert!(record_turn_reply_in(&mut list, &t, 10_000), "统一入口发出的记录仍正常 FIFO 回填回复");

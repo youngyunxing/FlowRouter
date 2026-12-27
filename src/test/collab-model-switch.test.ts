@@ -41,7 +41,7 @@ function mkRun(overrides: Partial<CollabRunRecord> = {}): CollabRunRecord {
     difficulty: 4,
     stage: "executing",
     statusNote: "执行中",
-    limits: { maxSubtasks: 4, maxFixRounds: 10, maxDurationMinutes: 0, maxTotalTokens: 10000, maxEstimatedCostUsd: 5 },
+    limits: { maxSubtasks: 4 },
     parallelWorkers: true,
     verifyCommand: null,
     allowVerify: false,
@@ -56,8 +56,7 @@ function mkRun(overrides: Partial<CollabRunRecord> = {}): CollabRunRecord {
     updatedAt: 1,
     stageStartedAt: 1,
     executorStartedAt: 1,
-    budgetWindowStartedAt: 1,
-    budgetPauseReason: null,
+    pauseReason: null,
     pausedFromStage: null,
     error: null,
     usedTotalTokens: 0,
@@ -260,7 +259,7 @@ describe("会话级切模型与僵尸 running 解卡", () => {
     const t1 = mkTask("w1", "QMT 数据源接入", "idle");
     const t2 = mkTask("w2", "策略回测与展示", "input_required");
     const h = makeSwitchHarness({ tasks: [t1, t2] });
-    const run = mkRun({ stage: "paused_budget", pausedFromStage: "executing", budgetPauseReason: "需要确认：子 Agent 等待提问" });
+    const run = mkRun({ stage: "paused", pausedFromStage: "executing", pauseReason: "需要确认：子 Agent 等待提问" });
     (h.runner as unknown as { emit: (runs: CollabRunRecord[]) => void }).emit([run]);
 
     const res = await h.runner.steerFromUser("run_model_sw", "切换到 DeepSeek 继续");
@@ -285,9 +284,9 @@ describe("会话级切模型与僵尸 running 解卡", () => {
     });
     const run = mkRun({
       runId: "run_ckpt_stall",
-      stage: "paused_budget",
+      stage: "paused",
       pausedFromStage: "executing",
-      budgetPauseReason: "用户手动暂停",
+      pauseReason: "用户手动暂停",
       activeTargetTaskIds: [],
       pendingSteers: [{ taskId: "w1", instruction: "把报告配色调成深色", urgency: "checkpoint", createdAt: 555 }],
     });
@@ -325,10 +324,10 @@ describe("会话级切模型与僵尸 running 解卡", () => {
 
     const h = makeSwitchHarness();
     const recovered = h.runner.hydrate([mkRun({ runId: "run_deferred_gate", stage: "executing" })], { autoResume: false });
-    expect(recovered[0].stage).toBe("paused_budget");
+    expect(recovered[0].stage).toBe("paused");
     await new Promise((r) => setTimeout(r, 30));
-    // autoResume:false 时没有自动 resumeRun（恢复出来的 paused_budget 保持不动，切模型回调未被触发）
-    expect(h.runner.getRun("run_deferred_gate")?.stage).toBe("paused_budget");
+    // autoResume:false 时没有自动 resumeRun（恢复出来的 paused 保持不动，切模型回调未被触发）
+    expect(h.runner.getRun("run_deferred_gate")?.stage).toBe("paused");
     expect(h.restartCalls).toHaveLength(0);
 
     // 模拟 App 启动恢复队列跑完后（autoResumeReady 变 true）手动触发 resumeRun → 立即泵队列/恢复执行

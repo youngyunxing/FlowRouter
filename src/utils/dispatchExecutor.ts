@@ -20,7 +20,6 @@ import {
   QUEUE_MAX_AGE_MS,
   resolveModelIdForDispatch,
 } from "./dispatchExec";
-import { decideWorkflowMode, hasExplicitModelCommand, parseModelIntent } from "./nlIntent";
 import { collabShortTitle } from "./collabLogic";
 
 export interface ViewSnapshot {
@@ -130,6 +129,12 @@ export interface DispatcherDeps {
   autoCollab?: (args: { decision: RouteDecision; prompt: string; modelId?: string }) => Promise<boolean | string>;
   /** 驻留总控判断为 commit_merge 时执行既有自动提交合并（返回真实结果文案，桌面 toast / 远程回推共用） */
   commitAndMerge?: (text: string, opts?: { projectId?: string | null }) => Promise<{ ok: boolean; message: string }>;
+  /** 驻留总控判断为 steer_collab 时把指令交给对应协同总控（写入统一会话卡并返回总控回复文案） */
+  steerCollab?: (
+    runId: string,
+    instruction: string,
+    opts?: { displayPrompt?: string; replyToRecordId?: string | null },
+  ) => Promise<{ ok: boolean; error?: string; replyText?: string }>;
   /** 远程统一入口（微信/飞书）执行结果回报（由后端 remote_hub 回执与跟踪回复） */
   reportRemoteResult?: (report: RemoteExecReport) => void;
   /** 统一会话记录活动（排队 / 已发送 / 等待回复 / 自动协同），旁路写后端持久化时间线 */
@@ -282,10 +287,6 @@ export class DispatchExecutor {
     }
   }
 
-  /**
-   * 外部通道（如飞书）执行后端已决策并经确认/高置信放行的 `RouteDecision`：
-   * 不重复调 `decide`（避免二次 LLM 路由），直接进入同一实例的 `runRoute`（共享任务串行链/FIFO/状态门）。
-   */
   /** 微信/飞书远程统一入口预决策执行：走同一 runRoute，不跳屏不改桌面状态，并把下发结果回报给 remote_hub */
   async executeRemotePrecomputedDecision(d: RouteDecision, rawPrompt: string, remote: RemoteExecContext): Promise<void> {
     if (this.disposed || !d?.requestId || !remote) return;
@@ -309,21 +310,6 @@ export class DispatchExecutor {
         message: `远程需求下发异常：${err instanceof Error ? err.message : String(err)}`.slice(0, 200),
       });
     }
-  }
-
-  async executePrecomputedDecision(d: RouteDecision, rawPrompt: string, channel = "feishu"): Promise<void> {
-    if (this.disposed || !d?.requestId) return;
-    const clean = (d.cleanPrompt ?? "").trim() || rawPrompt.trim();
-    if (!clean) {
-      await this.safeRecord({ requestId: d.requestId, action: d.action, result: "failed", targetTaskId: d.taskId ?? undefined, targetProjectId: d.projectId ?? undefined, error: "空需求文本" });
-      return;
-    }
-    await this.runRoute(d, rawPrompt || clean, {
-      startEpoch: this.deps.getUserNavEpoch(),
-      prevView: this.deps.getCurrentView(),
-      userConfirmed: true,
-      channel,
-    });
   }
 
   /**
@@ -554,30 +540,42 @@ export class DispatchExecutor {
       return;
     }
 
-    // 模型指定：用户原话显式指定（用 Kimi/DeepSeek/高级/快速 等）最优先；否则采用驻留总控/策略给出的 modelTier/modelId
-    const policy = this.deps.getModelPolicy();
-    const nlModel = parseModelIntent(rawPrompt, policy);
-    const nlModelId = nlModel.modelId ?? (nlModel.tier ? resolveModelIdForDispatch({ modelTier: nlModel.tier }, policy) : undefined);
-    // 非 create_new 动作上出现 modelId/modelTier 只可能来自用户显式指定或驻留总控判断（create_new 的字段可能是策略自动选档，已由 resolveModelIdForDispatch 处理，不算覆盖）
-    const decisionExplicitModelId =
-      d.action !== "create_new"
-        ? d.modelId ?? (d.modelTier ? resolveModelIdForDispatch({ modelTier: d.modelTier }, policy) : undefined)
-        : undefined;
-    const modelIdOverride = nlModelId ?? decisionExplicitModelId;
-    // 只把用户明确指定的模型/命令视为「指定模型不走自动协同」，避免把策略自动选档当成用户指定
-    const hasCommandModel = hasExplicitModelCommand(rawPrompt) || nlModel.explicitModel;
-
-    // 多模型协同默认开启：自然语言指定模型/直接改优先走单执行；明确要求协同或复杂新建需求自动进协同（预算内免确认）
-    if (this.deps.autoCollab) {
-      const wf = decideWorkflowMode({
-        text: rawPrompt,
-        difficulty: d.difficulty,
-        risk: d.risk,
-        action: d.action,
-        hasCommandModel,
-        policy,
+    // 指挥已有协同（驻留总控判断为 steer_collab：collabRunId 由后端按当前协同列表校验）
+    if (d.action === "steer_collab") {
+      const startedAt = this.timing.now();
+      const runId = d.collabRunId;
+      let ok = false;
+      let replyText = "未能确定要指挥哪条协同团队，请补充协同名称或重新描述需求。";
+      try {
+        if (runId && this.deps.steerCollab) {
+          const res = await this.deps.steerCollab(runId, clean, { displayPrompt: rawPrompt });
+          ok = res.ok;
+          replyText = res.ok ? (res.replyText ?? "总控已收到并处理。") : (res.error ?? "协同总控处理失败，请稍后再试。");
+        }
+      } catch (err) {
+        replyText = `协同总控调用异常：${err instanceof Error ? err.message : String(err)}`;
+      }
+      this.reportRemote(ctx.remote, { status: "immediate", kind: "steer_collab", message: replyText });
+      await this.safeRecord({
+        requestId: d.requestId,
+        action: "steer_collab",
+        result: ok ? "sent" : "failed",
+        durationMs: this.timing.now() - startedAt,
+        ...(ok ? {} : { error: replyText }),
       });
-      if (wf.mode === "collab" && (!ctx.userConfirmed || wf.forcedByUser)) {
+      this.notifyChannel(ctx, ok ? "已转给协同总控" : replyText, ok ? "info" : "warning");
+      this.patchChannel(ctx, { phase: "done", decision: null, lastMessage: replyText, lastTone: ok ? "info" : "warning" });
+      return;
+    }
+
+    // 模型指定与协同模式完全由驻留总控输出（explicitModel / modelTier / modelId / workflow）驱动
+    const policy = this.deps.getModelPolicy();
+    const decisionModelId =
+      d.modelId ?? (d.modelTier ? resolveModelIdForDispatch({ modelTier: d.modelTier }, policy) : undefined);
+    const modelIdOverride = d.explicitModel ? decisionModelId : undefined;
+
+    if (this.deps.autoCollab && d.workflow === "collab") {
+      {
         const collabPid = d.projectId && this.deps.getProjects().some((p) => p.id === d.projectId) ? d.projectId : null;
         if (collabPid) {
           const collabStartedAt = this.timing.now();

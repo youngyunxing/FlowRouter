@@ -36,14 +36,6 @@ pub(crate) fn build_endpoint_body(cfg: &FeishuConfig) -> Value {
     json!({ "AppID": cfg.app_id, "AppSecret": cfg.app_secret })
 }
 
-pub(crate) fn build_reply_body(card_json_string: &str, reply_in_thread: bool) -> Value {
-    json!({ "content": card_json_string, "msg_type": "interactive", "reply_in_thread": reply_in_thread })
-}
-
-pub(crate) fn build_send_chat_body(chat_id: &str, card_json_string: &str) -> Value {
-    json!({ "receive_id": chat_id, "msg_type": "interactive", "content": card_json_string })
-}
-
 pub(crate) async fn fetch_ws_endpoint(cfg: &FeishuConfig) -> Result<EndpointInfo, String> {
     if cfg.app_id.trim().is_empty() || cfg.app_secret.trim().is_empty() {
         return Err("请先填写飞书 App ID 与 App Secret".to_string());
@@ -88,76 +80,7 @@ pub(crate) fn is_token_invalid_code(code: i64) -> bool {
     matches!(code, 99_991_661 | 99_991_662 | 99_991_663)
 }
 
-fn safe_path_id(id: &str) -> bool {
-    !id.is_empty() && id.len() <= 128 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-}
-
-/// 发送回复卡片：优先 `/messages/:message_id/reply`（保留上下文与话题），失败回退发 `chat_id`；token 失效自动刷新重试一次。
-pub(crate) async fn reply_card_message(
-    cfg: &FeishuConfig,
-    reply_to_message_id: &str,
-    chat_id: &str,
-    reply_in_thread: bool,
-    card: &Value,
-) -> Result<String, String> {
-    let card_str = super::cards::card_to_content_string(card);
-    let mut token = super::get_cached_token(cfg, false).await?;
-    for attempt in 0..2 {
-        let res = send_card_once(cfg, reply_to_message_id, chat_id, reply_in_thread, &card_str, &token).await;
-        match res {
-            Ok((msg_id, _code)) => return Ok(msg_id),
-            Err((code, msg)) => {
-                if is_token_invalid_code(code) && attempt == 0 {
-                    token = super::get_cached_token(cfg, true).await?;
-                    continue;
-                }
-                // `/reply` 失败（如原消息撤回）时回退直接发群/单聊（仅在非 token 错误且首次尝试时回退）
-                if attempt == 0 && safe_path_id(reply_to_message_id) {
-                    return send_direct_chat_card(cfg, chat_id, &card_str).await.map_err(|e| format!("{e}（reply 原错误 code={code}: {msg}）"));
-                }
-                return Err(format!("发送飞书卡片失败 code={code}：{msg}"));
-            }
-        }
-    }
-    Err("发送飞书卡片失败：重试次数耗尽".to_string())
-}
-
-async fn send_card_once(
-    cfg: &FeishuConfig,
-    reply_to_message_id: &str,
-    chat_id: &str,
-    reply_in_thread: bool,
-    card_str: &str,
-    token: &str,
-) -> Result<(String, i64), (i64, String)> {
-    let domain = super::model::normalize_feishu_domain(&cfg.domain);
-    let url = if safe_path_id(reply_to_message_id) {
-        format!("{domain}/open-apis/im/v1/messages/{reply_to_message_id}/reply")
-    } else {
-        format!("{domain}/open-apis/im/v1/messages?receive_id_type=chat_id")
-    };
-    let body = if safe_path_id(reply_to_message_id) {
-        build_reply_body(card_str, reply_in_thread)
-    } else {
-        build_send_chat_body(chat_id, card_str)
-    };
-    post_im_card(url, body, token).await
-}
-
-async fn send_direct_chat_card(cfg: &FeishuConfig, chat_id: &str, card_str: &str) -> Result<String, String> {
-    let domain = super::model::normalize_feishu_domain(&cfg.domain);
-    let url = format!("{domain}/open-apis/im/v1/messages?receive_id_type=chat_id");
-    match post_im_card(url, build_send_chat_body(chat_id, card_str), &get_token_direct(cfg).await?).await {
-        Ok((id, _)) => Ok(id),
-        Err((code, msg)) => Err(format!("code={code} {msg}")),
-    }
-}
-
-async fn get_token_direct(cfg: &FeishuConfig) -> Result<String, String> {
-    super::get_cached_token(cfg, false).await
-}
-
-pub(crate) async fn post_im_card(url: String, body: Value, token: &str) -> Result<(String, i64), (i64, String)> {
+pub(crate) async fn post_im_message(url: String, body: Value, token: &str) -> Result<(String, i64), (i64, String)> {
     let resp = match http_client() {
         Ok(c) => c
             .post(&url)
@@ -246,7 +169,6 @@ impl ChunkAssembler {
 
 pub(crate) struct WsLoopCallbacks {
     pub on_inbound_message: Arc<dyn Fn(InboundMessageWithMeta) + Send + Sync>,
-    pub on_card_action_sync_toast: Arc<dyn Fn(&serde_json::Value) -> Option<String> + Send + Sync>,
 }
 
 pub(crate) struct InboundMessageWithMeta {
@@ -336,23 +258,9 @@ pub(crate) async fn run_ws_session(
                 complete_frame.payload = merged_payload;
                 let started_ms = chrono::Local::now().timestamp_millis();
                 let is_event = hdr_type == "event" || hdr_type.is_empty();
-                if is_event {
-                    if let Ok(v) = serde_json::from_slice::<Value>(&complete_frame.payload) {
-                        if v.get("header").and_then(|h| h.get("event_type")).and_then(Value::as_str) == Some("card.action.trigger") {
-                            // 卡片交互处理全部是纯内存查找/原子入队，可在 <3s 内同步返回 toast（官方支持随 ACK 带 base64 data）
-                            let toast_json = (callbacks.on_card_action_sync_toast)(&v);
-                            let elapsed = (chrono::Local::now().timestamp_millis() - started_ms).max(0) as u64;
-                            let ack = build_ack_frame(&complete_frame, 200, elapsed, toast_json.as_deref());
-                            if tx_out.send(encode_frame(&ack)).is_err() {
-                                break;
-                            }
-                            continue;
-                        }
-                    }
-                }
-                // 普通消息：**立刻发 ACK（<3s）**，再异步处理业务与回复
+                // 消息事件：**立刻发 ACK（<3s）**，再异步处理业务与回复
                 let elapsed = (chrono::Local::now().timestamp_millis() - started_ms).max(0) as u64;
-                let ack = build_ack_frame(&complete_frame, 200, elapsed, None);
+                let ack = build_ack_frame(&complete_frame, 200, elapsed);
                 if tx_out.send(encode_frame(&ack)).is_err() {
                     break;
                 }
@@ -412,19 +320,6 @@ mod tests {
         // sum<=1 直接透传；sum 非法边界拒绝
         assert_eq!(b.push(&part_frame("single", 1, 0, b"ok"), 20_000), Some(b"ok".to_vec()));
         assert!(b.push(&part_frame("bad", 0, 0, b"x"), 20_000).is_some(), "sum=0 归一按单帧");
-    }
-
-    #[test]
-    fn im_request_bodies_stringify_card_json_and_thread_flag() {
-        let card = json!({"schema":"2.0"});
-        let card_s = super::super::cards::card_to_content_string(&card);
-        let b1 = build_reply_body(&card_s, true);
-        assert_eq!(b1["msg_type"], "interactive");
-        assert_eq!(b1["reply_in_thread"], true);
-        assert_eq!(b1["content"], "{\"schema\":\"2.0\"}");
-        assert!(b1["content"].is_string(), "飞书 Open API content 字段必须是 JSON 字符串而非嵌套对象");
-        let b2 = build_send_chat_body("oc_1", &card_s);
-        assert_eq!(b2["receive_id"], "oc_1");
     }
 
     #[tokio::test]
@@ -505,7 +400,6 @@ mod tests {
             on_inbound_message: Arc::new(move |wrap| {
                 collected_cb.lock().unwrap().push(format!("{}|{}", wrap.message.message_id, wrap.message.text));
             }),
-            on_card_action_sync_toast: Arc::new(move |_| None),
         };
         let run = run_ws_session(stream, &endpoint, cb, rx_sd, 1_800_000_000_000);
         let (run_res, srv_res) = tokio::time::timeout(Duration::from_secs(6), async { tokio::join!(run, server_task) })
@@ -531,7 +425,7 @@ pub(crate) async fn send_text_message(cfg: &FeishuConfig, chat_id: &str, text: &
         let body = json!({ "receive_id": chat_id, "msg_type": "text", "content": content });
         let mut token = super::get_cached_token(cfg, false).await?;
         for attempt in 0..2 {
-            match post_im_card(url.clone(), body.clone(), &token).await {
+            match post_im_message(url.clone(), body.clone(), &token).await {
                 Ok(_) => break,
                 Err((code, msg)) => {
                     if is_token_invalid_code(code) && attempt == 0 {

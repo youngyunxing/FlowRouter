@@ -304,7 +304,8 @@ export type RouteAction =
   | "fork"
   | "create_new"
   | "clarify"
-  | "commit_merge";
+  | "commit_merge"
+  | "steer_collab";
 
 export interface RouteDecision {
   requestId: string;
@@ -325,6 +326,12 @@ export interface RouteDecision {
   blockReason?: string;
   /** 剥离 `/new`、`/fast`、`@项目`、`#会话` 等路由指令后的干净需求文本 */
   cleanPrompt?: string;
+  /** 驻留总控判断的工作流模式："single" 单会话 / "collab" 多模型协同 */
+  workflow?: "single" | "collab";
+  /** 用户是否明确指定了模型（驻留总控给出 modelTier/modelId 时为 true；策略自动选档为 false/省略） */
+  explicitModel?: boolean;
+  /** action = steer_collab 时选中的协同 runId */
+  collabRunId?: string;
 }
 
 /** `unified_session_list_records` 返回的统一会话问答记录（`unified_session.rs`，camelCase） */
@@ -893,10 +900,6 @@ export interface CollabReview {
 
 export interface CollabRunLimits {
   maxSubtasks: number;
-  maxFixRounds: number;
-  maxDurationMinutes: number;
-  maxTotalTokens: number;
-  maxEstimatedCostUsd: number;
 }
 
 export type CollabActiveStage = "planning" | "executing" | "fixing" | "reviewing";
@@ -949,8 +952,7 @@ export interface CollabRunRecord {
   updatedAt: number;
   stageStartedAt: number;
   executorStartedAt: number;
-  budgetWindowStartedAt: number;
-  budgetPauseReason?: string | null;
+  pauseReason?: string | null;
   pausedFromStage?: string | null;
   error?: string | null;
   usedTotalTokens: number;

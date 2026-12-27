@@ -23,7 +23,7 @@ function mkRun(overrides: Partial<CollabRunRecord>): CollabRunRecord {
     difficulty: 4,
     stage: "executing",
     statusNote: "并行执行中",
-    limits: { maxSubtasks: 4, maxFixRounds: 10, maxDurationMinutes: 0, maxTotalTokens: 1_000_000, maxEstimatedCostUsd: 50 },
+    limits: { maxSubtasks: 4 },
     parallelWorkers: false,
     verifyCommand: null,
     allowVerify: false,
@@ -38,8 +38,7 @@ function mkRun(overrides: Partial<CollabRunRecord>): CollabRunRecord {
     updatedAt: 2000,
     stageStartedAt: 1000,
     executorStartedAt: 1000,
-    budgetWindowStartedAt: 1000,
-    budgetPauseReason: null,
+    pauseReason: null,
     pausedFromStage: null,
     error: null,
     usedTotalTokens: 0,
@@ -276,7 +275,7 @@ describe("协同入口在主区域「会话」里展示与交互，左侧列表�
   test("主协同总入口会话里「需要你拍板」消息以醒目气泡高亮呈现", () => {
     const r = mkRun({
       runId: "run_att",
-      stage: "paused_budget",
+      stage: "paused",
       steerMessages: [
         { id: "h1", role: "hub", text: "✅ 子 Agent「A」完成了这一轮工作", createdAt: 1 },
         { id: "h2", role: "hub", text: "🔔 需要你拍板/确认：子 Agent 在等你回答提问", createdAt: 2 },
@@ -415,7 +414,7 @@ describe("右侧统一输入框：问到协同内容转给协同总控，普通�
     });
   });
 
-  function RightInputHarness({ onSteer }: { onSteer: (text: string) => Promise<boolean> }) {
+  function RightInputHarness() {
     const projects: Project[] = [{ id: "p1", name: "P1", path: "/tmp/p1", lastOpenedAt: 1 }];
     const tasks: Task[] = [];
     const userNavEpochRef = useRef(0);
@@ -439,34 +438,20 @@ describe("右侧统一输入框：问到协同内容转给协同总控，普通�
         tasks={tasks}
         projects={projects}
         onOpenTarget={vi.fn()}
-        onCollabSteerSubmit={onSteer}
       />
     );
   }
 
-  test("onCollabSteerSubmit 返回 true：内容转给协同并清空草稿，不调用 dispatcher_decide", async () => {
-    const onSteer = vi.fn(async (_t: string) => true);
-    render(<RightInputHarness onSteer={onSteer} />);
-    const ta = screen.getByLabelText("统一会话需求输入") as HTMLTextAreaElement;
-    fireEvent.change(ta, { target: { value: "小红书协同现在进度怎样" } });
-    fireEvent.keyDown(ta, { key: "Enter" });
-
-    await waitFor(() => expect(onSteer).toHaveBeenCalledWith("小红书协同现在进度怎样"));
-    await waitFor(() => expect(ta.value).toBe(""));
-    expect(invokeMock.mock.calls.some(([c]) => c === "dispatcher_decide")).toBe(false);
-    expect(screen.queryByTestId("collab-status-banner")).toBeNull();
-  });
-
-  test("onCollabSteerSubmit 返回 false：照常走原统一会话派发（新建/续聊/新协同）", async () => {
-    const onSteer = vi.fn(async (_t: string) => false);
-    render(<RightInputHarness onSteer={onSteer} />);
+  test("右侧统一入口发送普通消息：走统一派发 dispatcher_decide（由后端驻留总控判断）", async () => {
+    render(<RightInputHarness />);
     const ta = screen.getByLabelText("统一会话需求输入") as HTMLTextAreaElement;
     fireEvent.change(ta, { target: { value: "帮我写一个新的 QMT 导出脚本" } });
     fireEvent.click(screen.getByRole("button", { name: "发送" }));
 
-    await waitFor(() => expect(onSteer).toHaveBeenCalledTimes(1));
     await waitFor(() =>
       expect(invokeMock.mock.calls.some(([c]) => c === "dispatcher_decide")).toBe(true),
     );
+    await waitFor(() => expect(ta.value).toBe(""));
+    expect(screen.queryByTestId("collab-status-banner")).toBeNull();
   });
 });

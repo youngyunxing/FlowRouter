@@ -2,31 +2,14 @@
 
 use super::{CollabReviewFinding, CollabRunLimits};
 
-pub(crate) const DEFAULT_MAX_COST_USD: f64 = 5.0;
 
 pub(crate) fn effective_max_subtasks(policy_max: u32) -> u32 {
     policy_max.clamp(1, 4)
 }
 
 
-pub(crate) fn sanitize_limits(
-    max_subtasks: u32,
-    max_fix_rounds: u32,
-    max_duration_minutes: u32,
-    max_total_tokens: u64,
-    max_estimated_cost_usd: f64,
-) -> CollabRunLimits {
-    CollabRunLimits {
-        max_subtasks: max_subtasks.clamp(1, 4),
-        max_fix_rounds: max_fix_rounds.clamp(0, 50),
-        max_duration_minutes: max_duration_minutes.min(120),
-        max_total_tokens: max_total_tokens.clamp(200_000, 10_000_000),
-        max_estimated_cost_usd: if max_estimated_cost_usd.is_finite() && max_estimated_cost_usd > 0.0 {
-            max_estimated_cost_usd.clamp(0.5, 50.0)
-        } else {
-            DEFAULT_MAX_COST_USD
-        },
-    }
+pub(crate) fn sanitize_limits(max_subtasks: u32) -> CollabRunLimits {
+    CollabRunLimits { max_subtasks: max_subtasks.clamp(1, 4) }
 }
 
 /// 并行 worktree 自动判定（2026-12-25 全自动修订）：默认允许，由系统按难度与子任务数量决定。
@@ -110,13 +93,9 @@ mod tests {
         assert!(!resolve_parallel_allowed(Some(2), true), "trivial difficulty <=2 stays single executor");
         assert!(!resolve_parallel_allowed(Some(5), false));
 
-        let l = sanitize_limits(99, 10, 1, 10, -3.0);
+        let l = sanitize_limits(99);
         assert_eq!(l.max_subtasks, 4);
-        assert_eq!(l.max_fix_rounds, 10, "修复轮次上限放宽为 50（输入 10 保留）");
-        assert_eq!(l.max_duration_minutes, 1, "时长字段仅兼容保留原值，允许 0 表示不限时");
-        assert_eq!(sanitize_limits(4, 1, 0, 1_000_000, 5.0).max_duration_minutes, 0);
-        assert_eq!(l.max_total_tokens, 200_000);
-        assert!(l.max_estimated_cost_usd >= 0.5);
+        assert_eq!(sanitize_limits(0).max_subtasks, 1);
     }
 
     #[test]

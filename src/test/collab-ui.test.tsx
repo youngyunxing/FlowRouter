@@ -16,7 +16,7 @@ function makeRun(overrides: Partial<CollabRunRecord> = {}): CollabRunRecord {
     difficulty: 4,
     stage: "executing",
     statusNote: "Executor 执行中",
-    limits: { maxSubtasks: 4, maxFixRounds: 1, maxDurationMinutes: 30, maxTotalTokens: 1_000_000, maxEstimatedCostUsd: 5 },
+    limits: { maxSubtasks: 4 },
     parallelWorkers: false,
     verifyCommand: null,
     allowVerify: false,
@@ -37,8 +37,7 @@ function makeRun(overrides: Partial<CollabRunRecord> = {}): CollabRunRecord {
     updatedAt: 2,
     stageStartedAt: 1,
     executorStartedAt: 1,
-    budgetWindowStartedAt: 1,
-    budgetPauseReason: null,
+    pauseReason: null,
     pausedFromStage: null,
     error: null,
     usedTotalTokens: 50_000,
@@ -93,10 +92,10 @@ describe("CollabStatusBanner 协同状态卡", () => {
     const onJump = vi.fn();
     const onResume = vi.fn();
     const run = makeRun({
-      stage: "paused_budget",
+      stage: "paused",
       pausedFromStage: "planning",
       plan: null,
-      budgetPauseReason: "Token 预算已耗尽，已暂停协同",
+      pauseReason: "Token 预算已耗尽，已暂停协同",
       reviews: [
         {
           verdict: "pass",
@@ -144,10 +143,10 @@ describe("CollabStatusBanner 协同状态卡", () => {
   test("非预算暂停（Planner 超时）标明非预算并给出重试 Planner 与跳过按钮", () => {
     const onResume = vi.fn();
     const run = makeRun({
-      stage: "paused_budget",
+      stage: "paused",
       pausedFromStage: "planning",
       plan: null,
-      budgetPauseReason: "Planner 调用失败/超时：辅助模型调用超时（120 秒）",
+      pauseReason: "Planner 调用失败/超时：辅助模型调用超时（120 秒）",
     });
     render(
       <CollabStatusBanner
@@ -205,7 +204,7 @@ describe("CollabStatusBanner 协同状态卡", () => {
     const onSubmitFollowUp = vi.fn(async () => ({ ok: false, error: "执行器正在弹权限菜单" }));
     render(
       <CollabStatusBanner
-        run={makeRun({ stage: "paused_budget" })}
+        run={makeRun({ stage: "paused" })}
         visible
         tasks={[task]}
         onClose={() => {}}
@@ -246,7 +245,7 @@ describe("CollabStatusBanner 协同状态卡", () => {
 
     rerender(
       <CollabStatusBanner
-        run={makeRun({ stage: "paused_budget", pausedFromStage: "executing", budgetPauseReason: "用户手动暂停编排接管（只停了自动流程）" })}
+        run={makeRun({ stage: "paused", pausedFromStage: "executing", pauseReason: "用户手动暂停编排接管（只停了自动流程）" })}
         visible
         tasks={[task]}
         onClose={() => {}}

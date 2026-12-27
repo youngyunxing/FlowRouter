@@ -23,18 +23,8 @@ export function matchProjectMention(text: string, projects: Project[]): Project 
 }
 
 export function sanitizeRunLimitsJs(input: Partial<CollabRunLimits>): CollabRunLimits {
-  const clamp = (v: unknown, min: number, max: number, fallback: number) => {
-    const n = typeof v === "number" && Number.isFinite(v) ? v : fallback;
-    return Math.min(max, Math.max(min, Math.round(n)));
-  };
-  return {
-    maxSubtasks: clamp(input.maxSubtasks, 1, 4, 4),
-    maxFixRounds: clamp(input.maxFixRounds, 0, 50, 10),
-    // maxDurationMinutes 仅为兼容旧记录 JSON 保留，默认 0，预算检查不再读取（总时长不限）
-    maxDurationMinutes: clamp(input.maxDurationMinutes, 0, 120, 0),
-    maxTotalTokens: clamp(input.maxTotalTokens, 200_000, 10_000_000, 1_500_000),
-    maxEstimatedCostUsd: clamp(input.maxEstimatedCostUsd, 0.5, 50, 5),
-  };
+  const raw = typeof input.maxSubtasks === "number" && Number.isFinite(input.maxSubtasks) ? Math.round(input.maxSubtasks) : 4;
+  return { maxSubtasks: Math.min(4, Math.max(1, raw)) };
 }
 
 export interface TurnEvalState {
@@ -172,7 +162,7 @@ export function collabStageLabel(run: Pick<CollabRunRecord, "stage" | "fixRounds
       return "准备下发 Reviewer 修复意见";
     case "reviewing":
       return "Reviewer 独立审查中";
-    case "paused_budget":
+    case "paused":
       return "已暂停（等待你决策）";
     case "awaiting_instruction":
       return "待你指示（已完成本轮轻任务）";
@@ -226,7 +216,7 @@ export function parseCollabSessionControlIntent(text: string): CollabSessionCont
   return null;
 }
 
-/** 判断一条 paused_budget 的 budgetPauseReason 是否属于「回答完提问即可自动继续」的类型。 */
+/** 判断一条 paused 的 pauseReason 是否属于「回答完提问即可自动继续」的类型。 */
 export function isQuestionWaitPauseReason(reason: string | null | undefined): boolean {
   return (reason ?? "").startsWith("需要确认：子 Agent 在等你回答提问");
 }
@@ -299,8 +289,8 @@ export function matchCollabRunForUnifiedRecord(
   return bestDelta <= 60_000 ? best : null;
 }
 
-/** 区分「真预算耗尽暂停」与「Planner/Reviewer 超时、手动暂停、无进展保护等非预算暂停」（共用 paused_budget stage）。 */
-export function isBudgetPauseReason(reason: string | null | undefined): boolean {
+/** 区分「真预算耗尽暂停」与「Planner/Reviewer 超时、手动暂停、无进展保护等非预算暂停」（共用 paused stage）。 */
+export function isPauseReason(reason: string | null | undefined): boolean {
   const r = (reason ?? "").trim();
   if (!r) return false;
   return r.includes("Token 预算已耗尽") || r.includes("估算成本预算已达上限") || r.includes("时间预算已耗尽"); // 末项仅兼容旧历史文案
@@ -426,7 +416,7 @@ export function pickCollabTargetForExplicitSteer(
 export function pickCollabRunForRemoteSteer(runs: readonly CollabRunRecord[]): CollabRunRecord | null {
   const candidates = runs.filter((r) => r.stage !== "cancelled");
   if (candidates.length === 0) return null;
-  const activeLike = candidates.filter((r) => isCollabActiveStage(r.stage) || r.stage === "paused_budget" || r.stage === "failed" || r.stage === "awaiting_instruction");
+  const activeLike = candidates.filter((r) => isCollabActiveStage(r.stage) || r.stage === "paused" || r.stage === "failed" || r.stage === "awaiting_instruction");
   const pool = activeLike.length > 0 ? activeLike : candidates;
   return [...pool].sort((a, b) => b.updatedAt - a.updatedAt)[0];
 }
@@ -437,7 +427,7 @@ export function pickCollabRunForProject(runs: readonly CollabRunRecord[], projec
     .filter((r) => r.projectId === projectId && r.stage !== "cancelled")
     .sort((a, b) => b.updatedAt - a.updatedAt);
   if (own.length === 0) return null;
-  const activeLike = own.find((r) => isCollabActiveStage(r.stage) || r.stage === "paused_budget" || r.stage === "failed" || r.stage === "awaiting_instruction");
+  const activeLike = own.find((r) => isCollabActiveStage(r.stage) || r.stage === "paused" || r.stage === "failed" || r.stage === "awaiting_instruction");
   return activeLike ?? own[0] ?? null;
 }
 
@@ -484,21 +474,21 @@ export function recoverInterruptedRun(run: CollabRunRecord, nowMs: number): Coll
   if (!isCollabActiveStage(run.stage)) return run;
   return {
     ...run,
-    stage: "paused_budget",
+    stage: "paused",
     pausedFromStage: run.stage,
-    budgetPauseReason: "自动断点恢复中（无需确认）",
+    pauseReason: "自动断点恢复中（无需确认）",
     statusNote: "正在自动从断点恢复协同（不需要手动点「继续」）",
     updatedAt: nowMs,
   };
 }
 
 /** 页面启动时哪些 run 需要自动断点恢复（活跃阶段或已被暂停、但非用户手动暂停）。 */
-export function collectAutoResumeRunIds(records: ReadonlyArray<Pick<CollabRunRecord, "runId" | "stage" | "budgetPauseReason">>): string[] {
+export function collectAutoResumeRunIds(records: ReadonlyArray<Pick<CollabRunRecord, "runId" | "stage" | "pauseReason">>): string[] {
   const ids: string[] = [];
   for (const r of records) {
     if (r.stage === "cancelled" || r.stage === "done") continue;
-    if (r.stage === "paused_budget" && isUserManualPause(r.budgetPauseReason)) continue;
-    if (isCollabActiveStage(r.stage) || r.stage === "paused_budget") ids.push(r.runId);
+    if (r.stage === "paused" && isUserManualPause(r.pauseReason)) continue;
+    if (isCollabActiveStage(r.stage) || r.stage === "paused") ids.push(r.runId);
   }
   return ids;
 }
@@ -583,8 +573,7 @@ export function makeInitialRunRecord(
     updatedAt: nowMs,
     stageStartedAt: nowMs,
     executorStartedAt: nowMs,
-    budgetWindowStartedAt: nowMs,
-    budgetPauseReason: null,
+    pauseReason: null,
     pausedFromStage: null,
     error: null,
     usedTotalTokens: 0,

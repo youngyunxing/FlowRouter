@@ -11,7 +11,7 @@ describe("telemetry settings defaults and shape", () => {
     expect(DEFAULT_APP_SETTINGS.telemetry_retention_days).toBe(180);
   });
 
-  it("serializes with snake_case keys aligned with app_settings.rs and supports patch payload", () => {
+  it("serializes with snake_case keys aligned with app_settings.rs", () => {
     const settings: AppSettings = {
       ...DEFAULT_APP_SETTINGS,
       telemetry_enabled: false,
@@ -23,9 +23,5 @@ describe("telemetry settings defaults and shape", () => {
     expect(raw.telemetry_retention_days).toBe(30);
     expect("telemetryEnabled" in raw).toBe(false);
 
-    // save_autonomy_settings 的 patch 参数（#[serde(rename_all = "camelCase")]）单独使用 camelCase。
-    const patch = { telemetryEnabled: false, telemetryRetentionDays: 30 };
-    expect(patch.telemetryEnabled).toBe(false);
-    expect(patch.telemetryRetentionDays).toBe(30);
   });
 });

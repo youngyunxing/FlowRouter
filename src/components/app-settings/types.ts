@@ -42,39 +42,22 @@ export interface AppSettings {
   /** Dispatcher 路由完成后是否自动跳转到目标会话 */
   dispatcher_auto_jump: boolean;
   /** 自主 worklog 自动生成开关 */
-  autonomy_worklog_enabled: boolean;
   /** Stop 后空闲多少秒触发 worklog（60–3600） */
-  autonomy_worklog_idle_seconds: number;
   /** worklog headless 模型预算上限（USD，客户端估算口径） */
-  autonomy_worklog_max_budget_usd: number;
   /** 是否往全局 ~/.claude/settings.json 注入 _nezha_managed hooks（false 只走 --settings） */
-  claude_global_hooks: boolean;
   /** 是否自动从 worklog/错误指纹提炼新规则候选 */
-  autonomy_rule_capture_enabled: boolean;
   /** UserPromptSubmit 是否按当前输入动态注入匹配规则（关闭即写空索引，hook 不输出） */
-  autonomy_rule_inject_enabled: boolean;
   /** 是否把 active 项目规则同步进 CLAUDE.md 托管区块（纯指针/手改护栏保护） */
-  autonomy_rule_native_sync: boolean;
   /** 能力安装/手动审计是否默认跑 G1 智能体审计（G0 静态必跑） */
-  autonomy_auto_audit_enabled: boolean;
   /** 外部 aig-mcp-scan 审计工具接口开关（默认关闭，不依赖外部 Key） */
-  autonomy_external_audit_tool: boolean;
   /** L1 官方可信 Skill 审计通过时免弹窗自动安装 */
-  autonomy_auto_install_l1: boolean;
   /** L2 第三方能力也自动安装（默认 false 必须确认；硬拒绝永远不可自动装） */
-  autonomy_auto_install_l2: boolean;
   /** 允许自动生成本地 Skill（仍需 G0 与本地测试通过并标 experimental） */
-  autonomy_auto_generate_skill: boolean;
   /** 审计通过且不扩权、非跨 major 时允许静默升级 */
-  autonomy_silent_upgrade_when_audited: boolean;
   /** 外部网页 HTML 搜索源独立开关（默认关） */
   capability_web_search_enabled: boolean;
   /** task 级能力按需挂载总开关 */
-  capability_auto_mount: boolean;
   /** 纯净 MCP 模式（仅在有挂载 MCP 时加 --strict-mcp-config） */
-  capability_strict_mcp: boolean;
-  autonomy_doc_sync_enabled: boolean;
-  telemetry_weekly_review: boolean;
 }
 
 /**
@@ -92,24 +75,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   telemetry_content_enabled: true,
   telemetry_retention_days: 180,
   dispatcher_auto_jump: true,
-  autonomy_worklog_enabled: true,
-  autonomy_worklog_idle_seconds: 600,
-  autonomy_worklog_max_budget_usd: 0.5,
-  claude_global_hooks: true,
-  autonomy_rule_capture_enabled: true,
-  autonomy_rule_inject_enabled: true,
-  autonomy_rule_native_sync: true,
-  autonomy_auto_audit_enabled: true,
-  autonomy_external_audit_tool: false,
-  autonomy_auto_install_l1: true,
-  autonomy_auto_install_l2: false,
-  autonomy_auto_generate_skill: true,
-  autonomy_silent_upgrade_when_audited: true,
   capability_web_search_enabled: false,
-  capability_auto_mount: true,
-  capability_strict_mcp: false,
-  autonomy_doc_sync_enabled: true,
-  telemetry_weekly_review: true,
 };
 
 export interface AgentVersions {

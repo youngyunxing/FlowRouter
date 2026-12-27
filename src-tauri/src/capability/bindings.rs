@@ -529,13 +529,8 @@ pub async fn capability_prepare_task_launch(
     project_id: Option<String>,
 ) -> Result<TaskCapabilityLaunch, String> {
     validate_id_component(&task_id)?;
-    let s = crate::app_settings::load_settings_internal();
     tokio::task::spawn_blocking(move || {
         let base = super::capability_root()?;
-        if !s.capability_auto_mount {
-            cleanup_task_mount_in(&base, &task_id);
-            return Ok(TaskCapabilityLaunch::default());
-        }
         let entries = load_registry_from(&base);
         let (mut selected, mut notes) = select_task_capabilities(&entries, &prompt, project_id.as_deref());
         if selected.is_empty() {
@@ -563,7 +558,7 @@ pub async fn capability_prepare_task_launch(
             &env_map,
             &node_bin,
             shared_settings.as_deref(),
-            s.capability_strict_mcp,
+            false,
         )
     })
     .await

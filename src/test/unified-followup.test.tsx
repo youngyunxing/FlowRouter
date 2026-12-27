@@ -182,7 +182,7 @@ describe("右侧统一会话「回复继续处理」交互：绑定连续追问 
     });
   });
 
-  function PanelHarness({ onCollabSteerToRun }: { onCollabSteerToRun?: (runId: string, text: string, opts?: { replyToRecordId?: string }) => Promise<{ ok: boolean; error?: string }> }) {
+  function PanelHarness({ onCollabSteerToRun }: { onCollabSteerToRun?: (runId: string, text: string, opts?: { replyToRecordId?: string | null }) => Promise<{ ok: boolean; error?: string }> }) {
     const tasks = [mkTask("t1", "idle"), mkTask("t2", "idle", { name: "另一个任务" })];
     const projects: Project[] = [{ id: "p1", name: "P1", path: "/tmp/p1", lastOpenedAt: 1 }];
     const userNavEpochRef = useRef(0);
@@ -252,7 +252,7 @@ describe("右侧统一会话「回复继续处理」交互：绑定连续追问 
   });
 
   test("协同记录卡也有「回复继续处理」：锁定后追问直接转给该协同 runId 并把回复写回右侧时间线", async () => {
-    const onCollabSteerToRun = vi.fn(async (_r: string, _t: string, _o?: { replyToRecordId?: string }) => ({ ok: true }));
+    const onCollabSteerToRun = vi.fn(async (_r: string, _t: string, _o?: { replyToRecordId?: string | null }) => ({ ok: true }));
     render(<PanelHarness onCollabSteerToRun={onCollabSteerToRun} />);
     fireEvent.click(await screen.findByTestId("us-reply-btn-r-us_c1"));
 

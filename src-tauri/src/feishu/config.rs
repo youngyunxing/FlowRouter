@@ -1,4 +1,4 @@
-//! 飞书私有落盘（`~/.nezha/channels/feishu/`：目录 0700、文件 0600）：config / bindings / dedup / state。
+//! 飞书私有落盘（`~/.nezha/channels/feishu/`：目录 0700、文件 0600）：config / dedup / state。
 //! 凭证只写此目录，绝不写 `AppSettings` 或 telemetry。
 
 use std::collections::{HashSet, VecDeque};
@@ -10,7 +10,7 @@ use crate::autonomy::store::{
     ensure_private_dir, ensure_private_file, read_json_from, write_json_atomic,
 };
 
-use super::model::{clean_id_list, normalize_feishu_domain, FeishuBindingRecord, FeishuConfig};
+use super::model::{clean_id_list, normalize_feishu_domain, FeishuConfig};
 
 pub(crate) fn feishu_dir_in(home: &Path) -> PathBuf {
     home.join(".nezha").join("channels").join("feishu")
@@ -39,49 +39,6 @@ pub(crate) fn load_config_in(dir: &Path) -> FeishuConfig {
 pub(crate) fn save_config_in(dir: &Path, cfg: &FeishuConfig) -> Result<(), String> {
     ensure_private_dir(dir)?;
     write_private_json(&dir.join("config.json"), cfg)
-}
-
-#[derive(Serialize, Deserialize, Default)]
-struct BindingsFile {
-    #[serde(default = "one_v")]
-    v: u32,
-    #[serde(default)]
-    items: Vec<FeishuBindingRecord>,
-}
-
-fn one_v() -> u32 {
-    1
-}
-
-pub(crate) fn load_bindings_in(dir: &Path) -> Vec<FeishuBindingRecord> {
-    read_json_from::<BindingsFile>(&dir.join("bindings.json"), BindingsFile { v: 1, items: Vec::new() }).items
-}
-
-pub(crate) fn save_bindings_in(dir: &Path, items: &[FeishuBindingRecord]) -> Result<(), String> {
-    ensure_private_dir(dir)?;
-    write_private_json(&dir.join("bindings.json"), &BindingsFile { v: 1, items: items.to_vec() })
-}
-
-pub(crate) fn upsert_binding_in(dir: &Path, item: FeishuBindingRecord) -> Result<Vec<FeishuBindingRecord>, String> {
-    let mut items = load_bindings_in(dir);
-    items.retain(|b| b.binding_key != item.binding_key);
-    items.push(item);
-    if items.len() > 500 {
-        items.sort_by_key(|b| std::cmp::Reverse(b.updated_at));
-        items.truncate(500);
-    }
-    save_bindings_in(dir, &items)?;
-    Ok(items)
-}
-
-pub(crate) fn remove_binding_in(dir: &Path, binding_key: &str) -> Result<Vec<FeishuBindingRecord>, String> {
-    let mut items = load_bindings_in(dir);
-    let before = items.len();
-    items.retain(|b| b.binding_key != binding_key);
-    if items.len() != before {
-        save_bindings_in(dir, &items)?;
-    }
-    Ok(items)
 }
 
 /// `message_id` 去重集合：内存有界队列 + 最近 1000 条落盘（重启后重推也不会重复执行）。
@@ -169,7 +126,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn config_and_bindings_saved_with_0600_perms() {
+    fn config_saved_with_0600_perms() {
         use std::os::unix::fs::PermissionsExt;
         let tmp = temp_dir("feishu-cfg");
         let dir = tmp.path.join("nested").join("feishu");
@@ -184,11 +141,6 @@ mod tests {
         let loaded = load_config_in(&dir);
         assert_eq!(loaded.domain, super::super::model::DEFAULT_FEISHU_DOMAIN);
         assert_eq!(loaded.allowed_user_open_ids, vec!["ou_a".to_string()]);
-
-        upsert_binding_in(&dir, FeishuBindingRecord { binding_key: "p2p:oc1".into(), task_id: "t1".into(), project_id: "p1".into(), label: "任务1".into(), chat_id: "oc1".into(), updated_at: 1 }).unwrap();
-        assert_eq!(load_bindings_in(&dir).len(), 1);
-        remove_binding_in(&dir, "p2p:oc1").unwrap();
-        assert!(load_bindings_in(&dir).is_empty());
     }
 
     #[test]

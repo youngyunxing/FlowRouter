@@ -8,9 +8,10 @@ pub(crate) const ACT_FORK: &str = "fork";
 pub(crate) const ACT_NEW: &str = "create_new";
 pub(crate) const ACT_CLARIFY: &str = "clarify";
 pub(crate) const ACT_COMMIT: &str = "commit_merge";
+pub(crate) const ACT_STEER_COLLAB: &str = "steer_collab";
 
-pub(crate) const VALID_ACTIONS: [&str; 6] =
-    [ACT_CONTINUE, ACT_RESUME, ACT_FORK, ACT_NEW, ACT_CLARIFY, ACT_COMMIT];
+pub(crate) const VALID_ACTIONS: [&str; 7] =
+    [ACT_CONTINUE, ACT_RESUME, ACT_FORK, ACT_NEW, ACT_CLARIFY, ACT_COMMIT, ACT_STEER_COLLAB];
 
 #[derive(Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -83,4 +84,13 @@ pub struct RouteDecision {
     /// 避免 `/fast` 等被 Claude TUI 当成自身斜杠命令执行）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clean_prompt: Option<String>,
+    /// 驻留总控判断的工作流模式："single" 单会话 / "collab" 多模型协同
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<String>,
+    /// 用户是否明确指定了模型（驻留总控给出 modelTier/modelId 时为 true；策略自动选档为 false/None）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explicit_model: Option<bool>,
+    /// action = steer_collab 时选中的协同 runId（必须是当前有效协同列表中的 id）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collab_run_id: Option<String>,
 }

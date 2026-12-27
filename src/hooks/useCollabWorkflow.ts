@@ -326,7 +326,7 @@ export function useCollabWorkflow(args: UseCollabWorkflowArgs) {
     deferredAutoIdsRef.current = [];
     for (const id of ids) {
       const cur = runner.getRun(id);
-      if (!cur || cur.stage !== "paused_budget") continue;
+      if (!cur || cur.stage !== "paused") continue;
       runner.resumeRun(id, { auto: true });
     }
   }, [args.autoResumeReady, runner]);

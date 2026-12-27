@@ -40,8 +40,12 @@ pub(crate) fn list_runs_in(runs_dir: &Path, limit: usize) -> Vec<CollabRunRecord
             if p.extension().and_then(|s| s.to_str()) != Some("json") {
                 continue;
             }
-            if let Some(r) = read_json_from::<Option<CollabRunRecord>>(&p, None) {
+            if let Some(mut r) = read_json_from::<Option<CollabRunRecord>>(&p, None) {
                 if valid_run_id(&r.run_id) {
+                    // 旧版 paused_budget 阶段一次性迁移为 paused
+                    if r.stage == "paused_budget" {
+                        r.stage = "paused".to_string();
+                    }
                     out.push(r);
                 }
             }
@@ -70,7 +74,7 @@ mod tests {
             difficulty: Some(4),
             stage: "executing".into(),
             status_note: String::new(),
-            limits: CollabRunLimits { max_subtasks: 4, max_fix_rounds: 1, max_duration_minutes: 30, max_total_tokens: 1_000_000, max_estimated_cost_usd: 5.0 },
+            limits: CollabRunLimits { max_subtasks: 4 },
             parallel_workers: false,
             verify_command: None,
             allow_verify: false,
@@ -85,8 +89,7 @@ mod tests {
             updated_at: 200,
             stage_started_at: 100,
             executor_started_at: 100,
-            budget_window_started_at: 100,
-            budget_pause_reason: None,
+            pause_reason: None,
             paused_from_stage: None,
             error: None,
             used_total_tokens: 0,

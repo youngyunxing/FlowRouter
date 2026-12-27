@@ -51,7 +51,7 @@ function mkRun(overrides: Partial<CollabRunRecord> = {}): CollabRunRecord {
         objective: "把两个模块做完",
         originalPrompt: "把两个模块做完",
         difficulty: 4,
-        limits: { maxSubtasks: 4, maxFixRounds: 10, maxDurationMinutes: 0, maxTotalTokens: 10000, maxEstimatedCostUsd: 5 },
+        limits: { maxSubtasks: 4 },
         parallelWorkers: true,
         verifyCommand: null,
         allowVerify: false,
@@ -293,16 +293,16 @@ describe("A/B/C/D 提速与交付机制改造", () => {
     // 每次派给 w1 的冲突指令到达后立即模拟它解完但仍有标记（转 idle）
     for (let round = 1; round <= 4; round++) {
       await waitFor(
-        () => h.sentPrompts.filter((p) => p.prompt.includes("集成工作区合并冲突专项处理")).length >= round || h.runner.getRun("run_abcd_t")?.stage === "paused_budget",
+        () => h.sentPrompts.filter((p) => p.prompt.includes("集成工作区合并冲突专项处理")).length >= round || h.runner.getRun("run_abcd_t")?.stage === "paused",
         5000,
       );
       const st = h.runner.getRun("run_abcd_t")?.stage;
-      if (st === "paused_budget") break;
+      if (st === "paused") break;
       h.tasks.find((t) => t.id === "w1")!.status = "idle";
       await new Promise((r) => setTimeout(r, 20));
     }
-    await waitFor(() => h.runner.getRun("run_abcd_t")?.stage === "paused_budget", 5000);
-    expect(h.runner.getRun("run_abcd_t")?.budgetPauseReason).toContain("连续 3 次自动处理仍未清干净");
+    await waitFor(() => h.runner.getRun("run_abcd_t")?.stage === "paused", 5000);
+    expect(h.runner.getRun("run_abcd_t")?.pauseReason).toContain("连续 3 次自动处理仍未清干净");
     expect(h.io.runReviewer).not.toHaveBeenCalled(); // 冲突没解完绝不送去审查
   });
 
@@ -326,7 +326,7 @@ describe("A/B/C/D 提速与交付机制改造", () => {
   test("C 上下文减负：修前 contextTokens 超阈值（22 万）先调 compactTaskContext 再下发修复，低于阈值不 compact", async () => {
     const bigReview = mkReviewWith(["high"]);
     const h = makeHarness({
-      run: mkRun({ stage: "paused_budget", pausedFromStage: "fixing", reviews: [bigReview], stageStartedAt: 1_000_000 }),
+      run: mkRun({ stage: "paused", pausedFromStage: "fixing", reviews: [bigReview], stageStartedAt: 1_000_000 }),
       tasks: [mkTask("w1", "idle"), mkTask("w2", "idle")],
       reviews: [mkReviewWith([], "pass")],
       contextTokens: 480_000,
@@ -346,7 +346,7 @@ describe("A/B/C/D 提速与交付机制改造", () => {
     void origResume;
 
     const h2 = makeHarness({
-      run: mkRun({ stage: "paused_budget", pausedFromStage: "fixing", reviews: [bigReview], stageStartedAt: 1_000_000 }),
+      run: mkRun({ stage: "paused", pausedFromStage: "fixing", reviews: [bigReview], stageStartedAt: 1_000_000 }),
       tasks: [mkTask("w1", "idle")],
       reviews: [mkReviewWith([], "pass")],
       contextTokens: 60_000, // 小上下文不 compact
@@ -363,7 +363,7 @@ describe("A/B/C/D 提速与交付机制改造", () => {
       actions: a.allowedTaskIds.map((id) => ({ targetTaskId: id, instruction: a.instruction, urgency: "checkpoint" })),
     }));
     const h = makeHarness({
-      run: mkRun({ stage: "paused_budget", pausedFromStage: "executing", budgetPauseReason: "用户手动暂停编排", activeTargetTaskIds: [], workerTaskIds: ["w1"] }),
+      run: mkRun({ stage: "paused", pausedFromStage: "executing", pauseReason: "用户手动暂停编排", activeTargetTaskIds: [], workerTaskIds: ["w1"] }),
       tasks: [mkTask("w1", "idle")],
       reviews: [mkReviewWith([], "pass")],
       steerDecide,
@@ -381,7 +381,7 @@ describe("A/B/C/D 提速与交付机制改造", () => {
     expect(h.io.runReviewer).not.toHaveBeenCalled();
     expect(h.mergeSpy).not.toHaveBeenCalled();
     const r1 = h.runner.getRun("run_abcd_t")!;
-    expect(r1.budgetPauseReason).toBeNull();
+    expect(r1.pauseReason).toBeNull();
     expect(r1.skipReviewOnce).toBe(false);
     expect(r1.statusNote).toContain("跳过全套复审");
     expect(collabStageLabel(r1)).toContain("待你指示");

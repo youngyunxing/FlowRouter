@@ -1,7 +1,7 @@
 //! 飞书配置、事件与卡片纯解析/纯策略函数（零网络零磁盘，全部可单测）。
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use crate::autonomy::store::{truncate_chars, validate_id_component};
 
@@ -45,9 +45,6 @@ pub struct FeishuConfig {
     pub allowed_user_open_ids: Vec<String>,
     #[serde(default)]
     pub allowed_chat_ids: Vec<String>,
-    /// true 时入站消息直接进 remote_hub 统一入口（纯文本收发与文字权限审批，不走旧 /bind 与按钮确认卡）
-    #[serde(default)]
-    pub unified_hub_mode: bool,
 }
 
 impl Default for FeishuConfig {
@@ -60,7 +57,6 @@ impl Default for FeishuConfig {
             allow_all_users_in_dm: false,
             allowed_user_open_ids: Vec::new(),
             allowed_chat_ids: Vec::new(),
-            unified_hub_mode: false,
         }
     }
 }
@@ -78,7 +74,6 @@ pub struct FeishuStatusView {
     pub deduped_count: u64,
     pub skipped_offline_count: u64,
     pub reconnect_count: u64,
-    pub inflight_count: usize,
 }
 
 impl Default for FeishuStatusView {
@@ -94,7 +89,6 @@ impl Default for FeishuStatusView {
             deduped_count: 0,
             skipped_offline_count: 0,
             reconnect_count: 0,
-            inflight_count: 0,
         }
     }
 }
@@ -169,16 +163,6 @@ pub(crate) fn check_sender_allowed(cfg: &FeishuConfig, open_id: &str, chat_type:
         return Err("群 chat_id 不在群白名单内".to_string());
     }
     Ok(())
-}
-
-pub(crate) fn can_click_card_action(cfg: &FeishuConfig, operator_open_id: &str, original_sender_open_id: &str) -> bool {
-    if operator_open_id.is_empty() {
-        return false;
-    }
-    if cfg.allowed_user_open_ids.iter().any(|u| u == operator_open_id) {
-        return true;
-    }
-    cfg.allow_all_users_in_dm && operator_open_id == original_sender_open_id
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -474,89 +458,14 @@ pub(crate) fn parse_message_receive_event(v: &Value, now_ms: i64) -> Option<Inbo
     })
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct CardAction {
-    pub operator_open_id: String,
-    pub action_type: String,
-    pub token: Option<String>,
-    pub request_id: Option<String>,
-    pub chat_id: Option<String>,
-    pub open_message_id: Option<String>,
-}
-
-pub(crate) fn parse_card_action(v: &Value) -> Option<CardAction> {
-    let et = v.get("header").and_then(|h| h.get("event_type")).and_then(Value::as_str)?;
-    if et != "card.action.trigger" {
-        return None;
-    }
-    let event = v.get("event")?;
-    let operator_open_id = event.get("operator")?.get("open_id")?.as_str()?.trim().to_string();
-    if operator_open_id.is_empty() {
-        return None;
-    }
-    let action = event.get("action")?;
-    let value = action.get("value").filter(|v| v.is_object()).cloned().unwrap_or_else(|| json!({}));
-    let action_type = value.get("action").and_then(Value::as_str).unwrap_or("").to_string();
-    if action_type.is_empty() {
-        return None;
-    }
-    let token = value.get("token").and_then(Value::as_str).map(str::to_string).filter(|s| !s.is_empty());
-    let request_id = value.get("requestId").and_then(Value::as_str).map(str::to_string).filter(|s| !s.is_empty());
-    let ctx = event.get("context").unwrap_or(&Value::Null);
-    let chat_id = ctx
-        .get("open_chat_id")
-        .or_else(|| ctx.get("chat_id"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let open_message_id = ctx.get("open_message_id").and_then(Value::as_str).map(str::to_string);
-    Some(CardAction { operator_open_id, action_type, token, request_id, chat_id, open_message_id })
-}
-
-pub(crate) fn short_sender_label(open_id: &str) -> String {
-    if open_id.starts_with("ou_") {
-        open_id.chars().take(9).collect()
-    } else {
-        open_id.chars().take(12).collect()
-    }
-}
-
-pub(crate) fn format_prompt_with_attribution(sender_open_id: &str, clean_text: &str) -> String {
-    if clean_text.starts_with("[from: ") {
-        return clean_text.to_string();
-    }
-    format!("[from: {}]\n{}", short_sender_label(sender_open_id), clean_text.trim())
-}
-
-/// 绑定 key 纯函数：单聊 `p2p:<chat_id>`；群话题 `thread:<thread_id>`（无 `thread_id` 回退 `root_id` 已合并入字段）；
-/// 无话题群 `gs:<chat_id>:<sender_open_id>` 按发送者在群内隔离上下文。
-pub(crate) fn binding_key_for_message(m: &InboundMessage) -> String {
-    if m.chat_type == "p2p" {
-        format!("p2p:{}", m.chat_id)
-    } else if let Some(tid) = m.thread_id.as_deref().filter(|s| !s.is_empty()) {
-        format!("thread:{tid}")
-    } else {
-        format!("gs:{}:{}", m.chat_id, m.sender_open_id)
-    }
-}
-
 pub(crate) fn is_offline_backlog_message(create_time_ms: i64, connected_at_ms: i64) -> bool {
     create_time_ms > 0 && connected_at_ms.saturating_sub(create_time_ms) > 60_000
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct FeishuBindingRecord {
-    pub binding_key: String,
-    pub task_id: String,
-    pub project_id: String,
-    pub label: String,
-    pub chat_id: String,
-    pub updated_at: i64,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn base_cfg() -> FeishuConfig {
         FeishuConfig { app_id: "cli_test".into(), app_secret: "secret-value-123456".into(), enabled: true, ..Default::default() }
@@ -592,8 +501,6 @@ mod tests {
         assert!(check_sender_allowed(&cfg, "ou_user1", "group", "oc_other").is_err());
         assert!(check_sender_allowed(&cfg, "ou_user1", "group", "oc_allowed").is_ok());
 
-        assert!(can_click_card_action(&cfg, "ou_user1", "ou_other"));
-        assert!(!can_click_card_action(&cfg, "ou_stranger", "ou_other"));
     }
 
     #[test]
@@ -616,7 +523,7 @@ mod tests {
     }
 
     #[test]
-    fn message_event_parsing_filters_bots_strips_mentions_and_builds_binding_keys() {
+    fn message_event_parsing_filters_bots_and_strips_mentions() {
         let now = 1_800_000_000_000i64;
         let ev = json!({
             "schema": "2.0",
@@ -632,8 +539,7 @@ mod tests {
         });
         let m = parse_message_receive_event(&ev, now).unwrap();
         assert_eq!(m.text, "帮我修一下 bug");
-        assert_eq!(binding_key_for_message(&m), "thread:omt_thread9");
-        assert_eq!(format_prompt_with_attribution(&m.sender_open_id, &m.text), "[from: ou_123456]\n帮我修一下 bug");
+        assert_eq!(m.sender_open_id, "ou_1234567890abcdef");
         assert!(is_offline_backlog_message(m.create_time_ms, m.create_time_ms + 61_000));
         assert!(!is_offline_backlog_message(m.create_time_ms, m.create_time_ms + 30_000));
 
@@ -641,64 +547,21 @@ mod tests {
         let mut bot_ev = ev.clone();
         bot_ev["event"]["sender"]["sender_type"] = json!("app");
         assert!(parse_message_receive_event(&bot_ev, now).is_none());
-
-        // 单聊与无话题群 key
-        let mut p2p = m.clone();
-        p2p.chat_type = "p2p".into();
-        p2p.thread_id = None;
-        assert_eq!(binding_key_for_message(&p2p), "p2p:oc_chat1");
-        let mut g = m.clone();
-        g.thread_id = None;
-        g.root_id = None;
-        assert_eq!(binding_key_for_message(&g), "gs:oc_chat1:ou_1234567890abcdef");
     }
 
     #[test]
-    fn card_action_parses_official_v2_payload() {
-        let payload = json!({
-            "schema": "2.0",
-            "header": { "event_type": "card.action.trigger" },
-            "event": {
-                "operator": { "open_id": "ou_op1" },
-                "action": { "tag": "button", "value": { "action": "wrong_route", "requestId": "req-9" } },
-                "context": { "open_message_id": "om_card", "open_chat_id": "oc_c1" }
-            }
-        });
-        let a = parse_card_action(&payload).unwrap();
-        assert_eq!(a.operator_open_id, "ou_op1");
-        assert_eq!(a.action_type, "wrong_route");
-        assert_eq!(a.request_id.as_deref(), Some("req-9"));
-        assert_eq!(a.chat_id.as_deref(), Some("oc_c1"));
-        assert_eq!(a.open_message_id.as_deref(), Some("om_card"));
-
-        assert!(parse_card_action(&json!({"header":{"event_type":"im.message.receive_v1"}})).is_none());
-    }
-
-    #[test]
-    fn event_time_ms_and_card_chat_id_fallback() {
+    fn event_time_ms_parses_seconds_millis_and_micros() {
         assert_eq!(parse_event_time_ms(Some("1603977298000000"), 0), 1_603_977_298_000);
         assert_eq!(parse_event_time_ms(Some("1603977298000"), 0), 1_603_977_298_000);
         assert_eq!(parse_event_time_ms(Some("1603977298"), 0), 1_603_977_298_000);
         assert_eq!(parse_event_time_ms(None, 777), 777);
-        let p = json!({
-            "header": { "event_type": "card.action.trigger" },
-            "event": { "operator": {"open_id":"ou_x"}, "action": {"value": {"action":"ignore_route"}}, "context": {"chat_id": "oc_fallback"} }
-        });
-        assert_eq!(parse_card_action(&p).unwrap().chat_id.as_deref(), Some("oc_fallback"));
     }
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct FeishuActivityItem {
-    pub ts: i64,
-    pub kind: String,
-    pub summary: String,
 }
 
 #[cfg(test)]
 mod extra_image_model_tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn image_and_post_image_keys_extracted_and_pure_image_allowed() {

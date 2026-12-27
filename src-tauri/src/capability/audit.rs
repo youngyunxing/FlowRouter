@@ -820,9 +820,8 @@ fn dedup_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
 }
 
 fn should_run_g1_by_settings(want_g1_param: Option<bool>) -> bool {
-    let s = crate::app_settings::load_settings_internal();
-    // 显式传 runG1=true 优先；未传时随 `autonomy_auto_audit_enabled` 开关
-    want_g1_param.unwrap_or(s.autonomy_auto_audit_enabled)
+    // G1 默认自动跑；仅显式传 false 才跳过
+    want_g1_param.unwrap_or(true)
 }
 
 /// 审计任意允许目录（用户选择或能力包目录）：默认 G0 + 随开关 G1。

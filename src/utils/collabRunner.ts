@@ -336,7 +336,7 @@ export class CollabRunner {
       ...cur,
       stage: "cancelled",
       statusNote: "用户已取消协同（已请求终止仍在运行的协同任务）",
-      budgetPauseReason: null,
+      pauseReason: null,
     }));
   }
 
@@ -347,7 +347,7 @@ export class CollabRunner {
       ...cur,
       stage: "done",
       statusNote: "用户选择保留现场并结束编排；已有改动、计划与审查结果均保留",
-      budgetPauseReason: null,
+      pauseReason: null,
     }));
     this.triggerAutoMerge(runId);
   }
@@ -388,10 +388,10 @@ export class CollabRunner {
   resumeRun(runId: string, opts?: { skipPlanner?: boolean; auto?: boolean }): boolean {
     const cur = this.getRun(runId);
     if (!cur) return false;
-    if (opts?.auto && cur.stage === "paused_budget" && isUserManualPause(cur.budgetPauseReason)) return false;
+    if (opts?.auto && cur.stage === "paused" && isUserManualPause(cur.pauseReason)) return false;
     // 已有活跃执行循环则不重复起第二个循环（防双循环竞态）
     if (isCollabActiveStage(cur.stage) && this.ctrlMap.has(runId)) return true;
-    if (cur.stage !== "paused_budget" && cur.stage !== "failed" && cur.stage !== "done") return false;
+    if (cur.stage !== "paused" && cur.stage !== "failed" && cur.stage !== "done") return false;
 
     // 每次从暂停/失败恢复都重置该 run 的「需人工确认已推送」去重键与自愈计数：本次人工处理完再出新问题时仍能再次收到微信/飞书提醒，并重新获得完整自动恢复预算
     for (const k of Array.from(this.humanNotifiedKeys)) {
@@ -406,8 +406,6 @@ export class CollabRunner {
     const ctrl = Symbol(`${runId}-resume`);
     this.ctrlMap.set(runId, ctrl);
 
-    // 预算不限：不再因预算调 limits；仅把旧记录过小的 maxFixRounds（1/2）抬到至少 10 支持自动持续修复
-    const limits = sanitizeRunLimitsJs({ ...cur.limits, maxFixRounds: Math.max(cur.limits.maxFixRounds, 10) });
     // 人工确认继续：若停在 review 暂停且最近一条审查意见尚未派给子 Agent 修过，直接进入 fixing 派修复，不再原地重审同一份代码
     const resumeToFixing = !opts?.skipPlanner && shouldResumeReviewIntoFixing(cur);
     let nextStage = resolveResumeStage(cur);
@@ -420,11 +418,9 @@ export class CollabRunner {
       null,
       (r) => ({
         ...r,
-        limits,
         stage: nextStage,
         spinGuardGraceRemaining: nextGrace,
-        budgetWindowStartedAt: r.budgetWindowStartedAt || r.startedAt,
-        budgetPauseReason: null,
+        pauseReason: null,
         pausedFromStage: null,
         error: null,
         statusNote: opts?.skipPlanner
@@ -503,19 +499,16 @@ export class CollabRunner {
     const ctrl = Symbol(`${runId}-user-followup`);
     this.ctrlMap.set(runId, ctrl);
     this.mergeTriggeredRuns.delete(runId); // 新一轮可能产生新改动；后端按 sha256 幂等跳过已合 patch
-    const limits = sanitizeRunLimitsJs({ ...cur.limits, maxFixRounds: Math.max(cur.limits.maxFixRounds, 10) });
     this.patch(
       runId,
       null,
       (r) => ({
         ...r,
-        limits,
         skipReviewOnce: shouldSkipReviewForInstruction(cleanIns),
         stage: "executing",
         stageStartedAt: now,
         executorStartedAt: now,
-        budgetWindowStartedAt: now,
-        budgetPauseReason: null,
+        pauseReason: null,
         pausedFromStage: null,
         error: null,
         statusNote: "已收到你的追加要求并交给执行器，正在执行新一轮…",
@@ -535,9 +528,9 @@ export class CollabRunner {
     this.ctrlMap.delete(runId); // 让正在 waitForTasksTurn 的旧 ctrl 下一轮判 stale 退出
     this.patch(runId, null, (r) => ({
       ...r,
-      stage: "paused_budget",
+      stage: "paused",
       pausedFromStage: fromStage,
-      budgetPauseReason: "用户手动暂停编排接管（只停了自动流程，模型/终端进程未终止；等当前输出停下后可在下方追加要求，或到窗口直接对话）",
+      pauseReason: "用户手动暂停编排接管（只停了自动流程，模型/终端进程未终止；等当前输出停下后可在下方追加要求，或到窗口直接对话）",
       statusNote: "已暂停自动编排，等待你的下一步指示",
     }));
     return true;
@@ -869,7 +862,7 @@ export class CollabRunner {
         plan: null,
         stageStartedAt: this.clock.now(),
         error: null,
-        budgetPauseReason: null,
+        pauseReason: null,
         pausedFromStage: null,
         statusNote: "已收到你的补充要求，Planner 正在按新要求调整计划…",
         workerAssignments: [],
@@ -925,7 +918,7 @@ export class CollabRunner {
           spinGuardGraceRemaining: Math.max(r.spinGuardGraceRemaining ?? 0, 2),
           stageStartedAt: nowMs,
           executorStartedAt: nowMs,
-          budgetPauseReason: null,
+          pauseReason: null,
           pausedFromStage: null,
           error: null,
           steerEpoch: (r.steerEpoch ?? 0) + 1,
@@ -1092,7 +1085,7 @@ export class CollabRunner {
       spinGuardGraceRemaining: Math.max(r.spinGuardGraceRemaining ?? 0, 2),
       stageStartedAt: now,
       executorStartedAt: now,
-      budgetPauseReason: null,
+      pauseReason: null,
       pausedFromStage: null,
       error: null,
       statusNote: "正在按你的总入口指令驱动子 Agent 执行调整，完成后照常进入审查…",
@@ -1333,9 +1326,9 @@ export class CollabRunner {
     const fullReason = `需要确认：${reason}`;
     const updated = this.patch(runId, ctrl, (r) => ({
       ...r,
-      stage: "paused_budget",
+      stage: "paused",
       pausedFromStage: fromStage,
-      budgetPauseReason: fullReason,
+      pauseReason: fullReason,
       statusNote: `需要你确认：${reason}`,
       error: null,
     }));
@@ -1366,7 +1359,7 @@ export class CollabRunner {
         for (let i = 0; i < 600; i++) {
           await this.clock.sleep(2_000);
           const r = this.getRun(runId);
-          if (!r || r.stage !== "paused_budget" || !isQuestionWaitPauseReason(r.budgetPauseReason)) return;
+          if (!r || r.stage !== "paused" || !isQuestionWaitPauseReason(r.pauseReason)) return;
           const ids = Array.from(new Set([r.executorTaskId, ...r.workerTaskIds].filter((x): x is string => Boolean(x))));
           if (ids.length === 0) return;
           const stillWaiting = this.callbacks.getTasks().some((t) => ids.includes(t.id) && t.status === "input_required");
@@ -1386,7 +1379,7 @@ export class CollabRunner {
     // 全自动总纲红线：任何编排异常停机都绝不「静默标 failed 等人偶然发现」——统一转「需要确认」暂停并主动推送微信/飞书，error 详情同时保留
     const curBefore = this.getRun(runId);
     if (!curBefore) return;
-    const fromStage = curBefore.stage === "failed" || curBefore.stage === "paused_budget" ? "executing" : curBefore.stage;
+    const fromStage = curBefore.stage === "failed" || curBefore.stage === "paused" ? "executing" : curBefore.stage;
     this.pauseForHumanConfirm(runId, ctrl, fromStage, `自动流程遇到异常已停下：${reason.slice(0, 160)}（可在下方直接给指示，或点「确认后继续尝试」从断点恢复）`);
     this.patch(runId, ctrl, (cur) => ({ ...cur, error: reason }));
   }

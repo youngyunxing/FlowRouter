@@ -100,7 +100,7 @@ describe("远程入口面板（微信+飞书都直连统一入口，无开关无
       const call = invokeMock.mock.calls.find(([c]) => c === "feishu_save_config");
       expect(call).toBeTruthy();
       const input = (call?.[1] as { input?: Record<string, unknown> })?.input;
-      expect(input).toMatchObject({ appId: "cli_test123", appSecret: "sec_test_456", unifiedHubMode: true, enabled: true, allowAllUsersInDm: false });
+      expect(input).toMatchObject({ appId: "cli_test123", appSecret: "sec_test_456", enabled: true, allowAllUsersInDm: false });
     });
   });
 

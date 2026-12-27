@@ -3,7 +3,7 @@ import { ChevronDown, ExternalLink, Loader2, PauseCircle, Send, X } from "lucide
 import type { CollabRunRecord, Task } from "../../types";
 import {
   collabShortTitle,
-  isBudgetPauseReason,
+  isPauseReason,
   isCollabActiveStage,
   isQuestionWaitPauseReason,
   collabStageLabel,
@@ -142,10 +142,10 @@ export function CollabStatusBanner({
   if (!visible || !run) return null;
 
   const active = isCollabActiveStage(run.stage);
-  const paused = run.stage === "paused_budget";
+  const paused = run.stage === "paused";
   const failed = run.stage === "failed";
-  const budgetPaused = paused && isBudgetPauseReason(run.budgetPauseReason);
-  const manualPaused = paused && (run.budgetPauseReason ?? "").includes("用户手动暂停");
+  const budgetPaused = paused && isPauseReason(run.pauseReason);
+  const manualPaused = paused && (run.pauseReason ?? "").includes("用户手动暂停");
   const nonBudgetPaused = paused && !budgetPaused && !manualPaused;
   const lastReview = run.reviews[run.reviews.length - 1] ?? null;
 
@@ -156,8 +156,8 @@ export function CollabStatusBanner({
   const linkedTasks = linkedIds.map((id) => tasks.find((t) => t.id === id)).filter((t): t is Task => Boolean(t));
 
   const canSkipPlanner = paused && run.pausedFromStage === "planning" && !run.plan;
-  const needsHumanConfirm = (run.budgetPauseReason ?? "").startsWith("需要确认");
-  const questionWaitPaused = paused && isQuestionWaitPauseReason(run.budgetPauseReason);
+  const needsHumanConfirm = (run.pauseReason ?? "").startsWith("需要确认");
+  const questionWaitPaused = paused && isQuestionWaitPauseReason(run.pauseReason);
   // 预算已不限：除「答完提问即自动继续」的暂停外，所有已暂停/失败状态都提供可用恢复按钮
   const showResumeBtn = (paused || failed) && !questionWaitPaused;
   const resumeLabel = manualPaused
@@ -265,8 +265,8 @@ export function CollabStatusBanner({
         ? "总控正在理解你的话并安排子 Agent…"
         : run.error
           ? `错误：${run.error}`
-          : run.budgetPauseReason
-            ? run.budgetPauseReason
+          : run.pauseReason
+            ? run.pauseReason
             : run.statusNote;
     const statusTone = resumeBusy || followupBusy
       ? "accent"
@@ -573,9 +573,9 @@ export function CollabStatusBanner({
       <div
         className={compact ? "au-muted cl-note-compact" : "au-muted"}
         data-testid="collab-status-note"
-        title={run.error ? `错误：${run.error}` : run.budgetPauseReason ? run.budgetPauseReason : run.statusNote}
+        title={run.error ? `错误：${run.error}` : run.pauseReason ? run.pauseReason : run.statusNote}
       >
-        {run.error ? `错误：${run.error}` : run.budgetPauseReason ? run.budgetPauseReason : run.statusNote}
+        {run.error ? `错误：${run.error}` : run.pauseReason ? run.pauseReason : run.statusNote}
       </div>
 
       {!compact && !sessionView && (

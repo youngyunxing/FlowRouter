@@ -148,8 +148,6 @@ beforeEach(() => {
         return invokeState.records;
       case "unified_session_record_activity":
         return null;
-      case "dispatcher_recent":
-        return [];
       case "dispatcher_decide": {
         const req = (args?.request ?? {}) as { prompt?: string };
         const raw = String(req.prompt ?? "需求");

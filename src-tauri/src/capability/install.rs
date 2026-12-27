@@ -911,8 +911,7 @@ pub(crate) async fn prepare_card_in(
     }
     let ckey = entry_key_for(&manifest);
 
-    let s = crate::app_settings::load_settings_internal();
-    let want_g1 = run_g1.unwrap_or(s.autonomy_auto_audit_enabled);
+    let want_g1 = run_g1.unwrap_or(true);
 
     let meta = AuditTargetMeta {
         candidate_key: ckey.clone(),
@@ -998,10 +997,10 @@ pub(crate) async fn prepare_card_in(
         let audit_key = save_report_in(&base.join("audits"), &report)?;
         let g2_ok = g2_for_manifest.as_ref().map(|g| g.ok);
 
-        finish_pending_card(base, stage_root, candidate, kind, manifest, report, audit_key, g2_ok, reason_notes, s.autonomy_auto_install_l1, s.autonomy_auto_install_l2, auto_install_l1_now).await
+        finish_pending_card(base, stage_root, candidate, kind, manifest, report, audit_key, g2_ok, reason_notes, true, false, auto_install_l1_now).await
     } else {
         let audit_key = save_report_in(&base.join("audits"), &report)?;
-        finish_pending_card(base, stage_root, candidate, kind, manifest, report, audit_key, None, reason_notes, s.autonomy_auto_install_l1, s.autonomy_auto_install_l2, auto_install_l1_now).await
+        finish_pending_card(base, stage_root, candidate, kind, manifest, report, audit_key, None, reason_notes, true, false, auto_install_l1_now).await
     }
 }
 
@@ -1724,7 +1723,6 @@ async fn commit_upgrade_confirmed(token: &str, from_version: &str, mode_tag: &st
 pub(crate) async fn check_upgrade_production(key: &str) -> Result<UpgradeCheckResult, String> {
     let base = super::capability_root()?;
     let cur = load_registry_from(&base).into_iter().find(|e| e.key == key).ok_or_else(|| "未找到已安装能力".to_string())?;
-    let s = crate::app_settings::load_settings_internal();
 
     let cand = match cur.manifest.source_kind.as_str() {
         "npm" => {
@@ -1802,7 +1800,7 @@ pub(crate) async fn check_upgrade_production(key: &str) -> Result<UpgradeCheckRe
         _ => return Err("本地或手动安装包无外部升级源，跳过自动升级检查".to_string()),
     };
 
-    let card = prepare_card_production(&cand, Some(s.autonomy_auto_audit_enabled), false).await?;
+    let card = prepare_card_production(&cand, Some(true), false).await?;
 
     let old_hash = compute_dir_content_hash(Path::new(&cur.installed_path)).unwrap_or_default();
     if old_hash == card.manifest.content_hash {
@@ -1815,7 +1813,7 @@ pub(crate) async fn check_upgrade_production(key: &str) -> Result<UpgradeCheckRe
     let need_auth = card.manifest.mcp.as_ref().map(required_env_missing).unwrap_or(false);
     let hard = card.audit.hard_reject || card.audit.verdict == "reject";
     let g1_ok = card.audit.gates.g1 == "run";
-    let audit_complete = card.audit.gates.g0 == "run" && (g1_ok || !s.autonomy_auto_audit_enabled);
+    let audit_complete = card.audit.gates.g0 == "run" && (g1_ok || !true);
 
     let mcp_args_same = match (&cur.manifest.mcp, &card.manifest.mcp) {
         (Some(a), Some(b)) => a.command == b.command && a.args == b.args && a.url == b.url && a.entry_script_rel == b.entry_script_rel,
@@ -1825,7 +1823,7 @@ pub(crate) async fn check_upgrade_production(key: &str) -> Result<UpgradeCheckRe
 
     let kind_silent_ok = card.kind == "skill" || (card.kind == "mcp" && mcp_args_same);
     let allow_silent = can_silent_upgrade(
-        s.autonomy_silent_upgrade_when_audited && kind_silent_ok,
+        kind_silent_ok,
         &card.audit.verdict,
         perm_ok,
         cross_major,

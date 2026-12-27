@@ -890,7 +890,7 @@ pub(crate) async fn run_worklog_for_task(
     // 完整生成：先确定性草稿保底，再尝试 fast 档模型增强
     let (mut draft, mut obs) = build_draft(&task, &facts, &porcelain, prev_state.version);
     let prompt = build_worklog_prompt(&task, &facts, &porcelain, &diff_stat, prev_content.as_ref(), draft.errors.len());
-    let budget = crate::app_settings::load_settings_internal().autonomy_worklog_max_budget_usd;
+    let budget = 0.5_f64;
     let model_arg = crate::model_provider::fast_assist_model_arg();
     let cwd_for_assist = if Path::new(&git_cwd).is_dir() { git_cwd } else { project_root.clone() };
 
@@ -967,7 +967,7 @@ pub(crate) fn register_worklog_job_handler() {
                 let summary = run_worklog_for_task(&tid, &job.project_id, force, &trigger, None).await?;
                 let mut rule_out_count = 0usize;
                 // worklog 尾部同链路喂入规则候选（不再另调模型）+ 复现 ≥2 次错误指纹候选
-                let capture_on = crate::app_settings::load_settings_internal().autonomy_rule_capture_enabled;
+                let capture_on = true;
                 if capture_on {
                     let proj_id = job.project_id.clone();
                     let task_id_c = tid.clone();
@@ -1001,7 +1001,7 @@ pub(crate) fn register_worklog_job_handler() {
                     rule_out_count = out;
                 }
                 // 活文档旁路：开关开启时按确定性判据决定是否入队 doc_update（入队本身极轻量，不在锁内做模型调用）
-                if crate::app_settings::load_settings_internal().autonomy_doc_sync_enabled {
+                if true {
                     let pid_for_doc = job.project_id.clone();
                     let tid_for_doc = tid.clone();
                     let _ = tokio::task::spawn_blocking(move || {
@@ -1051,10 +1051,7 @@ pub(crate) fn preserve_inject_state(task_id: &str) {
 }
 
 pub(crate) fn enqueue_worklog(task_id: &str, project_id: &str, trigger: &str, force: bool, manual_override: bool) -> Result<String, String> {
-    let s = crate::app_settings::load_settings_internal();
-    if !s.autonomy_worklog_enabled && !manual_override {
-        return Err("autonomy_worklog_enabled is off".to_string());
-    }
+    let _ = manual_override;
     enqueue_job(
         "worklog",
         project_id,
@@ -1069,10 +1066,6 @@ pub(crate) fn on_task_exit(task_id: &str, project_id: Option<&str>, has_session:
         return;
     }
     if !has_session {
-        return;
-    }
-    let s = crate::app_settings::load_settings_internal();
-    if !s.autonomy_worklog_enabled {
         return;
     }
     let tid = task_id.to_string();
@@ -1096,9 +1089,6 @@ pub(crate) fn on_task_exit(task_id: &str, project_id: Option<&str>, has_session:
 
 /// `SessionEnd` hook 事件旁路触发（不改任务状态机）：独立线程解析 projectId 并入队 worklog。
 pub(crate) fn on_session_end(task_id: &str, cwd: &str) {
-    if !crate::app_settings::load_settings_internal().autonomy_worklog_enabled {
-        return;
-    }
     let tid = task_id.to_string();
     let cwd_c = cwd.to_string();
     std::thread::spawn(move || {
@@ -1145,8 +1135,7 @@ pub(crate) fn on_session_end(task_id: &str, cwd: &str) {
 
 /// `Stop` 转为 `awaiting_review` 后调用（已在独立后台线程上）：注册空闲防抖到期时间；新事件经 `cancel_idle_timer` 取消。
 pub(crate) fn on_task_stop_idle(cwd: &str, task_id: &str) {
-    let s = crate::app_settings::load_settings_internal();
-    if !s.autonomy_worklog_enabled || cwd.trim().is_empty() {
+    if cwd.trim().is_empty() {
         return;
     }
     let pid = crate::storage::find_project_id_by_path(cwd.to_string())
@@ -1166,7 +1155,7 @@ pub(crate) fn on_task_stop_idle(cwd: &str, task_id: &str) {
             task_id.to_string(),
             IdlePending {
                 project_id: pid,
-                due_at_ms: now + i64::from(s.autonomy_worklog_idle_seconds) * 1000,
+                due_at_ms: now + 600 * 1000,
             },
         );
     }
@@ -1235,7 +1224,7 @@ pub struct RunWorklogAck {
 pub async fn autonomy_run_worklog_now(project_id: String, task_id: String) -> Result<RunWorklogAck, String> {
     validate_id_component(&project_id)?;
     validate_id_component(&task_id)?;
-    let enabled = crate::app_settings::load_settings_internal().autonomy_worklog_enabled;
+    let enabled = true;
     let job_id = tokio::task::spawn_blocking({
         let pid = project_id.clone();
         let tid = task_id.clone();

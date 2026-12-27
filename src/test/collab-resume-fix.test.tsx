@@ -51,9 +51,9 @@ function mkRunWithReviews(overrides: Partial<CollabRunRecord> = {}): CollabRunRe
     objective: "两个模型部署上线",
     originalPrompt: "两个模型部署上线",
     difficulty: 4,
-    stage: "paused_budget",
+    stage: "paused",
     statusNote: "需要你确认",
-    limits: { maxSubtasks: 4, maxFixRounds: 10, maxDurationMinutes: 0, maxTotalTokens: 10000, maxEstimatedCostUsd: 5 },
+    limits: { maxSubtasks: 4 },
     parallelWorkers: true,
     verifyCommand: null,
     allowVerify: false,
@@ -68,8 +68,7 @@ function mkRunWithReviews(overrides: Partial<CollabRunRecord> = {}): CollabRunRe
     updatedAt: 1,
     stageStartedAt: 900_000,
     executorStartedAt: 800_000,
-    budgetWindowStartedAt: 1,
-    budgetPauseReason: "需要确认：已自动迭代修复 12 轮，但连续 3 次审查高/中问题数未减少（原地打转），可点「确认后继续尝试」",
+    pauseReason: "需要确认：已自动迭代修复 12 轮，但连续 3 次审查高/中问题数未减少（原地打转），可点「确认后继续尝试」",
     pausedFromStage: "reviewing",
     error: null,
     usedTotalTokens: 0,
@@ -198,7 +197,7 @@ describe("「确认后继续尝试」按钮从空转重审改为真派修 + 宽�
 
     const r0 = h.runner.getRun("run_resume_fix")!;
     expect(r0.stage).toBe("fixing");
-    expect(r0.budgetPauseReason).toBeNull();
+    expect(r0.pauseReason).toBeNull();
     expect(r0.spinGuardGraceRemaining).toBe(2);
     expect(r0.steerMessages?.some((m) => m.role === "hub" && m.text.includes("已收到你的确认") && m.text.includes("不再拿同一份没改动的代码重复审查"))).toBe(true);
 
@@ -209,13 +208,13 @@ describe("「确认后继续尝试」按钮从空转重审改为真派修 + 宽�
 
     // 第 1 次重审结果非 pass（且与旧审查同锚点）：因宽限 2 → 不暂停，继续派第 2 轮修复，宽限降到 1
     await waitFor(() => (h.io.runReviewer as ReturnType<typeof vi.fn>).mock.calls.length === 1 && h.runner.getRun("run_resume_fix")?.spinGuardGraceRemaining === 1);
-    expect(h.runner.getRun("run_resume_fix")?.stage).not.toBe("paused_budget");
+    expect(h.runner.getRun("run_resume_fix")?.stage).not.toBe("paused");
     await waitFor(() => h.fixBatches.length >= 4);
     h.advanceAllTargetsToReview();
 
     // 第 2 次重审仍非 pass：宽限 1 → 0 继续不暂停（且轮次播报文案已修正为「第 5 轮」，与实际 reviews 第 5 条一致）
     await waitFor(() => (h.io.runReviewer as ReturnType<typeof vi.fn>).mock.calls.length === 2 && h.runner.getRun("run_resume_fix")?.spinGuardGraceRemaining === 0);
-    expect(h.runner.getRun("run_resume_fix")?.stage).not.toBe("paused_budget");
+    expect(h.runner.getRun("run_resume_fix")?.stage).not.toBe("paused");
     const msgs = h.runner.getRun("run_resume_fix")?.steerMessages ?? [];
     expect(msgs.some((m) => m.text.includes("第 4 轮独立审查结果"))).toBe(true);
     expect(msgs.some((m) => m.text.includes("第 5 轮独立审查结果"))).toBe(true);
@@ -241,8 +240,8 @@ describe("「确认后继续尝试」按钮从空转重审改为真派修 + 宽�
     h.advanceAllTargetsToReview();
 
     // 宽限耗尽后第 3 次重审仍是同一批问题 → 正常触发防打转暂停喊人
-    await waitFor(() => h.runner.getRun("run_resume_fix")?.stage === "paused_budget");
-    expect(h.runner.getRun("run_resume_fix")?.budgetPauseReason).toContain("需要确认");
+    await waitFor(() => h.runner.getRun("run_resume_fix")?.stage === "paused");
+    expect(h.runner.getRun("run_resume_fix")?.pauseReason).toContain("需要确认");
     await h.runner.cancelRun("run_resume_fix");
   });
 

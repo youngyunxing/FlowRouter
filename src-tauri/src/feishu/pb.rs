@@ -204,19 +204,11 @@ pub(crate) fn build_ping_frame(service_id: i32) -> Frame {
     }
 }
 
-/// 官方 ACK 帧：克隆入帧字段与 headers，追加 `biz_rt` 耗时 header，`payload` 为 `{"code":...}`（可选 `data` base64 字符串）。
-pub(crate) fn build_ack_frame(incoming: &Frame, code: u32, biz_rt_ms: u64, toast_json: Option<&str>) -> Frame {
+/// 官方 ACK 帧：克隆入帧字段与 headers，追加 `biz_rt` 耗时 header，`payload` 为 `{"code":...}`。
+pub(crate) fn build_ack_frame(incoming: &Frame, code: u32, biz_rt_ms: u64) -> Frame {
     let mut out = incoming.clone();
     out.headers.push(Header { key: "biz_rt".into(), value: biz_rt_ms.to_string() });
-    let body = match toast_json {
-        Some(toast) if !toast.is_empty() => {
-            use base64::Engine;
-            let b64 = base64::engine::general_purpose::STANDARD.encode(toast.as_bytes());
-            serde_json::json!({ "code": code, "data": b64 }).to_string()
-        }
-        _ => serde_json::json!({ "code": code }).to_string(),
-    };
-    out.payload = body.into_bytes();
+    out.payload = serde_json::json!({ "code": code }).to_string().into_bytes();
     out
 }
 
@@ -252,22 +244,13 @@ mod tests {
         assert_eq!(std::str::from_utf8(&decoded.payload).unwrap(), "{\"hello\": \"世界\"}");
         assert_eq!(encode_frame(&decoded), inc_bytes, "re-encode of decoded inbound frame identical");
 
-        let ack = build_ack_frame(&decoded, 200, 3, None);
+        let ack = build_ack_frame(&decoded, 200, 3);
         assert_eq!(to_hex(&encode_frame(&ack)), OFFICIAL_ACK_HEX, "ACK wire bytes must equal official ACK bytes");
     }
 
     #[test]
-    fn ack_with_toast_uses_base64_data_and_unknown_fields_are_skipped() {
+    fn unknown_fields_are_skipped() {
         let f = build_ping_frame(7);
-        let ack = build_ack_frame(&f, 200, 1, Some(r#"{"toast":{"type":"info","content":"ok"}}"#));
-        let decoded = decode_frame(&encode_frame(&ack)).unwrap();
-        let v: serde_json::Value = serde_json::from_slice(&decoded.payload).unwrap();
-        assert_eq!(v["code"], 200);
-        let b64 = v["data"].as_str().unwrap();
-        use base64::Engine;
-        let plain = base64::engine::general_purpose::STANDARD.decode(b64).unwrap();
-        assert!(String::from_utf8_lossy(&plain).contains("ok"));
-
         // 追加未知字段 wire 0、wire 5、wire 1、wire 2 均应跳过不报错
         // 构造未知 field 15：varint、fixed32、bytes 三种 wire type 混合都应跳过
         let mut raw2 = encode_frame(&f);

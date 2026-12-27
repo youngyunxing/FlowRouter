@@ -40,7 +40,7 @@ function mkRun(overrides: Partial<CollabRunRecord> = {}): CollabRunRecord {
     difficulty: 4,
     stage: "executing",
     statusNote: "执行中",
-    limits: { maxSubtasks: 4, maxFixRounds: 10, maxDurationMinutes: 0, maxTotalTokens: 10000, maxEstimatedCostUsd: 5 },
+    limits: { maxSubtasks: 4 },
     parallelWorkers: true,
     verifyCommand: null,
     allowVerify: false,
@@ -55,8 +55,7 @@ function mkRun(overrides: Partial<CollabRunRecord> = {}): CollabRunRecord {
     updatedAt: 1,
     stageStartedAt: 1,
     executorStartedAt: 1,
-    budgetWindowStartedAt: 1,
-    budgetPauseReason: null,
+    pauseReason: null,
     pausedFromStage: null,
     error: null,
     usedTotalTokens: 0,
@@ -464,7 +463,7 @@ describe("子 Agent 持续派工与台账 Runner 集成", () => {
     const t0 = Date.now();
     while (Date.now() - t0 < 8000) {
       const r = h.runner.getRun(runId)!;
-      if (r.stage === "paused_budget") break;
+      if (r.stage === "paused") break;
       if (r.stage === "executing" && r.fixRoundsCompleted !== handledRound) {
         await new Promise((res) => setTimeout(res, 10));
         const cur = h.runner.getRun(runId)!;
@@ -476,10 +475,10 @@ describe("子 Agent 持续派工与台账 Runner 集成", () => {
       }
       await new Promise((res) => setTimeout(res, 3));
     }
-    expect(h.runner.getRun(runId)?.stage).toBe("paused_budget");
+    expect(h.runner.getRun(runId)?.stage).toBe("paused");
     const pausedRun = h.runner.getRun(runId)!;
-    expect(pausedRun.budgetPauseReason).toContain("连续 3 次审查");
-    expect(pausedRun.budgetPauseReason).toContain("auto_click_publish");
+    expect(pausedRun.pauseReason).toContain("连续 3 次审查");
+    expect(pausedRun.pauseReason).toContain("auto_click_publish");
     expect(notifySpy).toHaveBeenCalledTimes(1);
     expect(pausedRun.steerMessages?.some((m) => m.text.startsWith("🔔 需要你拍板"))).toBe(true);
     // 前 3 轮审查只让相关 worker 收到过修复，没有原地无限修到第 4/5 轮才停

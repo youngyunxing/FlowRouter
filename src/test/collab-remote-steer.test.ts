@@ -11,7 +11,7 @@ function run(id: string, stage: string, updatedAt: number, objective = `目标${
     originalPrompt: objective,
     stage,
     statusNote: "",
-    limits: { maxSubtasks: 4, maxFixRounds: 1, maxDurationMinutes: 0, maxTotalTokens: 1000, maxEstimatedCostUsd: 1 },
+    limits: { maxSubtasks: 4 },
     parallelWorkers: false,
     allowVerify: false,
     permissionMode: "full_access",
@@ -22,7 +22,6 @@ function run(id: string, stage: string, updatedAt: number, objective = `目标${
     updatedAt,
     stageStartedAt: 1,
     executorStartedAt: 1,
-    budgetWindowStartedAt: 1,
     usedTotalTokens: 0,
   } as CollabRunRecord;
 }
@@ -46,7 +45,7 @@ describe("远程微信/飞书「给协同说…」派发到协同总入口", () 
   test("dispatchRemoteCollabSteer 找到目标 run 调 steerFromUser 并把回执发回原 channel/chatKey", async () => {
     const r = run("r_active", "executing", 500, "小红书收益图文");
     const runner = {
-      getSnapshot: () => [run("r_old", "paused_budget", 100), r],
+      getSnapshot: () => [run("r_old", "paused", 100), r],
       steerFromUser: vi.fn(async () => ({ ok: true, replyText: "✅ 已下发：图文卡片（优先打磨封面）" })),
     } as unknown as CollabRunner;
     const sendReply = vi.fn(async (_ch: string, _ck: string, _text: string) => {});

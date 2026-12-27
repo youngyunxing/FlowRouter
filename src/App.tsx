@@ -53,11 +53,7 @@ import { useCollabWorkflow } from "./hooks/useCollabWorkflow";
 import type { WorkspaceMergeReport, CommitMergeReport, CollabRunRecord } from "./types";
 import {
   collabShortTitle,
-  listCollabRunsForProject,
   matchProjectMention,
-  parseUnifiedCollabExplicitPrefix,
-  pickCollabRunForRemoteSteer,
-  pickCollabTargetForExplicitSteer,
   migrateCollabTaskOwnership,
 } from "./utils/collabLogic";
 import { CollabStatusBanner } from "./components/collab/CollabStatusBanner";
@@ -2297,13 +2293,7 @@ function App() {
       objective: a.prompt,
       originalPrompt: a.prompt,
       difficulty: d.difficulty ?? null,
-      limits: {
-        maxSubtasks: 4,
-        maxFixRounds: 1,
-        maxDurationMinutes: 0, // 0 = 不限总时长（防卡死由 15 分钟无实质进展看门狗负责）
-        maxTotalTokens: 1_500_000,
-        maxEstimatedCostUsd: 5,
-      },
+      limits: { maxSubtasks: 4 },
       parallelWorkers: true,
       verifyCommand: null,
       allowVerify: false,
@@ -2358,7 +2348,7 @@ function App() {
     notify: notifyDispatch,
     autoCollab: handleAutoCollabRequest,
     commitAndMerge: handleNaturalLanguageCommit,
-    residentHubEnabled: true,
+    steerCollab: sendUnifiedCollabSteerToRun,
   });
 
   // 协同总入口会话：点左侧协同主项在主区域「会话」视图打开（展示与交互都在会话窗口里），点普通任务/× 切回原会话
@@ -2439,8 +2429,8 @@ function App() {
   async function sendUnifiedCollabSteerToRun(
     runId: string,
     instruction: string,
-    opts?: { replyToRecordId?: string; displayPrompt?: string },
-  ): Promise<{ ok: boolean; error?: string }> {
+    opts?: { replyToRecordId?: string | null; displayPrompt?: string },
+  ): Promise<{ ok: boolean; error?: string; replyText?: string }> {
     const run = collab.runs.find((r) => r.runId === runId && r.stage !== "cancelled");
     const cleanIns = instruction.trim();
     if (!run) return { ok: false, error: "该协同不存在或已取消，无法继续追问。" };
@@ -2480,7 +2470,7 @@ function App() {
         replyText,
         replyToRecordId: opts?.replyToRecordId ?? null,
       });
-      return { ok: res.ok, error: res.ok ? undefined : replyText };
+      return { ok: res.ok, error: res.ok ? undefined : replyText, replyText };
     } catch (err) {
       const msg = `总控调用异常：${err instanceof Error ? err.message : String(err)}`;
       await recordUnifiedCollabSteerTurn({
@@ -2491,62 +2481,8 @@ function App() {
         replyText: msg,
         replyToRecordId: opts?.replyToRecordId ?? null,
       });
-      return { ok: false, error: msg };
+      return { ok: false, error: msg, replyText: msg };
     }
-  }
-
-  // 右侧统一输入框「在哪儿问的就在哪儿回复」：分拣到协同的内容调总控 steerFromUser，并把问答作为普通聊天卡写回右侧时间线
-  async function handleUnifiedCollabSteerFromRight(rawText: string): Promise<boolean> {
-    const text = rawText.trim();
-    if (!text) return false;
-    const pid = activeProject?.id;
-    const pool = pid ? listCollabRunsForProject(collab.runs, pid) : [];
-    const explicitIns = parseUnifiedCollabExplicitPrefix(text);
-    let targetRun: CollabRunRecord | null;
-    let instruction = text;
-
-    if (explicitIns !== null) {
-      // 显式「给协同说… / 给总控说…」：本地直达协同总控，不等分拣模型
-      instruction = explicitIns.trim();
-      targetRun = pid ? pickCollabTargetForExplicitSteer(pool, getActiveCollabSessionRunId(pid)) : null;
-      if (!targetRun) targetRun = pickCollabRunForRemoteSteer(collab.runs);
-      if (!targetRun) {
-        const reqId = `cs_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-        await recordUnifiedCollabSteerTurn({
-          requestId: reqId,
-          prompt: text,
-          projectId: pid ?? null,
-          run: null,
-          replyText: "当前还没有可指挥的协同团队。可以先在左侧点一条协同主项展开对话，或发一个复杂需求新建协同。",
-        });
-        return true;
-      }
-    } else {
-      // 非显式前缀：当前项目有协同团队时，用 router 档模型（DeepSeek）轻量分拣「是否在指挥/询问已有协同」
-      if (pool.length === 0) return false;
-      const project = pid ? projectsRefForDispatch.current.find((p) => p.id === pid) : undefined;
-      try {
-        const cls = await invoke<{ route?: string; runId?: string | null }>("collab_classify_input", {
-          text,
-          projectRoot: project?.path ?? "",
-          candidates: pool.slice(0, 5).map((r) => ({
-            runId: r.runId,
-            objective: r.objective,
-            stage: r.stage,
-            statusNote: r.statusNote,
-          })),
-        });
-        if (cls?.route !== "steer" || !cls.runId) return false;
-        targetRun = pool.find((r) => r.runId === cls.runId) ?? null;
-        if (!targetRun) return false;
-      } catch {
-        return false; // 分拣失败安全回落普通统一派发，绝不把无关新需求误发给子 Agent
-      }
-    }
-
-    const run = targetRun;
-    await sendUnifiedCollabSteerToRun(run.runId, instruction, { displayPrompt: text });
-    return true;
   }
 
   // 头像外观(缩写 / 颜色去重)按全量 projects 解析一次,供各处 ProjectAvatar 读取。
@@ -2634,9 +2570,7 @@ function App() {
               collabSessionRunId={getActiveCollabSessionRunId(project.id)}
               renderCollabSessionMain={(run) => renderCollabSessionMainForProject(project.id, run)}
               onOpenCollabHub={(runId) => openCollabSessionInMain(project.id, runId)}
-              onCollabSteerSubmit={handleUnifiedCollabSteerFromRight}
               onCollabSteerToRun={sendUnifiedCollabSteerToRun}
-              residentHubEnabled
               onOpenUnifiedRecord={handleOpenUnifiedSessionTarget}
               onUserNavigate={notifyUserNavigate}
             />

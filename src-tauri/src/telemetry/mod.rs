@@ -164,17 +164,6 @@ pub(crate) fn init() {
     }
 }
 
-pub(crate) fn refresh_flags(settings: &crate::app_settings::AppSettings) {
-    if let Some(rt) = RUNTIME.get() {
-        rt.flags.enabled.store(settings.telemetry_enabled, Ordering::Relaxed);
-        rt.flags
-            .content_enabled
-            .store(settings.telemetry_content_enabled, Ordering::Relaxed);
-        rt.handle
-            .set_retention_days(settings.telemetry_retention_days);
-    }
-}
-
 pub(crate) fn flush_and_shutdown(timeout: Duration) {
     if let Some(rt) = RUNTIME.get() {
         let dropped = rt.handle.dropped_count();

@@ -486,20 +486,14 @@ pub fn ensure_installed() -> HookInstallStatus {
     // 双通道同时开启时同一事件会并发触发两次 hook 进程，`nezha-hook.mjs` 的 `wx` 独占锁保证只有一个赢家
     // 写 events.jsonl / 输出 additionalContext，输家立即静默 exit 0（A3 去重）。
     if let Ok(p) = claude_settings_path() {
-        if crate::app_settings::load_settings_internal().claude_global_hooks {
-            match inject_claude_settings_at(&p, &script) {
-                Ok(_) => status.claude_installed = true,
-                Err(e) => {
-                    if status.error.is_empty() {
-                        status.error = format!("claude global settings: {}", e);
-                    } else {
-                        status.error = format!("{}; claude global settings: {}", status.error, e);
-                    }
+        match inject_claude_settings_at(&p, &script) {
+            Ok(_) => status.claude_installed = true,
+            Err(e) => {
+                if status.error.is_empty() {
+                    status.error = format!("claude global settings: {}", e);
+                } else {
+                    status.error = format!("{}; claude global settings: {}", status.error, e);
                 }
-            }
-        } else if let Err(e) = uninject_claude_settings_at(&p) {
-            if status.error.is_empty() {
-                status.error = format!("claude global uninject: {e}");
             }
         }
     }

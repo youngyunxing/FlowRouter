@@ -720,9 +720,6 @@ pub(crate) fn list_doc_backups_in(base: &Path, project_id: &str, limit: usize) -
 // ── 后台作业与触发 ────────────────────────────────────────────────────────────
 
 pub(crate) fn enqueue_doc_update_from_worklog(project_id: &str, task_id: &str) -> bool {
-    if !crate::app_settings::load_settings_internal().autonomy_doc_sync_enabled {
-        return false;
-    }
     super::jobs::enqueue_job(
         JOB_KIND_DOC_UPDATE,
         project_id,
@@ -761,11 +758,7 @@ fn package_script_names(project_root: &Path) -> Vec<String> {
 }
 
 async fn run_doc_update_job(job: super::jobs::AutonomyJob) -> Result<Value, String> {
-    let s = crate::app_settings::load_settings_internal();
     let manual_confirmed = job.payload.get("manualConfirmedPath").and_then(Value::as_str).map(normalize_rel);
-    if !s.autonomy_doc_sync_enabled && manual_confirmed.is_none() {
-        return Ok(json!({ "updated": 0, "skipped": "disabled_by_setting" }));
-    }
 
     let project_id = job.project_id.clone();
     let task_id = job.task_id.clone();

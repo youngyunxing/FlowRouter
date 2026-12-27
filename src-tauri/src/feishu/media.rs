@@ -6,7 +6,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use super::model::{clean_text, normalize_feishu_domain, FeishuConfig};
-use super::ws::{http_client, is_token_invalid_code, post_im_card};
+use super::ws::{http_client, is_token_invalid_code, post_im_message};
 
 const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024; // 飞书图片消息上传官方上限 10MB
 const MAX_FILE_BYTES: usize = 30 * 1024 * 1024; // 飞书文件上传上限 30MB
@@ -123,7 +123,7 @@ async fn post_media_msg(cfg: &FeishuConfig, receive_id_type: &str, receive_id: &
 
     for attempt in 0..2 {
         let token = super::get_cached_token(cfg, attempt == 1).await?;
-        match post_im_card(url.clone(), body.clone(), &token).await {
+        match post_im_message(url.clone(), body.clone(), &token).await {
             Ok(_) => return Ok(()),
             Err((code, msg)) => {
                 if is_token_invalid_code(code) && attempt == 0 {

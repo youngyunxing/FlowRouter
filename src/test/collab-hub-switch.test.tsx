@@ -18,7 +18,7 @@ function mkRun(overrides: Partial<CollabRunRecord>): CollabRunRecord {
     difficulty: 4,
     stage: "executing",
     statusNote: "",
-    limits: { maxSubtasks: 4, maxFixRounds: 10, maxDurationMinutes: 0, maxTotalTokens: 1_000_000, maxEstimatedCostUsd: 50 },
+    limits: { maxSubtasks: 4 },
     parallelWorkers: false,
     verifyCommand: null,
     allowVerify: false,
@@ -33,8 +33,7 @@ function mkRun(overrides: Partial<CollabRunRecord>): CollabRunRecord {
     updatedAt: 1000,
     stageStartedAt: 1000,
     executorStartedAt: 1000,
-    budgetWindowStartedAt: 1000,
-    budgetPauseReason: null,
+    pauseReason: null,
     pausedFromStage: null,
     error: null,
     usedTotalTokens: 0,
@@ -58,13 +57,13 @@ function mkTask(id: string): Task {
 
 const mlRun = mkRun({
   runId: "run_ml",
-  stage: "paused_budget",
+  stage: "paused",
   objective: "机器学习双模型部署到线上",
   updatedAt: 2_000,
   pausedFromStage: "fixing",
   executorTaskId: "t_ml",
   workerTaskIds: ["t_ml"],
-  budgetPauseReason: "恢复 Executor 修复轮未成功（窗口可能后台隐藏或终端未就绪），请打开窗口后点「继续」重试",
+  pauseReason: "恢复 Executor 修复轮未成功（窗口可能后台隐藏或终端未就绪），请打开窗口后点「继续」重试",
 });
 
 const videoRun = mkRun({
@@ -150,8 +149,8 @@ describe("协同总入口切换解析（真实双 run 场景）", () => {
       </I18nProvider>,
     );
 
-    // 初始默认显示 ML（paused_budget），虽然提示文字叫点继续，现在一定有可用的「立即继续」按钮
-    expect(screen.getByTestId("collab-status-banner").getAttribute("data-stage")).toBe("paused_budget");
+    // 初始默认显示 ML（paused），虽然提示文字叫点继续，现在一定有可用的「立即继续」按钮
+    expect(screen.getByTestId("collab-status-banner").getAttribute("data-stage")).toBe("paused");
     expect(screen.getByTestId("left-row-run_ml").getAttribute("data-active")).toBe("true");
     expect(screen.getByTestId("left-row-run_video").getAttribute("data-active")).toBe("false");
     const legacyResumeBtn = screen.getByTestId("collab-resume-btn");
@@ -197,10 +196,10 @@ describe("协同总入口切换解析（真实双 run 场景）", () => {
     expect(screen.queryByTestId("collab-run-switcher")).toBeNull();
 
     const cases: Array<[Partial<CollabRunRecord>, string]> = [
-      [{ stage: "paused_budget", budgetPauseReason: "用户手动暂停编排" }, "继续协同"],
-      [{ stage: "paused_budget", budgetPauseReason: "需要确认：模型源连续超时" }, "确认后继续尝试"],
-      [{ stage: "failed", budgetPauseReason: null, error: "失败" }, "立即恢复"],
-      [{ stage: "paused_budget", budgetPauseReason: "Token 预算已耗尽（旧记录）" }, "立即继续"],
+      [{ stage: "paused", pauseReason: "用户手动暂停编排" }, "继续协同"],
+      [{ stage: "paused", pauseReason: "需要确认：模型源连续超时" }, "确认后继续尝试"],
+      [{ stage: "failed", pauseReason: null, error: "失败" }, "立即恢复"],
+      [{ stage: "paused", pauseReason: "Token 预算已耗尽（旧记录）" }, "立即继续"],
     ];
     for (const [patch, label] of cases) {
       const r = mkRun({ runId: "rx", ...patch });
@@ -214,8 +213,8 @@ describe("协同总入口切换解析（真实双 run 场景）", () => {
     // 「子 Agent 等提问」暂停：不弹继续按钮，显示答完自动继续提示，绝不引导用户点按钮
     const qRun = mkRun({
       runId: "rq",
-      stage: "paused_budget",
-      budgetPauseReason: "需要确认：子 Agent 在等你回答提问（任务A）：点上方芯片去回答，答完自动继续。",
+      stage: "paused",
+      pauseReason: "需要确认：子 Agent 在等你回答提问（任务A）：点上方芯片去回答，答完自动继续。",
     });
     rerender(<CollabStatusBanner {...baseProps} run={qRun} onSteer={vi.fn()} />);
     expect(screen.getByTestId("collab-question-wait-hint").textContent).toContain("答完");

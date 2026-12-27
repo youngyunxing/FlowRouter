@@ -143,7 +143,6 @@ export function FeishuSetupCard({ bindExpiresAt, onDone }: SetupCardProps) {
           allowAllUsersInDm: false,
           allowedUserOpenIds: ids,
           allowedChatIds: [],
-          unifiedHubMode: true,
         },
       });
       setAppSecret("");

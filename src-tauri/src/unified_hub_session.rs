@@ -33,10 +33,6 @@ fn meta_lock() -> &'static parking_lot::Mutex<()> {
     META_LOCK.get_or_init(|| parking_lot::Mutex::new(()))
 }
 
-fn default_true() -> bool {
-    true
-}
-
 struct HubInflightGuard;
 impl Drop for HubInflightGuard {
     fn drop(&mut self) {
@@ -52,27 +48,15 @@ pub struct HubSessionMeta {
     #[serde(default)]
     pub cwd: String,
     #[serde(default)]
-    pub model_id: String,
-    #[serde(default)]
     pub turn_count: u64,
-    #[serde(default)]
-    pub last_reply_at: i64,
-    #[serde(default = "default_true")]
-    pub enabled: bool,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct HubSessionStatePublic {
-    pub enabled: bool,
-    pub session_id: String,
-    pub session_path: Option<String>,
-    pub cwd: String,
-    pub model_id: String,
     pub model_label: String,
     pub turn_count: u64,
     pub running_or_queued: usize,
-    pub last_reply_at: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -96,16 +80,11 @@ fn state_file_path() -> Result<PathBuf, String> {
 }
 
 fn read_meta_unlocked() -> HubSessionMeta {
-    let Ok(path) = state_file_path() else { return HubSessionMeta { enabled: true, ..HubSessionMeta::default() } };
+    let Ok(path) = state_file_path() else { return HubSessionMeta::default() };
     std::fs::read_to_string(path)
         .ok()
         .and_then(|s| serde_json::from_str::<HubSessionMeta>(&s).ok())
-        .unwrap_or(HubSessionMeta { enabled: true, ..HubSessionMeta::default() })
-}
-
-pub(crate) fn is_resident_hub_enabled() -> bool {
-    let _g = meta_lock().lock();
-    read_meta_unlocked().enabled
+        .unwrap_or_default()
 }
 
 fn save_meta_unlocked(meta: &HubSessionMeta) -> Result<(), String> {
@@ -204,11 +183,6 @@ fn load_or_init_meta(cwd_hint: Option<&str>, project_id: Option<&str>) -> Result
         meta.cwd = resolve_cwd_from_hint(cwd_hint, project_id)?;
         changed = true;
     }
-    if meta.model_id.trim().is_empty() {
-        let f = crate::model_provider::load_models_internal();
-        meta.model_id = resolve_hub_deepseek_profile(&f).map(|p| p.id).unwrap_or_else(|| "deepseek".to_string());
-        changed = true;
-    }
     if changed {
         save_meta_unlocked(&meta)?;
     }
@@ -225,30 +199,7 @@ pub(crate) fn resident_hub_model_base() -> Option<String> {
     resolve_hub_deepseek_profile(&f).map(|p| p.id)
 }
 
-fn find_session_jsonl_by_id(session_id: &str) -> Option<String> {
-    if session_id.trim().is_empty() {
-        return None;
-    }
-    let home = crate::platform::home_dir()?;
-    let projects_dir = home.join(".claude").join("projects");
-    let rd = std::fs::read_dir(projects_dir).ok()?;
-    let target_name = format!("{session_id}.jsonl");
-    for entry in rd.flatten() {
-        let dir = entry.path();
-        if !dir.is_dir() {
-            continue;
-        }
-        let cand = dir.join(&target_name);
-        if cand.is_file() {
-            return Some(cand.to_string_lossy().to_string());
-        }
-    }
-    None
-}
 
-fn now_ms() -> i64 {
-    chrono::Local::now().timestamp_millis()
-}
 
 /// 解析 claude `--output-format json` 输出（纯函数，单测覆盖 structured_output 优先与错误判定）。
 fn parse_claude_json_output(
@@ -424,7 +375,6 @@ pub(crate) async fn resident_route_turn(
         active_sid = outcome.session_id.clone();
     }
     meta.turn_count = meta.turn_count.saturating_add(1);
-    meta.last_reply_at = now_ms();
     if !active_sid.trim().is_empty() {
         meta.session_id = active_sid.clone();
     }
@@ -447,26 +397,11 @@ pub async fn unified_hub_session_get_state() -> Result<HubSessionStatePublic, St
         let f = crate::model_provider::load_models_internal();
         resolve_hub_deepseek_profile(&f).map(|p| p.label).unwrap_or_else(|| "DeepSeek".to_string())
     };
-    let sp = find_session_jsonl_by_id(&meta.session_id);
     Ok(HubSessionStatePublic {
-        enabled: meta.enabled,
-        session_id: meta.session_id,
-        session_path: sp,
-        cwd: meta.cwd,
-        model_id: meta.model_id,
         model_label,
         turn_count: meta.turn_count,
         running_or_queued: HUB_INFLIGHT.load(Ordering::SeqCst),
-        last_reply_at: meta.last_reply_at,
     })
-}
-
-#[tauri::command]
-pub async fn unified_hub_session_set_enabled(enabled: bool) -> Result<(), String> {
-    let _g = meta_lock().lock();
-    let mut meta = read_meta_unlocked();
-    meta.enabled = enabled;
-    save_meta_unlocked(&meta)
 }
 
 #[tauri::command]
@@ -542,9 +477,15 @@ mod tests {
     }
 
     #[test]
-    fn hub_meta_enabled_defaults_to_true_when_field_absent() {
-        let m: HubSessionMeta = serde_json::from_str(r#"{"sessionId":"s1","cwd":"/tmp"}"#).unwrap();
-        assert!(m.enabled);
+    fn legacy_hub_meta_json_ignores_removed_fields() {
+        // 旧版状态文件里的 enabled/modelId/lastReplyAt 等字段直接忽略，只保留 sessionId/cwd/turnCount
+        let m: HubSessionMeta = serde_json::from_str(
+            r#"{"sessionId":"s1","cwd":"/tmp","modelId":"old","lastReplyAt":123,"enabled":false,"turnCount":7}"#,
+        )
+        .unwrap();
+        assert_eq!(m.session_id, "s1");
+        assert_eq!(m.cwd, "/tmp");
+        assert_eq!(m.turn_count, 7);
     }
 
     #[test]

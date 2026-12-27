@@ -127,9 +127,7 @@ export function ProjectPage({
   onOpenCollabHub,
   collabSessionRunId = null,
   renderCollabSessionMain,
-  onCollabSteerSubmit,
   onCollabSteerToRun,
-  residentHubEnabled = false,
 }: {
   project: Project;
   visible?: boolean;
@@ -227,12 +225,8 @@ export function ProjectPage({
   /** 在主区域「会话」标签展示总入口会话的协同 runId（null 展示普通任务会话） */
   collabSessionRunId?: string | null;
   renderCollabSessionMain?: (run: import("../types").CollabRunRecord) => ReactNode;
-  /** 右侧统一输入框发送前尝试分拣到协同总控；返回 true 表示已接管（右侧时间线直接展示问答），false 走普通统一派发 */
-  onCollabSteerSubmit?: (text: string) => Promise<boolean>;
   /** 右侧时间线卡片「回复继续处理」锁定协同后：直接对指定协同 runId 追问并把回复写回右侧时间线 */
-  onCollabSteerToRun?: (runId: string, text: string, opts?: { replyToRecordId?: string }) => Promise<{ ok: boolean; error?: string }>;
-  /** 统一入口使用固定 DeepSeek 的驻留 Claude Code 主会话（连续记忆、后端 FIFO 排队，默认 false 兼容既有调用） */
-  residentHubEnabled?: boolean;
+  onCollabSteerToRun?: (runId: string, text: string, opts?: { replyToRecordId?: string | null }) => Promise<{ ok: boolean; error?: string; replyText?: string }>;
 }) {
   // 会话标签的配色键：按任务 / 本地会话记（见 mainTabs.ts）
   const sessionColorKey = selectedTaskId
@@ -756,9 +750,7 @@ export function ProjectPage({
                   onClosePanel={() => handleTogglePanel("unified")}
                   active={visible}
                   collabRuns={collabRuns}
-                  onCollabSteerSubmit={onCollabSteerSubmit}
                   onCollabSteerToRun={onCollabSteerToRun}
-                  residentHubEnabled={residentHubEnabled}
                 />
               </ErrorBoundary>
             </div>
