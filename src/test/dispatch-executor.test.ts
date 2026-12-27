@@ -248,8 +248,9 @@ describe("DispatchExecutor", () => {
     expect(s.executor.getSnapshot().queue).toHaveLength(2);
     const qRecs = s.records.filter((r) => r.result === "queued");
     expect(qRecs).toHaveLength(2);
-    expect(qRecs[0]).toMatchObject({ result: "queued", queuePosition: 1 });
-    expect(qRecs[1]).toMatchObject({ result: "queued", queuePosition: 2 });
+    expect(qRecs[0]).toMatchObject({ result: "queued", queuePosition: 1, channel: "desktop" });
+    expect(qRecs[1]).toMatchObject({ result: "queued", queuePosition: 2, channel: "desktop" });
+    expect(s.records.every((r) => r.channel === "desktop")).toBe(true);
 
     // input_required 绝不排空
     setStatus(s.state, "t1", "input_required");

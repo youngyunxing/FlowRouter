@@ -1,6 +1,7 @@
 //! Dispatcher 后端纯决策入口（绝不执行 PTY、绝不写 tasks.json）。
-//! 唯一路由大脑是固定 DeepSeek 的驻留总控主会话（`unified_hub_session::resident_route_turn`），
-//! 产出 `RouteDecision` 由前端 `useDispatcher` 复用手动任务编排函数执行；不再保留旧路由 LLM 与本地快路径。
+//! 路由大脑是固定 DeepSeek 的驻留总控主会话（`unified_hub_session::resident_route_turn`），
+//! 产出 `RouteDecision` 由前端 `useDispatcher` 复用手动任务编排函数执行。
+//! 例外：用户写死的显式硬指令（`/new`、唯一命中的 `#会话关键词`）走本地零模型快路径直接产出决策（仍过同一 `policy` 门控）。
 
 pub(crate) mod audit;
 pub(crate) mod explicit;
@@ -22,17 +23,19 @@ use crate::model_provider::load_models_internal;
 use crate::storage::{load_project_tasks, load_projects, Project, Task};
 use crate::TaskManager;
 
-use self::explicit::strip_control_directives;
+use self::explicit::{parse_hard_directives, strip_control_directives};
 use self::index::{
     card_from_task, coarse_candidate_task_ids, is_indexable_task, load_facts_for_task,
     recall_candidates, ScoredCard, SessionCard,
 };
 use self::policy::{
-    decide_clarify_manual, gate_llm, is_casual_greeting, trusted_paths_from_claude_json, GateParams,
+    decide_clarify_manual, gate_llm, gate_new, gate_target, is_casual_greeting,
+    trusted_paths_from_claude_json, GateParams,
 };
 use self::router::{
     build_resident_route_prompt, extract_route_value, parse_llm_route_json,
     parse_resident_route_extras, resident_route_schema, CollabRunBrief, ResidentRouteExtras,
+    PROMPT_MAX_CANDIDATES,
 };
 use self::types::{
     DispatchFollowupContext, DispatchRequest, RouteDecision, ACT_CLARIFY, ACT_NEW, ACT_STEER_COLLAB,
@@ -296,13 +299,14 @@ pub async fn dispatcher_decide(
         recent_sorted.sort_by(|a, b| b.last_active_at.cmp(&a.last_active_at));
         let mut seen: HashSet<String> = v.iter().map(|s| s.card.task_id.clone()).collect();
         for c in recent_sorted {
-            if v.len() >= 30 {
+            if v.len() >= PROMPT_MAX_CANDIDATES {
                 break;
             }
             if seen.insert(c.task_id.clone()) {
                 v.push(ScoredCard { card: c, score: 0.0, reason: "最近会话".to_string() });
             }
         }
+        v.truncate(PROMPT_MAX_CANDIDATES);
         v
     };
 
@@ -315,6 +319,44 @@ pub async fn dispatcher_decide(
         trusted_project_ids: &trusted_project_ids,
         default_project_id: default_project_id.clone(),
     };
+
+    // 本地显式硬指令快路径（零模型等待）：`/new` 或唯一命中 `#会话关键词` 时直接本地分流（同一 policy 安全门控）；
+    // 普通自然语言继续走驻留 DeepSeek 总控保留会话记忆判断。
+    if let Some((mut decision, rule_tag)) = try_local_hard_directive_decision(
+        &request_id,
+        &prompt_trim,
+        &projects_id_name,
+        &valid_profile_ids,
+        &light_cards,
+        &params,
+    ) {
+        if decision.action == ACT_NEW && decision.model_id.is_none() && decision.model_tier.is_none() {
+            let diff_for_telemetry =
+                apply_auto_tier_to_new_decision(&mut decision, &prompt_trim, false, &data.models_file.policy);
+            crate::telemetry::emit(
+                "model.routed",
+                None,
+                decision.project_id.as_deref(),
+                None,
+                "dispatcher",
+                serde_json::json!({
+                    "reason": "explicit_new_auto_tier",
+                    "modelId": decision.model_id,
+                    "modelTier": decision.model_tier,
+                    "difficulty": diff_for_telemetry,
+                }),
+            );
+        }
+        audit::emit_decision_telemetry(
+            &decision,
+            route_candidates.len(),
+            Some(rule_tag),
+            None,
+            started.elapsed().as_millis() as u64,
+            &source_channel,
+        );
+        return Ok(decision);
+    }
 
     let mut resident_extras = ResidentRouteExtras::default();
     let (mut decision, router_model_base, explicit_rule, from_resident): (
@@ -464,6 +506,78 @@ pub async fn dispatcher_decide(
     Ok(decision)
 }
 
+/// 纯函数：显式硬指令本地快路径。只在 `/new` 或 `#关键词` 唯一命中一个会话且带正文时触发；其余返回 `None` 交驻留总控。
+pub(crate) fn try_local_hard_directive_decision(
+    request_id: &str,
+    prompt_trim: &str,
+    projects_id_name: &[(String, String)],
+    valid_profile_ids: &[String],
+    light_cards: &[SessionCard],
+    params: &GateParams<'_>,
+) -> Option<(RouteDecision, &'static str)> {
+    let hard = parse_hard_directives(prompt_trim, &projects_id_name.iter().map(|(_, n)| n.clone()).collect::<Vec<_>>());
+    let clean = strip_control_directives(prompt_trim, &projects_id_name.iter().map(|(_, n)| n.clone()).collect::<Vec<_>>());
+    let explicit_pid = hard
+        .project_name
+        .as_deref()
+        .and_then(|name| projects_id_name.iter().find(|(_, n)| n == name).map(|(id, _)| id.clone()));
+
+    let (mut d, tag): (RouteDecision, &'static str) = if hard.force_new {
+        if clean.trim().is_empty() {
+            let mut c = decide_clarify_manual(request_id, "请输入新建会话要做的需求（例如：/new 写一个统计脚本）", "empty_prompt", params);
+            c.clean_prompt = None;
+            c.workflow = Some("single".to_string());
+            return Some((c, "explicit_new"));
+        }
+        let mut g = gate_new(request_id, explicit_pid.as_deref(), 1.0, "显式 /new 本地直接新建（零模型等待）", None, None, None, params);
+        g.clean_prompt = Some(clean.clone());
+        (g, "explicit_new")
+    } else if let Some(hint) = hard.session_hint.as_deref() {
+        if clean.trim().is_empty() {
+            return None;
+        }
+        let needle = hint.to_lowercase();
+        let mut matched: Vec<&SessionCard> = light_cards
+            .iter()
+            .filter(|c| c.title.to_lowercase().contains(&needle))
+            .collect();
+        matched.sort_by(|a, b| b.last_active_at.cmp(&a.last_active_at));
+        matched.dedup_by(|a, b| a.task_id == b.task_id);
+        if matched.len() != 1 {
+            return None;
+        }
+        let target = matched[0];
+        let fp = GateParams {
+            fork_requested: hard.force_fork,
+            context_project_id: params.context_project_id.clone(),
+            candidates: params.candidates,
+            all_cards: params.all_cards,
+            known_project_ids: params.known_project_ids,
+            trusted_project_ids: params.trusted_project_ids,
+            default_project_id: params.default_project_id.clone(),
+        };
+        let mut g = gate_target(request_id, Some(&target.task_id), 1.0, &format!("#{hint} 唯一命中目标会话，本地直接分流（零模型等待）"), &fp);
+        g.clean_prompt = Some(clean.clone());
+        (g, "explicit_session")
+    } else {
+        return None;
+    };
+
+    d.workflow = Some("single".to_string());
+    d.explicit_model = Some(false);
+    if let Some(tier) = hard.model_tier.as_deref() {
+        d.model_tier = Some(tier.to_string());
+        d.explicit_model = Some(true);
+    }
+    if let Some(mref) = hard.model_ref.as_deref() {
+        if valid_profile_ids.iter().any(|id| id == mref) {
+            d.model_id = Some(mref.to_string());
+            d.explicit_model = Some(true);
+        }
+    }
+    Some((d, tag))
+}
+
 #[allow(clippy::too_many_arguments)]
 /// 纯逻辑：为未显式指定模型的 `create_new` 决策按难度选档并回写模型字段。
 /// 非 `router_error` 时即使总控漏给 `difficulty`（走了本地启发式难度兜底），也把算出的 `choice.difficulty`
@@ -548,6 +662,8 @@ pub struct RecordExecutionInput {
     pub blocked_reason: Option<String>,
     #[serde(default)]
     pub elapsed_ms: Option<u64>,
+    #[serde(default)]
+    pub channel: Option<String>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -572,10 +688,18 @@ pub async fn dispatcher_record_execution(
     }
 
     tokio::task::spawn_blocking(move || {
+        let channel = input
+            .channel
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("desktop")
+            .to_string();
         let mut exec_map = serde_json::Map::new();
         exec_map.insert("requestId".into(), serde_json::json!(input.request_id));
         exec_map.insert("action".into(), serde_json::json!(input.action));
         exec_map.insert("result".into(), serde_json::json!(input.result));
+        exec_map.insert("channel".into(), serde_json::json!(channel));
         if let Some(ref t) = input.target_task_id {
             exec_map.insert("targetTaskId".into(), serde_json::json!(t));
         }
@@ -606,6 +730,7 @@ pub async fn dispatcher_record_execution(
             let mut nav_map = serde_json::Map::new();
             nav_map.insert("requestId".into(), serde_json::json!(input.request_id));
             nav_map.insert("action".into(), serde_json::json!(input.action));
+            nav_map.insert("channel".into(), serde_json::json!(channel));
             if let Some(ref t) = input.target_task_id {
                 nav_map.insert("targetTaskId".into(), serde_json::json!(t));
             }
@@ -705,6 +830,73 @@ mod tests {
         assert_eq!(input.request_id, "req-1");
         assert_eq!(input.queue_position, Some(2));
         assert_eq!(input.duration_ms, Some(12));
+        assert_eq!(input.channel, None, "未传 channel 时兼容反序列化，落遥测默认 desktop");
+    }
+
+    #[test]
+    fn local_hard_directive_fastpath_handles_new_and_unique_hash_only() {
+        fn card(task_id: &str, project_id: &str, title: &str, status: &str, last: i64) -> SessionCard {
+            SessionCard {
+                task_id: task_id.into(),
+                project_id: project_id.into(),
+                title: title.into(),
+                status: status.into(),
+                process_alive: status != "done",
+                last_active_at: last,
+                first_prompt: None,
+                recent_user_intents: vec![],
+                last_assistant_digest: None,
+                keywords: vec![],
+                touched_files: vec![],
+                turn_count: 0,
+                claude_session_id: None,
+                claude_session_path: None,
+            }
+        }
+        let all_cards = vec![
+            card("t-login", "p1", "登录修复面板", "idle", 300),
+            card("t-etf", "p2", "ETF 期权策略", "done", 200),
+            card("t-other", "p1", "面板样式微调", "idle", 100),
+        ];
+        let candidates: Vec<ScoredCard> = all_cards.iter().cloned().map(|c| ScoredCard { card: c, score: 1.0, reason: String::new() }).collect();
+        let known: HashSet<String> = ["p1", "p2"].into_iter().map(String::from).collect();
+        let trusted = known.clone();
+        let params = GateParams {
+            fork_requested: false,
+            context_project_id: Some("p1".into()),
+            candidates: &candidates,
+            all_cards: &all_cards,
+            known_project_ids: &known,
+            trusted_project_ids: &trusted,
+            default_project_id: Some("p1".into()),
+        };
+        let projs = vec![("p1".into(), "项目甲".into()), ("p2".into(), "量化".into())];
+        let models = vec!["m-deep".to_string()];
+
+        // 1) /new @量化 /fast → 直接 create_new 到 p2（不受 context p1 干扰），剥离控制指令
+        let (d1, tag1) = try_local_hard_directive_decision("r1", "/new /fast @量化 写一个监控脚本", &projs, &models, &all_cards, &params).unwrap();
+        assert_eq!(d1.action, "create_new");
+        assert_eq!(d1.project_id.as_deref(), Some("p2"));
+        assert_eq!(d1.clean_prompt.as_deref(), Some("写一个监控脚本"));
+        assert_eq!(d1.model_tier.as_deref(), Some("fast"));
+        assert_eq!(d1.workflow.as_deref(), Some("single"));
+        assert_eq!(tag1, "explicit_new");
+
+        // 2) 裸 /new 无正文 → 本地 clarify 不空建任务
+        let (d_empty, _) = try_local_hard_directive_decision("r2", "/new", &projs, &models, &all_cards, &params).unwrap();
+        assert_eq!(d_empty.action, "clarify");
+        assert_eq!(d_empty.block_reason.as_deref(), Some("empty_prompt"));
+
+        // 3) 唯一 #ETF 命中 done 会话 → resume_inactive；#面板 命中 2 个会话 → 返回 None 交总控
+        let (d3, tag3) = try_local_hard_directive_decision("r3", "#ETF 继续跑一遍日频", &projs, &models, &all_cards, &params).unwrap();
+        assert_eq!(d3.action, "resume_inactive");
+        assert_eq!(d3.task_id.as_deref(), Some("t-etf"));
+        assert_eq!(d3.clean_prompt.as_deref(), Some("继续跑一遍日频"));
+        assert!(d3.auto_execute);
+        assert_eq!(tag3, "explicit_session");
+
+        assert!(try_local_hard_directive_decision("r4", "#面板 改一下", &projs, &models, &all_cards, &params).is_none(), "多候选歧义交驻留总控");
+        assert!(try_local_hard_directive_decision("r5", "继续改一下登录问题", &projs, &models, &all_cards, &params).is_none(), "普通自然语言保留驻留总控判断");
     }
 
     #[test]

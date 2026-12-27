@@ -9,6 +9,9 @@ use crate::autonomy::store::truncate_chars;
 use super::index::{sanitize_snippet, ScoredCard};
 use super::types::{DispatchFollowupContext, VALID_ACTIONS};
 
+/// 驻留总控单轮 prompt 最多携带的候选会话数（防持久会话历史每轮堆叠 30 个候选导致上下文膨胀变慢）。
+pub(crate) const PROMPT_MAX_CANDIDATES: usize = 12;
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct LlmRouteOut {
     pub action: String,
@@ -199,12 +202,12 @@ pub(crate) fn build_resident_route_prompt(
             ));
         }
     }
-    prompt.push_str("\n【候选已有会话（taskId 只能从中选择，最多列最近 30 个）】\n");
+    prompt.push_str("\n【候选已有会话（taskId 只能从中选择，最多列前 12 个相关/最近候选）】\n");
     if candidates.is_empty() {
         prompt.push_str("（无已有会话候选）\n");
     }
-    let mut budget_left = 9000usize;
-    for (idx, sc) in candidates.iter().take(30).enumerate() {
+    let mut budget_left = 6000usize;
+    for (idx, sc) in candidates.iter().take(PROMPT_MAX_CANDIDATES).enumerate() {
         let c = &sc.card;
         let intents = c
             .recent_user_intents

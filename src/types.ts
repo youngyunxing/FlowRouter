@@ -363,6 +363,7 @@ export interface WeChatStatusView {
   detail: string;
   lastInboundAt?: number | null;
   lastError?: string | null;
+  needsActivation?: boolean;
 }
 
 /** `worktree_merge_to_workspace` 返回（对应后端 `worktree_sync::WorkspaceMergeReport`） */
@@ -397,6 +398,7 @@ export interface RecordExecutionInput {
   navigated?: boolean | null;
   blockedReason?: string | null;
   elapsedMs?: number | null;
+  channel?: string | null;
 }
 
 // ── 自主与记忆（Step 6–8，camelCase 与 src-tauri/src/autonomy/ 对齐） ──────────
