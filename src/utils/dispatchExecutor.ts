@@ -161,6 +161,68 @@ export interface DispatcherDeps {
 }
 
 const QUEUE_RESCUE_RETRY_MS = 5000;
+const DISPATCH_QUEUE_STORAGE_KEY = "nezha:dispatch-queue";
+
+function loadPersistedQueue(): QueuedDispatchItem[] {
+  try {
+    if (typeof localStorage === "undefined") return [];
+    const raw = localStorage.getItem(DISPATCH_QUEUE_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const out: QueuedDispatchItem[] = [];
+    for (const entry of parsed) {
+      if (!entry || typeof entry !== "object") continue;
+      const q = entry as Partial<QueuedDispatchItem>;
+      if (
+        typeof q.id !== "string" ||
+        typeof q.requestId !== "string" ||
+        typeof q.prompt !== "string" ||
+        typeof q.taskId !== "string" ||
+        typeof q.projectId !== "string" ||
+        typeof q.queuedAt !== "number"
+      ) {
+        continue;
+      }
+      out.push({
+        id: q.id,
+        requestId: q.requestId,
+        prompt: q.prompt,
+        taskId: q.taskId,
+        projectId: q.projectId,
+        queuedAt: q.queuedAt,
+        label: typeof q.label === "string" ? q.label : "目标会话",
+        ...(typeof q.channel === "string" ? { channel: q.channel } : {}),
+        ...(q.remote && typeof q.remote === "object"
+          ? {
+              remote: {
+                channel: String((q.remote as RemoteExecContext).channel ?? "desktop"),
+                chatKey: String((q.remote as RemoteExecContext).chatKey ?? ""),
+                userText: String((q.remote as RemoteExecContext).userText ?? q.prompt),
+                requestId: String((q.remote as RemoteExecContext).requestId ?? q.requestId),
+              },
+            }
+          : {}),
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function persistQueue(queue: QueuedDispatchItem[]) {
+  try {
+    if (typeof localStorage === "undefined") return;
+    if (queue.length === 0) {
+      localStorage.removeItem(DISPATCH_QUEUE_STORAGE_KEY);
+      return;
+    }
+    localStorage.setItem(DISPATCH_QUEUE_STORAGE_KEY, JSON.stringify(queue));
+  } catch {
+    /* 写盘失败不影响派发 */
+  }
+}
 
 const DEFAULT_TIMING: DispatchTiming = {
   now: () => Date.now(),
@@ -223,6 +285,15 @@ export class DispatchExecutor {
   constructor(deps: DispatcherDeps, timing: Partial<DispatchTiming> = {}) {
     this.deps = deps;
     this.timing = { ...DEFAULT_TIMING, ...timing };
+    // 重启恢复：从本地存储恢复上次未送达的排队消息（等启动任务就绪后由 onTasksChanged 继续派发）
+    const restoredQueue = loadPersistedQueue();
+    if (restoredQueue.length > 0) {
+      this.snap = {
+        ...this.snap,
+        queue: restoredQueue,
+        queueNote: `已恢复重启前未送达的排队消息（${restoredQueue.length} 条），正在继续发送…`,
+      };
+    }
   }
 
   subscribe = (fn: () => void): (() => void) => {
@@ -245,6 +316,7 @@ export class DispatchExecutor {
   private patch(partial: Partial<DispatchSnapshot>) {
     if (this.disposed) return;
     this.snap = { ...this.snap, ...partial };
+    if (partial.queue !== undefined) persistQueue(partial.queue);
     for (const fn of this.listeners) fn();
   }
 
@@ -1079,7 +1151,7 @@ export class DispatchExecutor {
   private enqueueItem(input: { requestId: string; prompt: string; taskId: string; projectId: string; channel?: string; remote?: RemoteExecContext }): number {
     this.itemSeq += 1;
     const item: QueuedDispatchItem = {
-      id: `q-${this.timing.now()}-${this.itemSeq}`,
+      id: `q-${this.timing.now()}-${this.itemSeq}-${Math.random().toString(36).slice(2, 6)}`,
       requestId: input.requestId,
       prompt: input.prompt,
       taskId: input.taskId,

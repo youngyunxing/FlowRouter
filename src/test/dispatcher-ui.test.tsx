@@ -134,6 +134,7 @@ function Harness({
 }
 
 beforeEach(() => {
+    localStorage.clear();
   invokeState.decideResult = makeDecision();
   invokeState.echoCleanPrompt = false;
   invokeState.records = [];

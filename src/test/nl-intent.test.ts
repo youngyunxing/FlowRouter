@@ -1,6 +1,10 @@
-import { describe, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 import type { ModelPolicy, RouteDecision, Task } from "../types";
 import { DispatchExecutor, type DispatcherDeps } from "../utils/dispatchExecutor";
+
+beforeEach(() => {
+  localStorage.clear();
+});
 
 const POLICY = {
   tiers: { fast: "deepseek-flash", standard: "deepseek-flash", deep: "kimi-k3" },

@@ -157,6 +157,7 @@ function UsHarness({ onOpenTarget, collabRuns }: { onOpenTarget: (t: UnifiedSess
 }
 
 beforeEach(() => {
+    localStorage.clear();
   invokeMock.mockReset();
   invokeMock.mockImplementation(async (cmd: string) => {
     if (cmd === "unified_session_list_records") return [mlRec, videoRec];

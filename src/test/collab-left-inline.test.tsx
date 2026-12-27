@@ -392,6 +392,7 @@ describe("协同入口在主区域「会话」里展示与交互，左侧列表�
 
 describe("右侧统一输入框：问到协同内容转给协同总控，普通新需求继续走统一派发", () => {
   beforeEach(() => {
+    localStorage.clear();
     invokeMock.mockReset();
     invokeMock.mockImplementation(async (cmd: string) => {
       if (cmd === "unified_session_list_records") return [];

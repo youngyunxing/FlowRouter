@@ -155,6 +155,7 @@ function mkRecord(overrides: Partial<UnifiedSessionRecord>): UnifiedSessionRecor
 
 describe("右侧统一会话「回复继续处理」交互：绑定连续追问 + 退出恢复智能路由", () => {
   beforeEach(() => {
+    localStorage.clear();
     invokeMock.mockReset();
     invokeMock.mockImplementation(async (cmd: string) => {
       if (cmd === "unified_session_list_records") {

@@ -1,7 +1,11 @@
-import { describe, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 import type { ModelPolicy, Project, RouteDecision, Task } from "../types";
 import { DRAIN_LATCH_TIMEOUT_MS, PASTE_END, PASTE_START } from "../utils/dispatchExec";
 import { DispatchExecutor, type DispatchCreateTaskInput, type DispatcherDeps, type ViewSnapshot } from "../utils/dispatchExecutor";
+
+beforeEach(() => {
+  localStorage.clear();
+});
 
 const flushMicrotasks = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 
@@ -554,6 +558,39 @@ describe("DispatchExecutor", () => {
     s.executor.dismissConfirm();
     expect(s.executor.getSnapshot().pendingPrompts).toHaveLength(0);
     expect(s.executor.getSnapshot().phase).toBe("idle");
+  });
+
+  test("21. 重启恢复：排队消息持久化并在重启后继续往前送（有 session 自动唤醒；任务不存在自动新建会话）", async () => {
+    const s = setup([makeTask("t1", { status: "running" })], () => makeDecision());
+    await s.executor.submitPrompt("重启前排队需求");
+    expect(s.executor.getSnapshot().queue).toHaveLength(1);
+    const raw = localStorage.getItem("nezha:dispatch-queue");
+    expect(raw).toBeTruthy();
+    expect(JSON.parse(raw!)[0]).toMatchObject({ prompt: "干净的新需求", taskId: "t1" });
+
+    // 模拟重启：新实例从本地存储恢复队列；目标任务已空闲休眠(done 有 session) → 自动唤醒续发
+    const s2 = setup([makeTask("t1", { status: "done" })], () => makeDecision());
+    const ex2 = new DispatchExecutor(s2.deps, s2.clock);
+    expect(ex2.getSnapshot().queue).toHaveLength(1);
+    expect(ex2.getSnapshot().queueNote).toContain("已恢复重启前未送达");
+    ex2.onTasksChanged(s2.state.tasks);
+    await settle();
+    expect(s2.resumeCalls).toHaveLength(1);
+    expect(s2.resumeCalls[0]).toMatchObject({ id: "t1", initialPrompt: "干净的新需求" });
+    expect(ex2.getSnapshot().queue).toHaveLength(0);
+    expect(localStorage.getItem("nezha:dispatch-queue")).toBeNull();
+
+    // 再模拟：重启后目标任务已不存在 → 保留队列并自动在原项目新建会话送达
+    const s3 = setup([makeTask("t1", { status: "running" })], () => makeDecision());
+    await s3.executor.submitPrompt("重启前排队需求");
+    const s4 = setup([], () => makeDecision());
+    const ex4 = new DispatchExecutor(s4.deps, s4.clock);
+    expect(ex4.getSnapshot().queue).toHaveLength(1);
+    ex4.onTasksChanged(s4.state.tasks);
+    await settle();
+    expect(s4.createCalls).toHaveLength(1);
+    expect(s4.createCalls[0]).toMatchObject({ projectId: "p1", prompt: "干净的新需求" });
+    expect(ex4.getSnapshot().queue).toHaveLength(0);
   });
 });
 

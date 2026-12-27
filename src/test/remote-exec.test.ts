@@ -1,6 +1,10 @@
-import { describe, expect, test, vi } from "vitest";
+import { beforeEach, describe, expect, test, vi } from "vitest";
 import type { RouteDecision, Task } from "../types";
 import { DispatchExecutor, type DispatcherDeps, type RemoteExecContext } from "../utils/dispatchExecutor";
+
+beforeEach(() => {
+  localStorage.clear();
+});
 
 function task(id: string, status: Task["status"]): Task {
   return { id, projectId: "p1", name: `任务${id}`, prompt: id, agent: "claude", permissionMode: "full_access", status, createdAt: 1, claudeSessionId: `sid-${id}` };

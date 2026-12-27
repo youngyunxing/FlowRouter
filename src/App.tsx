@@ -890,7 +890,10 @@ function App() {
 
     init()
       .catch(console.error)
-      .finally(() => setStartupResumeSettled(true));
+      .finally(() => {
+        setStartupTasksReady(true);
+        setStartupResumeSettled(true);
+      });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -2336,6 +2339,7 @@ function App() {
   const dispatcher = useDispatcher({
     tasks,
     projects,
+    startupReady: startupTasksReady,
     activeProjectId: activeProject?.id ?? null,
     userNavEpochRef,
     getCurrentView: getDispatchCurrentView,

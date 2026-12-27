@@ -20,6 +20,8 @@ import {
 export interface UseDispatcherArgs {
   tasks: Task[];
   projects: Project[];
+  /** 启动初始化（projects/tasks 加载）是否就绪；就绪后才继续派发重启恢复的排队消息，避免任务列表尚未加载时误判目标不存在 */
+  startupReady?: boolean;
   activeProjectId: string | null;
   userNavEpochRef: { current: number };
   getCurrentView: () => ViewSnapshot;
@@ -177,10 +179,12 @@ export function useDispatcher(args: UseDispatcherArgs): UseDispatcherResult {
     return () => executor.dispose();
   }, [executor]);
 
-  // 队列排空由任务状态事件驱动（tasks 引用随 task-status 更新而变化）。
+  // 队列排空由任务状态事件驱动（tasks 引用随 task-status 更新而变化）；启动就绪后才处理（含重启恢复的排队消息）。
+  const startupReady = args.startupReady !== false;
   useEffect(() => {
+    if (!startupReady) return;
     executor.onTasksChanged(args.tasks);
-  }, [args.tasks, executor]);
+  }, [args.tasks, executor, startupReady]);
 
   // 全局 ⌘K：window capture 阶段监听，优先于 xterm 内部按键处理；展开右侧「统一会话」面板并聚焦输入框，不弹模态窗。
   useEffect(() => {
