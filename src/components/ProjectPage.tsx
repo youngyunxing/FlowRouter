@@ -759,7 +759,6 @@ export function ProjectPage({
                   onCollabSteerSubmit={onCollabSteerSubmit}
                   onCollabSteerToRun={onCollabSteerToRun}
                   residentHubEnabled={residentHubEnabled}
-                  residentHubProjectId={project.id}
                 />
               </ErrorBoundary>
             </div>

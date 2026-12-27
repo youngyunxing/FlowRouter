@@ -8,7 +8,7 @@ use super::explicit::ExplicitParse;
 use super::index::{sanitize_snippet, ScoredCard, SessionCard};
 use super::router::LlmRouteOut;
 use super::types::{
-    RouteCandidate, RouteDecision, ACT_CLARIFY, ACT_CONTINUE, ACT_FORK, ACT_NEW, ACT_RESUME,
+    RouteCandidate, RouteDecision, ACT_CLARIFY, ACT_COMMIT, ACT_CONTINUE, ACT_FORK, ACT_NEW, ACT_RESUME,
 };
 
 pub(crate) const AUTO_CONFIDENCE: f64 = 0.85;
@@ -406,6 +406,25 @@ pub(crate) fn gate_llm(
             out.risk,
             p,
         ),
+        ACT_COMMIT => {
+            // 提交/合并：不落到具体任务会话，由前端执行既有 worktree_commit_and_merge；项目须已知，缺失时回退当前聚焦/默认项目
+            let known_pid = out
+                .project_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|pid| !pid.is_empty() && p.known_project_ids.contains(*pid))
+                .map(str::to_string);
+            let pid = known_pid.or_else(|| p.context_project_id.clone()).or_else(|| p.default_project_id.clone());
+            let mut d = base_decision(request_id, ACT_COMMIT, out.confidence, &out.reason, Vec::new(), p);
+            d.project_id = pid.clone();
+            if pid.is_some() {
+                d.auto_execute = true;
+                d.block_reason = None;
+            } else {
+                d.block_reason = Some("project_unresolved".to_string());
+            }
+            d
+        }
         _ => decide_clarify_manual(request_id, &out.reason, "low_confidence", p),
     };
     // 透传 LLM 给出的任务名/难度/风险（gate_target 只给 base_decision 未填这些字段），
@@ -721,5 +740,52 @@ mod tests {
         assert_eq!(set.len(), 1);
         assert!(set.contains("/a/b"));
         assert!(trusted_paths_from_claude_json("bad").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod resident_commit_tests {
+    use super::*;
+    use crate::dispatcher::types::ACT_COMMIT;
+
+    #[test]
+    fn commit_merge_action_selects_known_or_context_project_and_autoxecutes() {
+        let known: HashSet<String> = ["p1".to_string(), "p2".to_string()].into_iter().collect();
+        let trusted = known.clone();
+        let explicit = ExplicitParse::default();
+        let ctx: Option<String> = Some("p2".to_string());
+        let p = GateParams {
+            explicit: &explicit,
+            explicit_project_id: None,
+            context_project_id: ctx.clone(),
+            model_tier: None,
+            model_id: None,
+            candidates: &[],
+            all_cards: &[],
+            known_project_ids: &known,
+            trusted_project_ids: &trusted,
+            default_project_id: Some("p1".to_string()),
+        };
+        let out = |pid: Option<&str>| LlmRouteOut {
+            action: ACT_COMMIT.into(),
+            task_id: None,
+            project_id: pid.map(str::to_string),
+            confidence: 0.9,
+            reason: "用户要求提交合并".into(),
+            task_name: Some("x".into()),
+            difficulty: Some(1),
+            risk: None,
+        };
+        let d = gate_llm("r-commit-known", Ok(out(Some("p1"))), &p);
+        assert_eq!(d.action, ACT_COMMIT);
+        assert_eq!(d.project_id.as_deref(), Some("p1"));
+        assert!(d.auto_execute);
+
+        // 模型没给项目/给了未知项目：回退当前聚焦项目
+        let d2 = gate_llm("r-commit-ctx", Ok(out(Some("unknown"))), &p);
+        assert_eq!(d2.action, ACT_COMMIT);
+        assert_eq!(d2.project_id.as_deref(), Some("p2"));
+        assert!(d2.auto_execute);
+        assert_eq!(d2.task_id, None);
     }
 }

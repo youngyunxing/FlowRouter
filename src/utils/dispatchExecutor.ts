@@ -128,6 +128,8 @@ export interface DispatcherDeps {
   notify: (message: string, tone: "success" | "warning" | "error" | "info") => void;
   /** 默认开启的自动多模型协同入口：返回 true 或协同 runId（非空字符串）表示已由协同接管该需求，不再走单会话派发 */
   autoCollab?: (args: { decision: RouteDecision; prompt: string; modelId?: string }) => Promise<boolean | string>;
+  /** 驻留总控判断为 commit_merge 时执行既有自动提交合并（返回真实结果文案，桌面 toast / 远程回推共用） */
+  commitAndMerge?: (text: string, opts?: { projectId?: string | null }) => Promise<{ ok: boolean; message: string }>;
   /** 远程统一入口（微信/飞书）执行结果回报（由后端 remote_hub 回执与跟踪回复） */
   reportRemoteResult?: (report: RemoteExecReport) => void;
   /** 统一会话记录活动（排队 / 已发送 / 等待回复 / 自动协同），旁路写后端持久化时间线 */
@@ -516,11 +518,54 @@ export class DispatchExecutor {
       this.patchChannel(ctx, { phase: "confirm", lastMessage: "请输入具体的需求内容（不能只写指令前缀）。", lastTone: "warning" });
       return;
     }
-    // 自然语言模型指定优先（无需命令）：解析「用 Kimi / DeepSeek / 高级 / 快速模型」等大白话
+    // 驻留总控判断为用户要求提交/合并：执行既有 worktree_commit_and_merge，不派给任务会话
+    if (d.action === "commit_merge") {
+      const startedAt = this.timing.now();
+      let ok = false;
+      let message = "当前环境未开启自动提交。";
+      try {
+        if (this.deps.commitAndMerge) {
+          const res = await this.deps.commitAndMerge(clean, { projectId: d.projectId ?? null });
+          ok = res.ok;
+          message = res.message;
+        }
+      } catch (err) {
+        message = `自动提交失败：${String(err)}`;
+      }
+      this.reportRemote(ctx.remote, {
+        status: "immediate",
+        kind: "commit_merge",
+        projectId: d.projectId ?? undefined,
+        message,
+      });
+      await this.safeRecord({
+        requestId: d.requestId,
+        action: "commit_merge",
+        result: ok ? "committed" : "failed",
+        targetProjectId: d.projectId ?? undefined,
+        durationMs: this.timing.now() - startedAt,
+        ...(ok ? {} : { error: message }),
+      });
+      if (ctx.channel === "desktop" && ctx.quiet) {
+        // 静默追问模式下只回写状态，不打扰
+      }
+      this.notifyChannel(ctx, message, ok ? "success" : "warning");
+      this.patchChannel(ctx, { phase: "done", decision: null, lastMessage: message, lastTone: ok ? "success" : "warning" });
+      return;
+    }
+
+    // 模型指定：用户原话显式指定（用 Kimi/DeepSeek/高级/快速 等）最优先；否则采用驻留总控/策略给出的 modelTier/modelId
     const policy = this.deps.getModelPolicy();
     const nlModel = parseModelIntent(rawPrompt, policy);
-    const modelIdOverride =
-      nlModel.modelId ?? (nlModel.tier ? resolveModelIdForDispatch({ modelTier: nlModel.tier }, policy) : undefined);
+    const nlModelId = nlModel.modelId ?? (nlModel.tier ? resolveModelIdForDispatch({ modelTier: nlModel.tier }, policy) : undefined);
+    // 非 create_new 动作上出现 modelId/modelTier 只可能来自用户显式指定或驻留总控判断（create_new 的字段可能是策略自动选档，已由 resolveModelIdForDispatch 处理，不算覆盖）
+    const decisionExplicitModelId =
+      d.action !== "create_new"
+        ? d.modelId ?? (d.modelTier ? resolveModelIdForDispatch({ modelTier: d.modelTier }, policy) : undefined)
+        : undefined;
+    const modelIdOverride = nlModelId ?? decisionExplicitModelId;
+    // 只把用户明确指定的模型/命令视为「指定模型不走自动协同」，避免把策略自动选档当成用户指定
+    const hasCommandModel = hasExplicitModelCommand(rawPrompt) || nlModel.explicitModel;
 
     // 多模型协同默认开启：自然语言指定模型/直接改优先走单执行；明确要求协同或复杂新建需求自动进协同（预算内免确认）
     if (this.deps.autoCollab) {
@@ -529,7 +574,7 @@ export class DispatchExecutor {
         difficulty: d.difficulty,
         risk: d.risk,
         action: d.action,
-        hasCommandModel: hasExplicitModelCommand(rawPrompt),
+        hasCommandModel,
         policy,
       });
       if (wf.mode === "collab" && (!ctx.userConfirmed || wf.forcedByUser)) {

@@ -2312,15 +2312,21 @@ function App() {
     });
   }
 
-  async function handleNaturalLanguageCommit(text: string): Promise<boolean> {
+  async function handleNaturalLanguageCommit(
+    text: string,
+    opts?: { projectId?: string | null },
+  ): Promise<{ ok: boolean; message: string }> {
+    const override = opts?.projectId
+      ? projectsRefForDispatch.current.find((p) => p.id === opts.projectId)
+      : undefined;
     const mentioned = matchProjectMention(text, projectsRefForDispatch.current);
     const project =
+      override ??
       mentioned ??
       projectsRefForDispatch.current.find((p) => p.id === activeProject?.id) ??
       (projectsRefForDispatch.current.length === 1 ? projectsRefForDispatch.current[0] : undefined);
     if (!project) {
-      showToast("请先切到目标项目（或在句子里 @项目名）再说「提交」，避免提交错仓库。", "warning");
-      return true;
+      return { ok: false, message: "请先切到目标项目（或在句子里 @项目名）再说「提交」，避免提交错仓库。" };
     }
     try {
       const res = await invoke<CommitMergeReport>("worktree_commit_and_merge", {
@@ -2328,12 +2334,13 @@ function App() {
         taskIds: null,
         message: null,
       });
-      showToast(res.summary, res.committed ? "success" : "warning");
-      for (const tid of res.removedTaskIds) markTaskWorktreeDiscarded(tid);
+      if (res.committed) {
+        for (const tid of res.removedTaskIds) markTaskWorktreeDiscarded(tid);
+      }
+      return { ok: true, message: res.summary };
     } catch (e) {
-      showToast(`自动提交未成功：${String(e)}`, "error");
+      return { ok: false, message: `自动提交未成功：${String(e)}` };
     }
-    return true;
   }
 
   const dispatcher = useDispatcher({
@@ -2351,6 +2358,7 @@ function App() {
     notify: notifyDispatch,
     autoCollab: handleAutoCollabRequest,
     commitAndMerge: handleNaturalLanguageCommit,
+    residentHubEnabled: true,
   });
 
   // 协同总入口会话：点左侧协同主项在主区域「会话」视图打开（展示与交互都在会话窗口里），点普通任务/× 切回原会话

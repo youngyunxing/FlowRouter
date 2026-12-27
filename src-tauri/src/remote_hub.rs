@@ -909,7 +909,7 @@ pub(crate) async fn handle_incoming(
     if image_paths.is_empty() {
         if text_trim == "/help" || text_trim == "帮助" {
             let help = if crate::unified_hub_session::is_resident_hub_enabled() {
-                "你好！我是飞流统一入口驻留主助手（固定 DeepSeek，同一个 Claude Code 会话连续记忆）。\n\n直接说需求、追问、让它合并主分支/清理 worktree/部署都行，我会直接用工具做完再回复你，在哪问在哪答。\n小技巧：\n• 连续追问：直接接着说即可，我记得上文\n• 连发多条：自动按顺序排队处理，不会打断正在干活的上下文\n• 查状态：发「状态」或 /status\n• 显式指挥旧协同：发「给协同说 要调整的事」"
+                "你好！我是飞流统一入口的驻留总控主会话（固定 DeepSeek，同一个会话连续记忆）。\n\n你直接说需求即可：我负责判断该交给已有会话继续、唤醒休眠会话、新建任务会话还是启动协同，实际工作在对应任务会话里执行，完成后回复自动发回这里（在哪问在哪答）。\n小技巧：\n• 连续追问：直接接着说，我记得上文并帮你接续对应会话\n• 显式指令：/new 新建、@项目名 指定项目、#会话关键词 指定会话、说「用 Kimi / 用 DeepSeek」指定模型、单独说「提交」合并收尾\n• 查状态：发「状态」或 /status\n• 显式指挥协同：发「给协同说 要调整的事」"
             } else {
                 "你好！我是飞流统一入口远程助手（微信和飞书共用同一个统一入口）。\n\n直接说需求即可，我会自动转给对应会话、唤醒旧会话或新建会话，回复好了自动发回这里。\n小技巧：\n• 权限规则：默认完全授权模式所有操作无需确认直接执行，删文件（rm）自动移入废纸篓（可从废纸篓找回），不弹窗不打扰\n• 指定模型：直接说「用 Kimi」「用 DeepSeek」\n• 不用协同/协同：说「直接改」或「找人审查」\n• 自动提交代码：单独发「提交」\n• 查状态：发「状态」或 /status\n• 指挥协同：发「给协同说 要调整的事」（协同运行中也能说，总控去调子 Agent）"
             };
@@ -922,7 +922,7 @@ pub(crate) async fn handle_incoming(
             let mut body = format!("统一入口状态：正常在线。\n• 等待发送的目标会话回复：{} 个\n• 正在等你批权限/回答的会话：{} 个\n• 最近 30 分钟活跃的远程会话：{} 个", st.pending_replies.len(), input_count, st.peers.iter().filter(|p| now.saturating_sub(p.updated_at) < PERM_PEER_RECENT_MS).count());
             if crate::unified_hub_session::is_resident_hub_enabled() {
                 if let Ok(hs) = crate::unified_hub_session::unified_hub_session_get_state().await {
-                    body.push_str(&format!("\n• 驻留主会话（{}）：累计 {} 轮，当前处理中/排队 {} 条", hs.model_label, hs.turn_count, hs.running_or_queued));
+                    body.push_str(&format!("\n• 驻留总控主会话（{}）：累计路由决策 {} 轮，当前判断中/排队 {} 条", hs.model_label, hs.turn_count, hs.running_or_queued));
                 }
             }
             let _ = send_remote_text(channel, chat_key, &body).await;
@@ -954,16 +954,6 @@ pub(crate) async fn handle_incoming(
             let _ = send_remote_text(channel, chat_key, "已转给协同总入口分析处理，调整结果马上回你（默认温和纠偏，急话才打断当前手活）。").await;
             return;
         }
-    }
-
-    // 3.5) 统一入口驻留主会话模式（2026-12-27 用户拍板：统一入口就是一个固定 DeepSeek 的 Claude Code 驻留会话）：
-    //      普通消息直接进驻留会话（跳过 dispatcher_decide 路由 LLM 与协同自动分拣，避免慢路由/双头执行），
-    //      后台异步排队执行不阻塞微信/飞书 webhook；受理回执与最终回复由主会话模块自动推回原聊天，桌面时间线同步落卡。
-    if crate::unified_hub_session::is_resident_hub_enabled() {
-        let base = if text_trim.is_empty() { "请查看并分析我发给你的图片".to_string() } else { user_text.trim().to_string() };
-        let prompt = format!("{}{}", base, build_image_note(channel, &image_paths));
-        crate::unified_hub_session::spawn_remote_turn(app.clone(), channel, chat_key, prompt);
-        return;
     }
 
     // 3) 低置信澄清后的回复合并（连同之前暂存的图片一起合并，绝不丢图）

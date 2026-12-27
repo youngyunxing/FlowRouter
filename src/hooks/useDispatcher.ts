@@ -33,8 +33,10 @@ export interface UseDispatcherArgs {
   notify: (message: string, tone: "success" | "warning" | "error" | "info") => void;
   /** 多模型协同默认开启：自然语言/复杂需求自动进入协同（返回 true 或协同 runId 表示已接管） */
   autoCollab?: (args: { decision: RouteDecision; prompt: string; modelId?: string }) => Promise<boolean | string>;
-  /** 用户自然语言说「提交」时自动 commit 并合并收尾（拦截后不发给 Claude） */
-  commitAndMerge?: (text: string) => Promise<boolean>;
+  /** 用户自然语言说「提交」时自动 commit 并合并收尾（旧路由模式在 submit 前拦截；驻留总控模式由主会话判断为 commit_merge 后执行） */
+  commitAndMerge?: (text: string, opts?: { projectId?: string | null }) => Promise<{ ok: boolean; message: string }>;
+  /** 统一入口是否由驻留总控主会话判断全部意图（含「提交」）：为 true 时 submit 不再本地拦截提交指令，统一交给 dispatcher_decide */
+  residentHubEnabled?: boolean;
 }
 
 export interface UseDispatcherResult {
@@ -110,6 +112,10 @@ export function useDispatcher(args: UseDispatcherArgs): UseDispatcherResult {
         } catch {
           return false;
         }
+      },
+      commitAndMerge: async (text, opts) => {
+        if (!argsRef.current.commitAndMerge) return { ok: false, message: "当前环境未开启自动提交。" };
+        return argsRef.current.commitAndMerge(text, opts);
       },
     }),
     [],
@@ -203,12 +209,13 @@ export function useDispatcher(args: UseDispatcherArgs): UseDispatcherResult {
       const content = (text ?? draft).trim();
       if (!content || executor.getSnapshot().phase === "routing") return;
 
-      // 用户说「提交」→ 自动 commit + 合并 worktree 收尾，绝不把这句指令发给 Claude 去改代码
-      if (parseCommitIntent(content)) {
+      // 旧路由模式：用户说「提交」→ 本地自动 commit + 合并收尾；驻留总控模式：全部交给主会话判断（action=commit_merge）
+      if (!argsRef.current.residentHubEnabled && parseCommitIntent(content)) {
         if (!argsRef.current.commitAndMerge) return;
         try {
-          await argsRef.current.commitAndMerge(content);
-          setDraft("");
+          const res = await argsRef.current.commitAndMerge(content);
+          argsRef.current.notify(res.message, res.ok ? "success" : "warning");
+          if (res.ok) setDraft("");
         } catch (err) {
           argsRef.current.notify(`自动提交失败：${String(err)}`, "error");
         }
@@ -265,12 +272,13 @@ export function useDispatcher(args: UseDispatcherArgs): UseDispatcherResult {
     async (taskId: string, text: string, opts?: { replyToRecordId?: string }) => {
       const content = text.trim();
       if (!content) return { ok: false, error: "请先输入要追问的内容。" };
-      // 与普通统一入口一致：「提交」走自动 commit 收尾，不当普通消息发给 Claude
+      // 定向追问某条任务时保持旧的「提交」快捷语义：走自动 commit 收尾，不当普通消息发给任务会话
       if (parseCommitIntent(content)) {
         if (!argsRef.current.commitAndMerge) return { ok: false, error: "当前环境未开启自动提交。" };
         try {
-          await argsRef.current.commitAndMerge(content);
-          return { ok: true };
+          const res = await argsRef.current.commitAndMerge(content);
+          argsRef.current.notify(res.message, res.ok ? "success" : "warning");
+          return res.ok ? { ok: true } : { ok: false, error: res.message };
         } catch (err) {
           return { ok: false, error: `自动提交失败：${String(err)}` };
         }

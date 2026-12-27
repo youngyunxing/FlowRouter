@@ -148,17 +148,167 @@ fn extract_tagged_json(text: &str) -> Option<Value> {
 /// - action 必须白名单；taskId 必须在候选内（编造的一律置 None）；projectId 以候选归属项目为准或须在已知项目列表；
 /// - 只提取白名单字段（schema 中根本没有模型字段，即使 LLM 多输出 modelId 也会被忽略）；
 /// - 支持 structured_output、result 文本 JSON 与 `<ROUTE>` 标签三种形态。
+/// 从结构化输出 / result JSON / `<ROUTE>` 标签提取路由 JSON 对象（旧路由与驻留路由共用）。
+pub(crate) fn extract_route_value(structured: Option<&Value>, text: &str) -> Option<Value> {
+    structured
+        .cloned()
+        .filter(Value::is_object)
+        .or_else(|| serde_json::from_str::<Value>(text.trim()).ok().filter(Value::is_object))
+        .or_else(|| extract_tagged_json(text))
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ResidentRouteExtras {
+    pub clean_prompt: Option<String>,
+    pub model_tier: Option<String>,
+    pub model_id: Option<String>,
+}
+
+/// 驻留总控额外字段（`cleanPrompt` / `modelTier` / `modelId`）清洗：只收白名单值，越界/非法一律丢弃。
+pub(crate) fn parse_resident_route_extras(val: &Value) -> ResidentRouteExtras {
+    let clean_prompt = val
+        .get("cleanPrompt")
+        .and_then(Value::as_str)
+        .map(|s| {
+            s.chars()
+                .filter(|c| *c == '\n' || *c == '\t' || !c.is_control())
+                .collect::<String>()
+                .trim()
+                .to_string()
+        })
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_chars(&s, 32_000).0);
+    let model_tier = val
+        .get("modelTier")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|t| matches!(*t, "fast" | "standard" | "deep"))
+        .map(str::to_string);
+    let model_id = val
+        .get("modelId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|t| {
+            !t.is_empty()
+                && t.chars().count() <= 120
+                && !t.starts_with('-')
+                && !t.chars().any(|c| c.is_whitespace() || c.is_control())
+        })
+        .map(str::to_string);
+    ResidentRouteExtras { clean_prompt, model_tier, model_id }
+}
+
+/// 驻留总控路由 JSON Schema（比旧 router schema 多 cleanPrompt 与显式模型字段，并允许 commit_merge 动作）。
+pub(crate) fn resident_route_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "action": { "type": "string", "enum": VALID_ACTIONS },
+            "taskId": { "type": "string" },
+            "projectId": { "type": "string" },
+            "confidence": { "type": "number", "minimum": 0, "maximum": 1 },
+            "reason": { "type": "string" },
+            "taskName": { "type": "string" },
+            "difficulty": { "type": "integer", "minimum": 1, "maximum": 5 },
+            "risk": { "type": "string", "enum": ["low", "medium", "high"] },
+            "cleanPrompt": { "type": "string" },
+            "modelTier": { "type": "string", "enum": ["fast", "standard", "deep"] },
+            "modelId": { "type": "string" }
+        },
+        "required": ["action", "confidence", "reason", "difficulty", "taskName", "cleanPrompt"]
+    })
+}
+
+/// 构造驻留总控路由 prompt：把项目列表、可用模型、候选会话事实、上一条上下文与用户原话交给驻留会话，
+/// 由它结合自身连续记忆输出结构化路由决策（不调用任何工具、不直接执行任务）。
+pub(crate) fn build_resident_route_prompt(
+    user_input: &str,
+    candidates: &[ScoredCard],
+    projects: &[(String, String)],
+    context_project_id: Option<&str>,
+    followup: Option<&DispatchFollowupContext>,
+    valid_model_ids: &[String],
+) -> String {
+    let (input_short, _) = truncate_chars(user_input, 4000);
+    let mut prompt = String::from(
+        "你是飞流统一入口的「驻留总控主会话」（只做路由调度判断，不执行任务、不调用工具）。\n         请结合你会话里保存的历史记忆与下面的项目/候选会话事实，判断用户本轮需求该交给谁处理，输出符合 schema 的 JSON：\n         - continue_active：交给一个已存在且相关的任务会话继续（taskId 必须来自候选列表）；\n         - resume_inactive：唤醒一个休眠/已完成但相关的任务会话继续（taskId 必须来自候选列表）；\n         - fork：仅当用户明确要求分叉/另起分支时（taskId 必须来自候选列表）；\n         - create_new：没有合适的已有会话时，在 projectId 指定的项目里新建任务会话；\n         - clarify：确实存在无法判断的目标冲突且需要用户确认时；\n         - commit_merge：用户要求「提交」「合并」等把当前改动 commit/合并时，projectId 选对应项目（无需 taskId）。\n         字段规则：\n         - taskId/projectId 只能来自下方列表，禁止编造；任务归属项目以候选事实为准；\n         - confidence 为 0~1 小数；reason 用一句简短中文解释理由；\n         - difficulty 必填 1~5 整数（1 极简命令/问答，2 小改，3 常规功能或排查，4 复杂跨模块/方案设计，5 架构级重构；任何动作都要给）；\n         - risk 填 low/medium/high；\n         - taskName：create_new/fork 时给 8~20 字短标题，其余动作统一填空字符串 \"\"；\n         - cleanPrompt：真正发给任务会话的干净需求原文——去掉控制指令（/new、/fork、/fast、/deep、/standard、@model:...、@项目名、#会话关键词），保留正文原意与换行；\n         - modelTier：仅当用户明确指定模型时填 fast/standard/deep（说 DeepSeek/快速模型//fast → fast；说 Kimi/高级模型//deep → deep；/standard 或 @model:档位 → 对应档位），未指定时不要填；\n         - modelId：仅当用户用 @model:<具体模型id> 且该 id 在下方的可用模型 id 列表里时填该 id，否则不要填。\n         判断要求：必须先利用你会话历史记忆理解「刚才那个/继续/上一条/那个项目/它」等指代并优先接续相关会话，不要盲目新建；\n         只有确实没有相关已有会话时才 create_new；用户明确换项目/换新话题时不要硬塞旧会话；用户明确 /new 或 /fork 时必须遵守；用户明确 @项目名 或 #会话关键词时必须按该指定选择对应 projectId/taskId。\n\n",
+    );
+    prompt.push_str("【项目列表（projectId → 名称）】\n");
+    for (id, name) in projects.iter().take(30) {
+        prompt.push_str(&format!("- {}：{}\n", id, sanitize_snippet(name, 40)));
+    }
+    if let Some(cpid) = context_project_id {
+        if let Some((id, name)) = projects.iter().find(|(id, _)| id == cpid) {
+            prompt.push_str(&format!(
+                "（用户当前正在桌面项目「{}」（projectId={}）中输入；需求没指明其他项目时可优先选它，明确属于其他项目时必须选其他项目）\n",
+                sanitize_snippet(name, 40),
+                id
+            ));
+        }
+    }
+    if !valid_model_ids.is_empty() {
+        prompt.push_str("\n【可用模型 id（仅用于 @model:<id> 的 modelId 校验，不要臆造）】\n");
+        let joined: Vec<String> = valid_model_ids.iter().take(30).map(|s| sanitize_snippet(s, 80)).collect();
+        prompt.push_str(&joined.join("、"));
+        prompt.push('\n');
+    }
+    prompt.push_str("\n【候选已有会话（taskId 只能从中选择，最多列最近 30 个）】\n");
+    if candidates.is_empty() {
+        prompt.push_str("（无已有会话候选）\n");
+    }
+    let mut budget_left = 9000usize;
+    for (idx, sc) in candidates.iter().take(30).enumerate() {
+        let c = &sc.card;
+        let intents = c
+            .recent_user_intents
+            .iter()
+            .take(2)
+            .map(|s| sanitize_snippet(s, 40))
+            .collect::<Vec<_>>()
+            .join(" / ");
+        let digest = c
+            .last_assistant_digest
+            .as_deref()
+            .map(|d| sanitize_snippet(d, 60))
+            .unwrap_or_default();
+        let line = format!(
+            "{}. taskId={} | projectId={} | 标题={} | 状态={} processAlive={} | 最近意图={} | 上次回复摘要={}\n",
+            idx + 1,
+            c.task_id,
+            c.project_id,
+            sanitize_snippet(&c.title, 36),
+            c.status,
+            c.process_alive,
+            intents,
+            digest
+        );
+        if budget_left < line.len() {
+            break;
+        }
+        budget_left -= line.len();
+        prompt.push_str(&line);
+    }
+    if let Some(f) = followup.filter(|f| !f.last_prompt.trim().is_empty()) {
+        let mins = (f.elapsed_ms.max(0) / 60_000).max(1);
+        let lp = sanitize_snippet(&f.last_prompt, 160);
+        prompt.push_str(&format!("\n【本聊天上一条上下文（用于判断是否承接上一条）】\n- 用户上一条输入：「{lp}」（约 {mins} 分钟前）\n"));
+        if let Some(ltid) = f.last_task_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let lt = sanitize_snippet(&f.last_task_title, 40);
+            prompt.push_str(&format!("- 上一条目标会话：「{lt}」，taskId={ltid}\n"));
+        }
+    }
+    prompt.push_str(&format!("\n【用户本轮原话】\n{input_short}\n"));
+    prompt
+}
+
 pub(crate) fn parse_llm_route_json(
     structured: Option<&Value>,
     text: &str,
     candidates: &[ScoredCard],
     known_project_ids: &HashSet<String>,
 ) -> Result<LlmRouteOut, String> {
-    let val = structured
-        .cloned()
-        .filter(Value::is_object)
-        .or_else(|| serde_json::from_str::<Value>(text.trim()).ok().filter(Value::is_object))
-        .or_else(|| extract_tagged_json(text))
+    let val = extract_route_value(structured, text)
         .ok_or_else(|| "router output is not valid JSON object".to_string())?;
 
     let action = val
@@ -400,5 +550,118 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fixed.project_id.as_deref(), Some("p1"));
+    }
+}
+
+#[cfg(test)]
+mod resident_route_tests {
+    use super::*;
+    use crate::dispatcher::index::{ScoredCard, SessionCard};
+    use serde_json::json;
+
+    fn sc(task_id: &str, project_id: &str, title: &str) -> ScoredCard {
+        ScoredCard {
+            card: SessionCard {
+                task_id: task_id.into(),
+                project_id: project_id.into(),
+                title: title.into(),
+                status: "idle".into(),
+                process_alive: true,
+                last_active_at: 100,
+                first_prompt: Some("原始需求".into()),
+                recent_user_intents: vec!["改登录过期".into()],
+                last_assistant_digest: Some("已修复一半".into()),
+                keywords: vec![],
+                touched_files: vec![],
+                turn_count: 2,
+                claude_session_id: Some("s1".into()),
+                claude_session_path: Some("/tmp/s1.jsonl".into()),
+            },
+            score: 10.0,
+            reason: "命中".into(),
+        }
+    }
+
+    #[test]
+    fn resident_schema_and_prompt_cover_all_actions_models_and_session_facts() {
+        let schema = resident_route_schema();
+        let actions = schema["properties"]["action"]["enum"].as_array().unwrap();
+        assert!(actions.iter().any(|v| v == "commit_merge"));
+        assert!(schema["properties"]["cleanPrompt"].is_object());
+        assert!(schema["properties"]["modelTier"].is_object());
+        assert!(schema["properties"]["modelId"].is_object());
+        assert!(schema["required"].as_array().unwrap().iter().any(|v| v == "cleanPrompt"));
+
+        let projects = vec![("p1".to_string(), "项目甲".to_string())];
+        let models = vec!["ccs-claude-ollama--deepseek-v4.1-flash".to_string()];
+        let followup = DispatchFollowupContext {
+            last_prompt: "上次那个登录问题".into(),
+            last_task_id: Some("t-login".into()),
+            last_task_title: "登录修复".into(),
+            elapsed_ms: 120_000,
+        };
+        let prompt = build_resident_route_prompt(
+            "/new @项目甲 写个脚本",
+            &[sc("t-login", "p1", "登录修复"), sc("t-other", "p1", "别的会话")],
+            &projects,
+            Some("p1"),
+            Some(&followup),
+            &models,
+        );
+        assert!(prompt.contains("continue_active") && prompt.contains("commit_merge"));
+        assert!(prompt.contains("cleanPrompt"));
+        assert!(prompt.contains("t-login") && prompt.contains("t-other"));
+        assert!(prompt.contains("项目甲"));
+        assert!(prompt.contains("ccs-claude-ollama--deepseek-v4.1-flash"));
+        assert!(prompt.contains("本聊天上一条上下文") && prompt.contains("上次那个登录问题"));
+        assert!(prompt.contains("【用户本轮原话】") && prompt.contains("/new @项目甲 写个脚本"));
+        assert!(prompt.contains("不执行任务、不调用工具"));
+    }
+
+    #[test]
+    fn resident_extras_sanitize_clean_prompt_and_models() {
+        let val = json!({
+            "action": "create_new",
+            "confidence": 0.9,
+            "reason": "新建",
+            "taskName": "脚本",
+            "difficulty": 2,
+            "cleanPrompt": "  帮我写个脚本\u{0007}\n第二行  ",
+            "modelTier": "deep",
+            "modelId": "kimi-k3"
+        });
+        let ex = parse_resident_route_extras(&val);
+        assert_eq!(ex.clean_prompt.as_deref(), Some("帮我写个脚本\n第二行"));
+        assert_eq!(ex.model_tier.as_deref(), Some("deep"));
+        assert_eq!(ex.model_id.as_deref(), Some("kimi-k3"));
+
+        let bad = json!({"cleanPrompt": "   ", "modelTier": "ultra", "modelId": "--evil"});
+        let ex2 = parse_resident_route_extras(&bad);
+        assert!(ex2.clean_prompt.is_none());
+        assert!(ex2.model_tier.is_none());
+        assert!(ex2.model_id.is_none());
+    }
+
+    #[test]
+    fn parse_accepts_commit_merge_and_resident_fields_do_not_leak_into_old_parser() {
+        let cands = vec![sc("t-login", "p1", "登录修复")];
+        let known: HashSet<String> = ["p1".to_string()].into_iter().collect();
+        let structured = json!({
+            "action": "commit_merge",
+            "projectId": "p1",
+            "confidence": 0.95,
+            "reason": "用户要求提交合并",
+            "taskName": "",
+            "difficulty": 1,
+            "cleanPrompt": "提交",
+            "modelTier": "fast"
+        });
+        let out = parse_llm_route_json(Some(&structured), "", &cands, &known).unwrap();
+        assert_eq!(out.action, "commit_merge");
+        assert_eq!(out.project_id.as_deref(), Some("p1"));
+        assert_eq!(parse_resident_route_extras(&structured).clean_prompt.as_deref(), Some("提交"));
+        // 旧 schema 不含 model 字段，但解析函数只取白名单字段——不产生额外结构
+        let parsed_val = extract_route_value(Some(&structured), "").unwrap();
+        assert_eq!(parsed_val["action"], "commit_merge");
     }
 }

@@ -209,3 +209,85 @@ describe("DispatchExecutor 自动协同与模型覆盖分流", () => {
     expect(createTask2.mock.calls[0][0]).toMatchObject({ modelId: "kimi-k3" });
   });
 });
+
+describe("驻留总控 commit_merge 动作与模型字段", () => {
+  test("驻留总控返回 commit_merge：执行自动提交回调、不建任务，桌面提示与远程回执用真实结果文案", async () => {
+    const commitAndMerge = vi.fn(async () => ({ ok: true, message: "已提交 2 个文件并合并到主工作区" }));
+    const recordExecution = vi.fn(async () => ({}));
+    const notify = vi.fn();
+    const remoteReports: Array<Record<string, unknown>> = [];
+    const deps = makeExecutorDeps({
+      commitAndMerge,
+      recordExecution,
+      notify,
+      reportRemoteResult: (r) => remoteReports.push(r as unknown as Record<string, unknown>),
+      decide: vi.fn(async (): Promise<RouteDecision> => ({
+        requestId: "req-commit",
+        action: "commit_merge",
+        projectId: "p1",
+        confidence: 0.95,
+        reason: "用户要求提交合并",
+        candidates: [],
+        autoExecute: true,
+        cleanPrompt: "提交",
+      })),
+    });
+    const clock = { sleep: async () => {}, schedule: (fn: () => void) => setTimeout(fn, 0), cancelScheduled: (id: unknown) => clearTimeout(id as number) };
+    const ex = new DispatchExecutor(deps, clock);
+    await ex.submitPrompt("提交", "p1", "desktop");
+    expect(commitAndMerge).toHaveBeenCalledWith("提交", { projectId: "p1" });
+    expect(deps.createTask).not.toHaveBeenCalled();
+    expect(notify).toHaveBeenCalledWith("已提交 2 个文件并合并到主工作区", "success");
+    expect(recordExecution).toHaveBeenCalledWith(
+      expect.objectContaining({ requestId: "req-commit", action: "commit_merge", result: "committed", targetProjectId: "p1" }),
+    );
+    expect(ex.getSnapshot().lastMessage).toContain("已提交 2 个文件");
+
+    await ex.executeRemotePrecomputedDecision(
+      {
+        requestId: "req-wx",
+        action: "commit_merge",
+        projectId: "p1",
+        confidence: 0.95,
+        reason: "提交",
+        candidates: [],
+        autoExecute: true,
+        cleanPrompt: "提交",
+      },
+      "提交",
+      { channel: "wechat", chatKey: "wx-1", userText: "提交", requestId: "req-wx" },
+    );
+    expect(remoteReports.some((r) => r.kind === "commit_merge" && String(r.message).includes("已提交 2 个文件"))).toBe(true);
+  });
+
+  test("驻留总控给出的 modelTier/modelId 与用户原话指定一致时，难度 5 需求按指定模型走单执行而不是自动协同", async () => {
+    const autoCollab = vi.fn(async () => true);
+    const createTask = vi.fn(async () => "new-model-1");
+    const recordExecution = vi.fn(async () => ({}));
+    const deps = makeExecutorDeps({
+      autoCollab,
+      createTask,
+      recordExecution,
+      decide: vi.fn(async (): Promise<RouteDecision> => ({
+        requestId: "req-model",
+        action: "create_new",
+        projectId: "p1",
+        confidence: 0.95,
+        reason: "新建",
+        candidates: [],
+        autoExecute: true,
+        cleanPrompt: "重构这个模块",
+        difficulty: 5,
+        modelId: "kimi-k3",
+        modelTier: "deep",
+        taskName: "重构模块",
+      })),
+    });
+    const ex = new DispatchExecutor(deps, { sleep: async () => {}, schedule: (fn: () => void) => setTimeout(fn, 0), cancelScheduled: (id: unknown) => clearTimeout(id as number) });
+    await ex.submitPrompt("用 Kimi 重构这个模块", "p1", "desktop");
+    expect(autoCollab).not.toHaveBeenCalled();
+    expect(createTask).toHaveBeenCalledWith(
+      expect.objectContaining({ projectId: "p1", prompt: "重构这个模块", modelId: "kimi-k3", name: "重构模块" }),
+    );
+  });
+});

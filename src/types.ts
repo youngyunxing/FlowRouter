@@ -303,7 +303,8 @@ export type RouteAction =
   | "resume_inactive"
   | "fork"
   | "create_new"
-  | "clarify";
+  | "clarify"
+  | "commit_merge";
 
 export interface RouteDecision {
   requestId: string;

@@ -351,7 +351,6 @@ pub fn run() {
             collab_integration::worktree_sync_integration,
             collab_integration::worktree_merge_integration_to_workspace,
             unified_hub_session::unified_hub_session_get_state,
-            unified_hub_session::unified_hub_session_turn,
             unified_hub_session::unified_hub_session_set_enabled,
             unified_hub_session::check_paths_exist,
             remote_hub::remote_hub_get_status,

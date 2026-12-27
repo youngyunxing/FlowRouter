@@ -25,13 +25,16 @@ use crate::storage::{load_project_tasks, load_projects, Project, Task};
 use crate::TaskManager;
 
 use self::audit::RecentDispatch;
-use self::explicit::{parse_explicit, resolve_explicit_model};
+use self::explicit::{parse_explicit, resolve_explicit_model, ExplicitParse};
 use self::index::{
     card_from_task, coarse_candidate_task_ids, is_indexable_task, load_facts_for_task,
     recall_candidates, ScoredCard, SessionCard,
 };
 use self::policy::{decide_direct_new, decide_direct_target, gate_llm, trusted_paths_from_claude_json, GateParams};
-use self::router::{build_router_prompt, parse_llm_route_json, route_schema};
+use self::router::{
+    build_resident_route_prompt, build_router_prompt, extract_route_value, parse_llm_route_json,
+    parse_resident_route_extras, resident_route_schema, route_schema, ResidentRouteExtras,
+};
 use self::types::{DispatchFollowupContext, DispatchRequest, RouteDecision, VALID_ACTIONS};
 
 const MAX_ROUTER_CARDS: usize = 20;
@@ -335,6 +338,26 @@ pub async fn dispatcher_decide(
         })
         .map(str::to_string);
 
+    let resident_enabled = crate::unified_hub_session::is_resident_hub_enabled();
+    // 驻留总控模式：候选 = 关键词召回结果 + 最近 30 个任务会话（让主会话能按记忆/显式指令找到旧会话）
+    let route_candidates: Vec<ScoredCard> = {
+        let mut v = scored.clone();
+        if resident_enabled {
+            let mut recent_sorted = light_cards.clone();
+            recent_sorted.sort_by(|a, b| b.last_active_at.cmp(&a.last_active_at));
+            let mut seen: HashSet<String> = v.iter().map(|s| s.card.task_id.clone()).collect();
+            for c in recent_sorted {
+                if v.len() >= 30 {
+                    break;
+                }
+                if seen.insert(c.task_id.clone()) {
+                    v.push(ScoredCard { card: c, score: 0.0, reason: "最近会话".to_string() });
+                }
+            }
+        }
+        v
+    };
+
     let params = GateParams {
         explicit: &explicit,
         explicit_project_id: explicit_project_id.clone(),
@@ -349,11 +372,61 @@ pub async fn dispatcher_decide(
     };
 
     let mut from_llm_router = false;
+    let mut resident_extras = ResidentRouteExtras::default();
     let (decision, router_model_base, explicit_rule): (
         RouteDecision,
         Option<String>,
         Option<&'static str>,
-    ) = if explicit.force_new {
+    ) = if resident_enabled {
+        // 全部交给驻留总控主会话判断（无工具只读、同一会话连续记忆）：不保留 /new /fork @项目 #会话 sticky /fast 等本地快路径
+        from_llm_router = true;
+        let resident_explicit = ExplicitParse::default();
+        let resident_params = GateParams {
+            explicit: &resident_explicit,
+            explicit_project_id: None,
+            context_project_id: context_project_id.clone(),
+            model_tier: None,
+            model_id: None,
+            candidates: &route_candidates,
+            all_cards: &light_cards,
+            known_project_ids: &known_project_ids,
+            trusted_project_ids: &trusted_project_ids,
+            default_project_id: default_project_id.clone(),
+        };
+        let resident_prompt = build_resident_route_prompt(
+            &prompt_trim,
+            &route_candidates,
+            &projects_id_name,
+            context_project_id.as_deref(),
+            followup.as_ref(),
+            &valid_profile_ids,
+        );
+        let schema = resident_route_schema();
+        let turn_res = crate::unified_hub_session::resident_route_turn(
+            &resident_prompt,
+            &schema,
+            crate::unified_hub_session::HUB_ROUTE_TIMEOUT_SECS,
+        )
+        .await;
+        let parsed = match turn_res {
+            Ok(turn) if turn.ok => {
+                if let Some(val) = extract_route_value(turn.structured.as_ref(), &turn.text) {
+                    resident_extras = parse_resident_route_extras(&val);
+                }
+                parse_llm_route_json(turn.structured.as_ref(), &turn.text, &route_candidates, &known_project_ids)
+            }
+            Ok(turn) => Err(format!(
+                "resident router error: {}",
+                turn.text.chars().take(120).collect::<String>()
+            )),
+            Err(e) => Err(e),
+        };
+        (
+            gate_llm(&request_id, parsed, &resident_params),
+            crate::unified_hub_session::resident_hub_model_base(),
+            Some("resident_hub"),
+        )
+    } else if explicit.force_new {
         let target_pid = explicit_project_id.clone().or_else(|| context_project_id.clone());
         (
             decide_direct_new(&request_id, target_pid.as_deref(), 1.0, "显式 /new 新建任务", &params),
@@ -466,11 +539,43 @@ pub async fn dispatcher_decide(
     };
 
     let mut decision = decision;
-    decision.clean_prompt = Some(if explicit.clean_prompt.is_empty() {
+    if resident_enabled {
+        if decision.model_tier.is_none() {
+            decision.model_tier = resident_extras.model_tier.clone();
+        }
+        if decision.model_id.is_none() {
+            decision.model_id = resident_extras.model_id.clone();
+        }
+        if let Some(mid) = decision.model_id.clone() {
+            if !valid_profile_ids.iter().any(|id| id == &mid) {
+                decision.model_id = None;
+            }
+        }
+    }
+    let fallback_clean = if explicit.clean_prompt.is_empty() {
         prompt_trim.clone()
     } else {
         explicit.clean_prompt.clone()
-    });
+    };
+    let chosen_clean = if resident_enabled {
+        resident_extras
+            .clean_prompt
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| {
+                // 防残留旧控制指令写入任务会话 PTY：对 cleanPrompt 再做一次剥离（纯安全清洗，不参与路由）
+                let stripped = parse_explicit(&s, &project_names);
+                if stripped.clean_prompt.is_empty() {
+                    s.trim().to_string()
+                } else {
+                    stripped.clean_prompt
+                }
+            })
+            .unwrap_or(fallback_clean)
+    } else {
+        fallback_clean
+    };
+    decision.clean_prompt = Some(chosen_clean);
 
     // Step 9：新建会话（create_new）且用户未显式指定 `/fast` `/deep` `@model:` 时按难度自动选两档模型。
     // 已有会话 continue/resume 不在此改 model_id（沿用原会话模型，不在长会话中途硬切）。

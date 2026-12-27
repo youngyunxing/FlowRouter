@@ -56,7 +56,7 @@ pub(crate) fn recent_status_for_result(result: &str) -> &'static str {
     match result {
         "failed" => RECENT_FAILED,
         "queued" => RECENT_QUEUED,
-        "sent" | "resumed_with_prompt" | "created" | "collab_started" => RECENT_OK,
+        "sent" | "resumed_with_prompt" | "created" | "collab_started" | "committed" => RECENT_OK,
         _ => RECENT_NEEDS_ATTENTION,
     }
 }

@@ -7,9 +7,10 @@ pub(crate) const ACT_RESUME: &str = "resume_inactive";
 pub(crate) const ACT_FORK: &str = "fork";
 pub(crate) const ACT_NEW: &str = "create_new";
 pub(crate) const ACT_CLARIFY: &str = "clarify";
+pub(crate) const ACT_COMMIT: &str = "commit_merge";
 
-pub(crate) const VALID_ACTIONS: [&str; 5] =
-    [ACT_CONTINUE, ACT_RESUME, ACT_FORK, ACT_NEW, ACT_CLARIFY];
+pub(crate) const VALID_ACTIONS: [&str; 6] =
+    [ACT_CONTINUE, ACT_RESUME, ACT_FORK, ACT_NEW, ACT_CLARIFY, ACT_COMMIT];
 
 #[derive(Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]

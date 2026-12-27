@@ -88,7 +88,6 @@ export function UnifiedSessionPanel({
   onCollabSteerSubmit,
   onCollabSteerToRun,
   residentHubEnabled = false,
-  residentHubProjectId,
 }: {
   dispatcher: DispatcherApi;
   tasks: Task[];
@@ -101,10 +100,8 @@ export function UnifiedSessionPanel({
   onCollabSteerSubmit?: (text: string) => Promise<boolean>;
   /** 卡片「回复继续处理」锁定协同后：直接对指定协同 runId 追问并把回复写回右侧时间线 */
   onCollabSteerToRun?: (runId: string, text: string, opts?: { replyToRecordId?: string }) => Promise<{ ok: boolean; error?: string }>;
-  /** 开启后统一入口直连固定 DeepSeek 的驻留 Claude Code 主会话（连续记忆、后端 FIFO 排队、远程微信/飞书同会话） */
+  /** 开启后统一入口由固定 DeepSeek 的驻留总控主会话（只读路由大脑，连续记忆）判断路由，实际工作由任务会话/协同执行 */
   residentHubEnabled?: boolean;
-  /** 驻留会话发送时附带的当前项目上下文 id（用于让主会话知道用户在哪个项目视图说话） */
-  residentHubProjectId?: string | null;
 }) {
   const autoCopyRef = useAutoCopyOnSelect<HTMLDivElement>(active);
   const {
@@ -127,7 +124,7 @@ export function UnifiedSessionPanel({
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [collabSteerBusy, setCollabSteerBusy] = useState(false);
   const [replyTarget, setReplyTarget] = useState<{
-    kind: "task" | "collab" | "hub";
+    kind: "task" | "collab";
     targetId: string;
     label: string;
     quote: string;
@@ -136,7 +133,6 @@ export function UnifiedSessionPanel({
   } | null>(null);
   const [replyNotice, setReplyNotice] = useState<string | null>(null);
   const [hubState, setHubState] = useState<ResidentHubState | null>(null);
-  const [hubSubmittingCount, setHubSubmittingCount] = useState(0);
 
   const initialFocusEnabledRef = useRef(active);
 
@@ -357,64 +353,18 @@ export function UnifiedSessionPanel({
   const busy = snapshot.phase === "routing" || snapshot.phase === "executing";
   const routing = snapshot.phase === "routing";
   const showConfirmPanel = snapshot.phase === "confirm";
-  const hubActiveRowCount = useMemo(
-    () => rows.filter((r) => r.isHubRow && (r.status === "running" || r.status === "queued")).length,
-    [rows],
-  );
-  const hubBusyCount = Math.max(hubActiveRowCount, hubState?.runningOrQueued ?? 0, hubSubmittingCount);
+  const hubBusyCount = hubState?.runningOrQueued ?? 0;
 
-  const sendToResidentHub = useCallback(
-    (text: string, replyToRecordId?: string | null) => {
-      const ctxPid = residentHubProjectId ?? null;
-      const proj = ctxPid ? projects.find((p) => p.id === ctxPid) : undefined;
-      const requestId =
-        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-          ? crypto.randomUUID()
-          : `hub_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
-      setHubSubmittingCount((n) => n + 1);
-      setReplyNotice(null);
-      stickToBottomRef.current = true;
-      void invoke("unified_hub_session_turn", {
-        input: {
-          requestId,
-          prompt: text,
-          projectId: ctxPid,
-          projectName: proj?.name ?? null,
-          cwdHint: proj?.path ?? null,
-          replyToRecordId: replyToRecordId ?? null,
-        },
-      })
-        .then(() => {
-          void loadRecords();
-          void loadHubState();
-        })
-        .catch((err) => {
-          if (aliveRef.current) {
-            setReplyNotice(`驻留主会话发送失败：${String(err)}`);
-            setDraft((prev) => (prev.trim() ? prev : text));
-          }
-        })
-        .finally(() => {
-          if (aliveRef.current) setHubSubmittingCount((n) => Math.max(0, n - 1));
-        });
-    },
-    [residentHubProjectId, projects, loadRecords, loadHubState, setDraft],
-  );
 
   const handleSend = () => {
     const text = draft.trim();
     if (!text) return;
 
-    // 显式「回复继续处理」锁定模式：连续追问一直发给锁定的任务/协同/主会话（不重新猜路由、不退出绑定，直到用户点 × 退出）
+    // 显式「回复继续处理」锁定模式：连续追问一直发给锁定的任务/协同（不重新猜路由、不退出绑定，直到用户点 × 退出）
     if (replyTarget) {
       setDraft("");
       setReplyNotice(null);
       stickToBottomRef.current = true;
-      if (replyTarget.kind === "hub") {
-        sendToResidentHub(text, replyTarget.sourceRecordId ?? null);
-        taRef.current?.focus();
-        return;
-      }
       if (replyTarget.kind === "task") {
         void dispatcher
           .submitTargetedFollowUp(replyTarget.targetId, text, { replyToRecordId: replyTarget.sourceRecordId })
@@ -443,15 +393,6 @@ export function UnifiedSessionPanel({
         return;
       }
       setDraft(text);
-      return;
-    }
-
-    // 驻留主会话模式（2026-12-27 用户拍板）：统一入口的普通消息全部直接发给固定 DeepSeek 驻留会话，
-    // 不再走旧 TS 路由/协同分拣；后端按到达顺序 FIFO 排队，输入框不阻塞、可连续发多条。
-    if (hubActive) {
-      setDraft("");
-      sendToResidentHub(text);
-      taRef.current?.focus();
       return;
     }
 
@@ -484,7 +425,7 @@ export function UnifiedSessionPanel({
           <span className="us-title">{hubActive ? "驻留主会话" : "统一会话"}</span>
           <span className="us-hint">
             {hubActive
-              ? `DeepSeek · 连续记忆${hubState && hubState.turnCount > 0 ? ` · 已对话 ${hubState.turnCount} 轮` : ""}`
+              ? `DeepSeek · 连续记忆${hubState && hubState.turnCount > 0 ? ` · 已判断 ${hubState.turnCount} 轮` : ""}`
               : "引用原话 + 回复"}
           </span>
         </div>
@@ -501,7 +442,7 @@ export function UnifiedSessionPanel({
       <div className="us-history-head">
         <span className="us-history-title">会话记录</span>
         <span className="us-hint">
-          {hubActive ? `${rows.length} 条 · 点卡片打开主会话完整回放` : `${rows.length} 条 · 点卡片打开对应会话`}
+          {`${rows.length} 条 · 点卡片打开对应会话`}
         </span>
       </div>
 
@@ -517,7 +458,7 @@ export function UnifiedSessionPanel({
         {rows.length === 0 ? (
           <div className="us-empty">
             {hubActive
-              ? "还没有对话。在下方直接说需求即可：固定 DeepSeek 驻留主会话带着连续记忆把事做完后在这里回复你；微信/飞书里发来的消息也会进同一个会话。"
+              ? "还没有对话。在下方直接说需求即可：驻留总控主会话（DeepSeek，连续记忆）会判断交给已有会话、新建任务会话还是启动协同，实际工作由对应会话完成后把回复带回到这里；微信/飞书发来的消息也由同一个总控判断。"
               : "还没有记录。在下方输入第一句需求试试；之后每个会话回复完都会自动带回到这里。"}
           </div>
         ) : (
@@ -685,8 +626,8 @@ export function UnifiedSessionPanel({
                   <div className="us-reply-pending">
                     {row.isHubRow
                       ? isQueued
-                        ? "已排队：前一条处理完后自动接着处理（同一个驻留会话，上下文连续）"
-                        : "驻留主会话正在用工具处理，完成后自动回填到这里（可继续输入下一条，自动排队）…"
+                        ? "已排队：前一条处理完后自动接着处理（同一个驻留总控会话，上下文连续）"
+                        : "驻留总控主会话正在处理，完成后自动回填到这里…"
                       : isQueued
                         ? `正在排队：等前面的会话回复完自动按顺序发送（当前排第 ${row.queuePos ?? 1} 位）`
                         : liveTask?.status === "input_required"
@@ -711,22 +652,20 @@ export function UnifiedSessionPanel({
                   </div>
                 )}
 
-                {(row.isHubRow || row.collabRunId || (row.taskId && !isQueued)) && (
+                {(row.collabRunId || (row.taskId && !isQueued)) && (
                   <div className="us-card-reply-row">
                     <button
                       type="button"
                       className="us-reply-btn"
                       data-active={replyTarget?.sourceRowKey === row.key ? "true" : "false"}
                       data-testid={`us-reply-btn-${testKey}`}
-                      title={row.isHubRow ? "标记回复这一条继续追问驻留主会话（同一连续会话上下文）" : "锁定这条会话/协同连续追问（回复显示在时间线里，不重新猜路由）"}
+                      title="锁定这条会话/协同连续追问（回复显示在时间线里，不重新猜路由）"
                       onMouseDown={(e) => e.preventDefault()}
                       onClick={(e) => {
                         e.stopPropagation();
-                        const targetKind: "task" | "collab" | "hub" = row.isHubRow
-                          ? "hub"
-                          : row.collabRunId && (row.status === "collab" || row.isCollabReply || !row.taskId)
-                            ? "collab"
-                            : "task";
+                        const targetKind: "task" | "collab" = row.collabRunId && (row.status === "collab" || row.isCollabReply || !row.taskId)
+                          ? "collab"
+                          : "task";
                         setReplyTarget({
                           kind: targetKind,
                           targetId: (targetKind === "collab" ? row.collabRunId : row.taskId) as string,
@@ -750,16 +689,16 @@ export function UnifiedSessionPanel({
       </div>
 
       <div className="us-bottom-dock">
-        {hubActive && hubBusyCount > 0 && (
+        {hubActive && hubBusyCount > 0 && !routing && (
           <div className="us-note" data-tone="info" data-testid="us-hub-busy-note">
             <Loader2 size={12} className="us-spin" />
-            <span>驻留主会话正在处理（含排队共 {hubBusyCount} 条），你可以继续发，按顺序自动接着做。</span>
+            <span>驻留总控主会话正在判断路由（含排队共 {hubBusyCount} 条）…</span>
           </div>
         )}
-        {routing && !hubActive && (
+        {routing && (
           <div className="us-note" data-tone="info" data-testid="dispatcher-routing-indicator">
             <Loader2 size={12} className="us-spin" />
-            <span>正在匹配相关会话…</span>
+            <span>{hubActive ? "驻留总控主会话正在理解需求并匹配会话…" : "正在匹配相关会话…"}</span>
           </div>
         )}
         {snapshot.queueNote && (
@@ -804,7 +743,7 @@ export function UnifiedSessionPanel({
               <div className="us-reply-target-info">
                 <div className="us-reply-target-head">
                   <span className="us-reply-target-tag">
-                    {replyTarget.kind === "collab" ? "回复协同总控" : replyTarget.kind === "hub" ? "追问这条主会话" : "回复继续处理"}
+                    {replyTarget.kind === "collab" ? "回复协同总控" : "回复继续处理"}
                   </span>
                   <span className="us-reply-target-name" title={replyTarget.label}>{replyTarget.label}</span>
                 </div>
@@ -840,7 +779,7 @@ export function UnifiedSessionPanel({
               replyTarget
                 ? `继续对「${replyTarget.label}」追问或追加需求…（连续发送都会给它，Enter 发送）`
                 : hubActive
-                  ? "直接说需求或追问（固定 DeepSeek 驻留主会话连续记忆、自动用工具做完，连发自动排队）…"
+                  ? "直接说需求（驻留总控主会话带连续记忆，自动判断交给已有会话 / 新建任务 / 协同；如 /new、@项目、#会话、用 Kimi、提交）…"
                   : "直接说需求（问协同可写「给协同说…」或直接提协同进展；也可说「用 Kimi」、「提交」）…"
             }
             value={draft}
@@ -858,7 +797,7 @@ export function UnifiedSessionPanel({
                 {replyTarget
                   ? "回复模式锁定中 · 连发不打断 · 点上方 × 退出"
                   : hubActive
-                    ? "Enter 发送 · Shift+Enter 换行 · 微信/飞书同一驻留会话"
+                    ? "Enter 发送 · Shift+Enter 换行 · 微信/飞书同一驻留总控"
                     : "Enter 发送 · Shift+Enter 换行 · 自动跳转"}
               </span>
             </span>
@@ -866,21 +805,19 @@ export function UnifiedSessionPanel({
               type="button"
               className="us-send-btn"
               data-testid="us-send-btn"
-              disabled={!draft.trim() || (!hubActive && !replyTarget && (routing || collabSteerBusy))}
+              disabled={!draft.trim() || (!replyTarget && (routing || collabSteerBusy))}
               onClick={handleSend}
             >
-              {!hubActive && !replyTarget && (routing || collabSteerBusy) ? <Loader2 size={12} className="us-spin" /> : <Send size={12} />}
+              {!replyTarget && (routing || collabSteerBusy) ? <Loader2 size={12} className="us-spin" /> : <Send size={12} />}
               {replyTarget
                 ? "发送"
-                : hubActive
-                  ? hubBusyCount > 0
-                    ? "发送（排队）"
-                    : "发送"
-                  : collabSteerBusy
-                    ? "总控处理中…"
-                    : routing
-                      ? "判断中…"
-                      : "发送"}
+                : collabSteerBusy
+                  ? "总控处理中…"
+                  : routing
+                    ? hubActive
+                      ? "主会话判断中…"
+                      : "判断中…"
+                    : "发送"}
             </button>
           </div>
         </div>
