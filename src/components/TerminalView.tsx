@@ -81,6 +81,7 @@ import {
   createFitStabilizer,
   createSmartWriter,
   attachMacWebKitTerminalGuard,
+  attachClaudeAltScreenWheelScroll,
   attachTerminalScrollbarAutoHide,
   applyTerminalFontSize,
   applyTerminalFontFamily,
@@ -206,6 +207,11 @@ export function TerminalView({
     const disposeCharSizeOverride = applyDomCharSizeOverride(term);
     const disposeScrollbarAutoHide = attachTerminalScrollbarAutoHide(term, container);
     const disposeScrollShortcuts = attachTerminalScrollShortcuts(term);
+    const disposeClaudeAltWheel = attachClaudeAltScreenWheelScroll(
+      term,
+      (data) => onInputRef.current(data),
+      () => agentRef.current === "claude",
+    );
     const disposeInputFix = attachMacWebKitShiftInputFix(term);
     const webglHandle = loadWebglAddon(term);
 
@@ -419,6 +425,7 @@ export function TerminalView({
       webglHandle.dispose();
       disposeScrollbarAutoHide();
       disposeScrollShortcuts();
+      disposeClaudeAltWheel();
       disposeMacWebKitGuard();
       disposeInputFix();
       disposeSmartCopy();

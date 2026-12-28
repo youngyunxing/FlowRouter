@@ -5,6 +5,7 @@ import {
   TERMINAL_SCROLLBACK_MAX,
   effectiveTerminalScrollback,
 } from "../types";
+import { altScreenWheelScrollSequence } from "../components/terminalShared";
 
 describe("effectiveTerminalScrollback", () => {
   it("agent 任务有下限：用户的 1000 行装不下长会话", () => {
@@ -27,5 +28,28 @@ describe("effectiveTerminalScrollback", () => {
       DEFAULT_TERMINAL_SCROLLBACK,
     );
     expect(effectiveTerminalScrollback("shell", 500)).toBe(500);
+  });
+});
+
+describe("altScreenWheelScrollSequence（Claude fullscreen 滚轮翻页）", () => {
+  it("累积到阈值后向上发 PageUp、向下发 PageDown 并清零", () => {
+    const st = { acc: 0 };
+    expect(altScreenWheelScrollSequence(st, -20, 0, 40)).toBeNull();
+    expect(altScreenWheelScrollSequence(st, -30, 0, 40)).toBe("\x1b[5~");
+    expect(st.acc).toBe(0);
+    expect(altScreenWheelScrollSequence(st, 60, 0, 40)).toBe("\x1b[6~");
+  });
+
+  it("反向滚动会重置累积量，避免来回抖动手感异常", () => {
+    const st = { acc: 0 };
+    expect(altScreenWheelScrollSequence(st, -40, 0, 40)).toBeNull();
+    expect(altScreenWheelScrollSequence(st, 50, 0, 40)).toBe("\x1b[6~");
+  });
+
+  it("支持行/页模式的 deltaMode 缩放", () => {
+    const st = { acc: 0 };
+    expect(altScreenWheelScrollSequence(st, -4, 1, 40)).toBe("\x1b[5~");
+    const st2 = { acc: 0 };
+    expect(altScreenWheelScrollSequence(st2, 1, 2, 40)).toBe("\x1b[6~");
   });
 });

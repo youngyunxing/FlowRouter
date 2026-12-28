@@ -635,6 +635,49 @@ export function attachTerminalScrollShortcuts(term: Terminal): () => void {
   return () => term.attachCustomKeyEventHandler(() => true);
 }
 
+/**
+ * 备用屏幕（Claude Code fullscreen TUI）滚轮 → PageUp/PageDown 转义序列。
+ * xterm 在 alt-screen 且应用未开鼠标上报时会把滚轮翻成上下方向键（Claude 会当成输入历史）；
+ * Claude fullscreen 文档约定 PgUp/PgDn 滚动对话，这里按 deltaY 累计阈值后发 `ESC [ 5 ~` / `ESC [ 6 ~`。
+ */
+export function altScreenWheelScrollSequence(
+  state: { acc: number },
+  deltaY: number,
+  deltaMode: number,
+  rows: number,
+): string | null {
+  if (!Number.isFinite(deltaY) || deltaY === 0) return null;
+  const scale = deltaMode === 1 ? 16 : deltaMode === 2 ? Math.max(1, rows) * 16 : 1;
+  const delta = deltaY * scale;
+  if (state.acc !== 0 && Math.sign(state.acc) !== Math.sign(delta)) state.acc = 0;
+  state.acc += delta;
+  const STEP = 48;
+  if (Math.abs(state.acc) < STEP) return null;
+  const up = state.acc < 0;
+  state.acc = 0;
+  return up ? "\x1b[5~" : "\x1b[6~";
+}
+
+/** 给 Claude 的全屏 TUI 挂滚轮翻页；鼠标上报已开启（mouseTrackingMode !== "none"）时交给 xterm 默认处理。 */
+export function attachClaudeAltScreenWheelScroll(
+  term: Terminal,
+  sendInput: (data: string) => void,
+  enabled: () => boolean,
+): () => void {
+  const state = { acc: 0 };
+  term.attachCustomWheelEventHandler((ev) => {
+    if (!enabled()) return true;
+    if (ev.deltaY === 0) return true;
+    if (term.buffer.active.type !== "alternate") return true;
+    if (term.modes.mouseTrackingMode !== "none") return true;
+    const seq = altScreenWheelScrollSequence(state, ev.deltaY, ev.deltaMode, term.rows);
+    if (seq) sendInput(seq);
+    ev.preventDefault();
+    return false;
+  });
+  return () => term.attachCustomWheelEventHandler(() => true);
+}
+
 export function attachTerminalScrollbarAutoHide(
   term: Terminal,
   container: HTMLElement,
