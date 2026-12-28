@@ -168,6 +168,7 @@ pub fn run() {
             std::thread::spawn(|| {
                 crate::hooks::cache_status(crate::hooks::ensure_installed());
                 let _ = crate::hooks::regenerate_claude_settings();
+                let _ = crate::hooks::ensure_claude_scroll_keybindings();
             });
             // 启动 hook 事件文件 watcher
             crate::event_watcher::start(app.handle().clone());

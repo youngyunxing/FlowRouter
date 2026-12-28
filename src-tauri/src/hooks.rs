@@ -221,6 +221,59 @@ fn nezha_claude_settings_needed() -> (bool, bool) {
     (hooks_ok, force_tui)
 }
 
+/// 确保用户级 `~/.claude/keybindings.json` 里有全屏滚轮逐行滚动绑定：
+/// `Scroll` 上下文 `ctrl+up=scroll:lineUp` / `ctrl+down=scroll:lineDown`。
+/// FlowRouter 全屏模式下把滚轮翻成 Ctrl+上下键逐行滚，缺这组绑定 Claude 会把 Ctrl+方向键当输入处理；
+/// 保留用户其它 context/绑定，只在缺失或值不同且属于这两个键时更新。
+pub fn ensure_claude_scroll_keybindings() -> Result<(), String> {
+    let home = home_dir()?;
+    ensure_claude_scroll_keybindings_in(&home.join(".claude"))
+}
+
+fn ensure_claude_scroll_keybindings_in(claude_dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(claude_dir).map_err(|e| format!("create {}: {}", claude_dir.display(), e))?;
+    let path = claude_dir.join("keybindings.json");
+    let mut root: Value = if path.exists() {
+        let raw = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+        match serde_json::from_str::<Value>(&raw) {
+            Ok(v) if v.is_object() => v,
+            _ => return Ok(()), // 用户文件不是合法 JSON 对象时不强行覆盖
+        }
+    } else {
+        serde_json::json!({ "bindings": [] })
+    };
+    let obj = root.as_object_mut().ok_or_else(|| "keybindings root must be object".to_string())?;
+    let bindings = obj
+        .entry("bindings".to_string())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    let Some(arr) = bindings.as_array_mut() else {
+        return Ok(());
+    };
+    let mut scroll_block = arr.iter_mut().find(|b| {
+        b.get("context").and_then(Value::as_str) == Some("Scroll")
+    });
+    if scroll_block.is_none() {
+        arr.push(serde_json::json!({ "context": "Scroll", "bindings": {} }));
+        scroll_block = arr.last_mut();
+    }
+    let Some(block) = scroll_block else { return Ok(()); };
+    let Some(map) = block.get_mut("bindings").and_then(Value::as_object_mut) else {
+        return Ok(());
+    };
+    let mut changed = false;
+    for (key, action) in [("ctrl+up", "scroll:lineUp"), ("ctrl+down", "scroll:lineDown")] {
+        if map.get(key).and_then(Value::as_str) != Some(action) {
+            map.insert(key.to_string(), Value::String(action.to_string()));
+            changed = true;
+        }
+    }
+    if !changed {
+        return Ok(());
+    }
+    let raw = serde_json::to_string_pretty(&root).map_err(|e| e.to_string())?;
+    atomic_write(&path, &raw)
+}
+
 /// 按当前 AppSettings + hook 状态重新生成 Nezha 自有 settings 文件;两者都不需要
 /// 时删除文件,让 `--settings` 不再传入(`pty.rs` 看到路径不存在就跳过)。
 /// 在 `app_settings::save_*` 与 `install_hooks` / `uninstall_hooks` 之后调用,
@@ -789,6 +842,36 @@ mod tests {
         let v = build_claude_settings_value("/node", "/script.mjs", true, false);
         assert!(v["hooks"].get("SessionEnd").is_some());
         assert!(v["hooks"].get("PreToolUse").is_some());
+    }
+
+    #[test]
+    fn ensure_claude_scroll_keybindings_merges_without_clobbering_existing() {
+        let dir = std::env::temp_dir().join(format!("nezha-kb-test-{}-{}", std::process::id(), chrono::Local::now().timestamp_nanos_opt().unwrap_or(0)));
+        let _ = fs::remove_dir_all(&dir);
+        // 已存在用户其它绑定：保留
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("keybindings.json"),
+            serde_json::json!({
+                "bindings": [
+                    { "context": "Chat", "bindings": { "ctrl+e": "chat:externalEditor" } }
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        ensure_claude_scroll_keybindings_in(&dir).unwrap();
+        let v: Value = serde_json::from_str(&fs::read_to_string(dir.join("keybindings.json")).unwrap()).unwrap();
+        let scan = v["bindings"].as_array().unwrap();
+        assert!(scan.iter().any(|b| b["context"] == "Chat" && b["bindings"]["ctrl+e"] == "chat:externalEditor"));
+        let scroll = scan.iter().find(|b| b["context"] == "Scroll").unwrap();
+        assert_eq!(scroll["bindings"]["ctrl+up"], "scroll:lineUp");
+        assert_eq!(scroll["bindings"]["ctrl+down"], "scroll:lineDown");
+        // 幂等：再跑一次不改动
+        let before = fs::read_to_string(dir.join("keybindings.json")).unwrap();
+        ensure_claude_scroll_keybindings_in(&dir).unwrap();
+        assert_eq!(fs::read_to_string(dir.join("keybindings.json")).unwrap(), before);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 
