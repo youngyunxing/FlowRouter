@@ -636,10 +636,13 @@ export function attachTerminalScrollShortcuts(term: Terminal): () => void {
 }
 
 /**
- * 备用屏幕（Claude Code fullscreen TUI）滚轮 → PageUp/PageDown 转义序列。
- * xterm 在 alt-screen 且应用未开鼠标上报时会把滚轮翻成上下方向键（Claude 会当成输入历史）；
- * Claude fullscreen 文档约定 PgUp/PgDn 滚动对话，这里按 deltaY 累计阈值后发 `ESC [ 5 ~` / `ESC [ 6 ~`。
+ * 备用屏幕（Claude Code fullscreen TUI）滚轮 → Ctrl+Up / Ctrl+Down 逐行滚动序列。
+ * xterm 在 alt-screen 且应用未开鼠标上报时会自己把滚轮翻成上下方向键（Claude 当成输入历史）；
+ * 而 PageUp/PageDown 是半屏跳转，手感顿。这里配合 ~/.claude/keybindings.json 的 Scroll 上下文绑定
+ * （ctrl+up=scroll:lineUp / ctrl+down=scroll:lineDown）逐行发键，按 deltaY 累积（20px 一行），滚动手感连续。
  */
+export const ALT_SCREEN_WHEEL_LINE_PX = 20;
+
 export function altScreenWheelScrollSequence(
   state: { acc: number },
   deltaY: number,
@@ -651,11 +654,13 @@ export function altScreenWheelScrollSequence(
   const delta = deltaY * scale;
   if (state.acc !== 0 && Math.sign(state.acc) !== Math.sign(delta)) state.acc = 0;
   state.acc += delta;
-  const STEP = 48;
-  if (Math.abs(state.acc) < STEP) return null;
+  const rawSteps = Math.floor(Math.abs(state.acc) / ALT_SCREEN_WHEEL_LINE_PX);
+  if (rawSteps < 1) return null;
+  const steps = Math.min(rawSteps, 12);
   const up = state.acc < 0;
-  state.acc = 0;
-  return up ? "\x1b[5~" : "\x1b[6~";
+  if (rawSteps > steps) state.acc = 0;
+  else state.acc -= Math.sign(state.acc) * steps * ALT_SCREEN_WHEEL_LINE_PX;
+  return (up ? "\x1b[1;5A" : "\x1b[1;5B").repeat(steps);
 }
 
 /** 给 Claude 的全屏 TUI 挂滚轮翻页；鼠标上报已开启（mouseTrackingMode !== "none"）时交给 xterm 默认处理。 */

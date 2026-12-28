@@ -31,25 +31,28 @@ describe("effectiveTerminalScrollback", () => {
   });
 });
 
-describe("altScreenWheelScrollSequence（Claude fullscreen 滚轮翻页）", () => {
-  it("累积到阈值后向上发 PageUp、向下发 PageDown 并清零", () => {
+describe("altScreenWheelScrollSequence（Claude fullscreen 滚轮逐行滚动）", () => {
+  it("按像素累积，每 20px 发一行 Ctrl+Up / Ctrl+Down 并保留余量", () => {
     const st = { acc: 0 };
-    expect(altScreenWheelScrollSequence(st, -20, 0, 40)).toBeNull();
-    expect(altScreenWheelScrollSequence(st, -30, 0, 40)).toBe("\x1b[5~");
-    expect(st.acc).toBe(0);
-    expect(altScreenWheelScrollSequence(st, 60, 0, 40)).toBe("\x1b[6~");
+    expect(altScreenWheelScrollSequence(st, -10, 0, 40)).toBeNull();
+    expect(altScreenWheelScrollSequence(st, -15, 0, 40)).toBe("\x1b[1;5A");
+    expect(st.acc).toBe(-5);
+    expect(altScreenWheelScrollSequence(st, 65, 0, 40)).toBe("\x1b[1;5B\x1b[1;5B\x1b[1;5B");
   });
 
   it("反向滚动会重置累积量，避免来回抖动手感异常", () => {
     const st = { acc: 0 };
-    expect(altScreenWheelScrollSequence(st, -40, 0, 40)).toBeNull();
-    expect(altScreenWheelScrollSequence(st, 50, 0, 40)).toBe("\x1b[6~");
+    expect(altScreenWheelScrollSequence(st, -18, 0, 40)).toBeNull();
+    expect(altScreenWheelScrollSequence(st, 30, 0, 40)).toBe("\x1b[1;5B");
   });
 
-  it("支持行/页模式的 deltaMode 缩放", () => {
+  it("单次事件最多发 12 行，支持行/页模式 deltaMode 缩放", () => {
     const st = { acc: 0 };
-    expect(altScreenWheelScrollSequence(st, -4, 1, 40)).toBe("\x1b[5~");
+    expect(altScreenWheelScrollSequence(st, -4, 1, 40)).toBe("\x1b[1;5A\x1b[1;5A\x1b[1;5A");
     const st2 = { acc: 0 };
-    expect(altScreenWheelScrollSequence(st2, 1, 2, 40)).toBe("\x1b[6~");
+    expect(altScreenWheelScrollSequence(st2, 1000, 0, 40)).toBe("\x1b[1;5B".repeat(12));
+    expect(st2.acc).toBe(0);
+    const st3 = { acc: 0 };
+    expect(altScreenWheelScrollSequence(st3, 1, 2, 40)).toBe("\x1b[1;5B".repeat(12));
   });
 });
