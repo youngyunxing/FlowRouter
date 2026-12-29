@@ -46,8 +46,20 @@ pub(crate) struct RoutingStats {
     pub decisions: u64,
     pub auto: u64,
     pub confirm: u64,
+    /// 全来源 executed 汇总（含 route_llm / followup_direct / queue_drain，按 result=="failed" 二分）
     pub executed_ok: u64,
     pub executed_failed: u64,
+    /// 仅 origin=="route_llm" 的执行成功（含 queued，与 executed_ok 同口径）/ 失败，与 decisions 同口径
+    #[serde(default)]
+    pub route_executed_ok: u64,
+    #[serde(default)]
+    pub route_executed_failed: u64,
+    /// 统一会话定向追问 followUpOnTask 直发的 executed 数（全部 result）
+    #[serde(default)]
+    pub followup_direct_executed: u64,
+    /// 队列排空投递/关单的 executed 数（全部 result）
+    #[serde(default)]
+    pub queue_drain_executed: u64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -111,6 +123,10 @@ pub(crate) fn compute_daily_rollup(date: &str, events: &[Value]) -> DailyRollup 
     let mut r_confirm = 0u64;
     let mut r_exec_ok = 0u64;
     let mut r_exec_failed = 0u64;
+    let mut r_route_exec_ok = 0u64;
+    let mut r_route_exec_failed = 0u64;
+    let mut r_followup_direct_exec = 0u64;
+    let mut r_queue_drain_exec = 0u64;
 
     let mut rule_proposed = 0u64;
     let mut rule_activated = 0u64;
@@ -207,7 +223,24 @@ pub(crate) fn compute_daily_rollup(date: &str, events: &[Value]) -> DailyRollup 
                 }
             }
             "routing.executed" => {
-                if get_str("result") == "failed" {
+                let failed = get_str("result") == "failed";
+                match get_str("origin") {
+                    crate::dispatcher::types::ORIGIN_ROUTE_LLM => {
+                        if failed {
+                            r_route_exec_failed += 1;
+                        } else {
+                            r_route_exec_ok += 1;
+                        }
+                    }
+                    crate::dispatcher::types::ORIGIN_FOLLOWUP_DIRECT => {
+                        r_followup_direct_exec += 1;
+                    }
+                    crate::dispatcher::types::ORIGIN_QUEUE_DRAIN => {
+                        r_queue_drain_exec += 1;
+                    }
+                    _ => {}
+                }
+                if failed {
                     r_exec_failed += 1;
                 } else {
                     r_exec_ok += 1;
@@ -274,6 +307,10 @@ pub(crate) fn compute_daily_rollup(date: &str, events: &[Value]) -> DailyRollup 
             confirm: r_confirm,
             executed_ok: r_exec_ok,
             executed_failed: r_exec_failed,
+            route_executed_ok: r_route_exec_ok,
+            route_executed_failed: r_route_exec_failed,
+            followup_direct_executed: r_followup_direct_exec,
+            queue_drain_executed: r_queue_drain_exec,
         },
         rules: RuleStats {
             proposed: rule_proposed,
@@ -356,7 +393,10 @@ mod tests {
             json!({"ts": ts, "kind": "feedback.correction", "domain": "feedback", "data": {"category":"other"}}),
             json!({"ts": ts, "kind": "routing.decision", "domain": "routing", "data": {"outcome":"auto"}}),
             json!({"ts": ts, "kind": "routing.decision", "domain": "routing", "data": {"outcome":"confirm"}}),
-            json!({"ts": ts, "kind": "routing.executed", "domain": "routing", "data": {"result":"failed"}}),
+            json!({"ts": ts, "kind": "routing.executed", "domain": "routing", "data": {"result":"failed","origin":"route_llm"}}),
+            json!({"ts": ts, "kind": "routing.executed", "domain": "routing", "data": {"result":"sent","origin":"followup_direct"}}),
+            json!({"ts": ts, "kind": "routing.executed", "domain": "routing", "data": {"result":"sent","origin":"queue_drain"}}),
+            json!({"ts": ts, "kind": "routing.executed", "domain": "routing", "data": {"result":"failed","origin":"queue_drain"}}),
         ]
     }
 
@@ -392,11 +432,28 @@ mod tests {
         assert_eq!(r1.routing.decisions, 2);
         assert_eq!(r1.routing.auto, 1);
         assert_eq!(r1.routing.confirm, 1);
-        assert_eq!(r1.routing.executed_failed, 1);
+        assert_eq!(r1.routing.executed_failed, 2);
+        assert_eq!(r1.routing.executed_ok, 2);
+        assert_eq!(r1.routing.route_executed_ok, 0);
+        assert_eq!(r1.routing.route_executed_failed, 1);
+        assert_eq!(r1.routing.followup_direct_executed, 1);
+        assert_eq!(r1.routing.queue_drain_executed, 2);
         assert_eq!(r1.top_errors.len(), 2);
         assert_eq!(r1.top_errors[0].signature, "es_a");
         assert_eq!(r1.top_errors[1].signature, "es_b");
-        assert_eq!(r1.event_count, 16);
+        assert_eq!(r1.event_count, 19);
+    }
+
+    #[test]
+    fn routing_stats_deserializes_legacy_json_without_origin_fields() {
+        let legacy = json!({
+            "decisions": 3, "auto": 3, "confirm": 0, "executedOk": 5, "executedFailed": 0
+        });
+        let parsed: RoutingStats = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed.executed_ok, 5);
+        assert_eq!(parsed.route_executed_ok, 0);
+        assert_eq!(parsed.followup_direct_executed, 0);
+        assert_eq!(parsed.queue_drain_executed, 0);
     }
 
     #[test]

@@ -113,7 +113,13 @@
 | kind | 触发 | data 关键字段 |
 |---|---|---|
 | `routing.decision` | 后端 `dispatcher_decide` 完成一次路由决策（含 clarify / 超时拒绝） | `requestId, channel:"desktop"\|"feishu", candidateCount, chosenAction:"continue_active"\|"resume_inactive"\|"fork"\|"create_new"\|"clarify", targetTaskId?, targetProjectId?, confidence, difficulty?, risk?, modelTier?, modelId?, routerModel?, latencyMs, explicitRule:"mention"\|"slash"\|"sticky"\|null, outcome:"auto"\|"confirm", blockReason?`（`blockReason` 如 `"router_timeout"\|"low_confidence"\|"untrusted_dir"\|"process_alive"`） |
-| `routing.executed` | 前端 `useDispatcher` 执行完一个动作或入队/挂起 | `requestId, action, targetTaskId, targetProjectId, result:"sent"\|"resumed_with_prompt"\|"created"\|"collab_started"\|"queued"\|"blocked_input_required"\|"need_trust"\|"need_reconnect"\|"failed", queuePosition?, error?（脱敏截断）, durationMs` |
+| `routing.executed` | 前端 `useDispatcher` 执行完一个动作或入队/挂起 | `requestId, action, targetTaskId, targetProjectId, result:"sent"\|"resumed_with_prompt"\|"created"\|"collab_started"\|"queued"\|"blocked_input_required"\|"need_trust"\|"need_reconnect"\|"failed", origin:"route_llm"\|"followup_direct"\|"queue_drain"（必填，catalog 强校验枚举）, channel, queuePosition?, error?（脱敏截断）, durationMs` |
+
+> **`routing.executed` 的 `origin` 口径（2026-12-29 新增，解释 `executed` 条数多于 `decision`）**：
+> - `route_llm`：来自本轮 `dispatcher_decide` 决策的执行（含用户确认后 `confirmAction` 与远程预决策 `executeRemotePrecomputedDecision` 执行；初始入队 `result:"queued"` 也归此列）。与 `routing.decision` 同口径，计算路由转化漏斗时用 `routeExecutedOk` / `routeExecutedFailed` 对比 `decisions`。
+> - `followup_direct`：统一会话「回复继续处理」`followUpOnTask` 定向追问（`requestId` 以 `fu_` 开头），设计上绕过 `dispatcher_decide` 直接发指定 `taskId`，**不产生本轮 `routing.decision`**。
+> - `queue_drain`：排队项在目标空闲后由 `startDrainOne` / `startResumeDrainOne` / `deliverQueuedItemViaNewTask` 排空投递或关单时写入。**同一 `requestId` 会先有一条 `result:"queued"` 的 `executed`，排空成功后再有一条 `origin:"queue_drain"`、`result:"sent"`（或 `created`/`resumed_with_prompt`/`failed`）的 `executed`**，做请求数统计需按 `requestId` 去重或只看非 `queue_drain` 事件。
+> - 日聚合 `DailyRollup.routing` 保留全来源汇总 `executedOk`/`executedFailed`（按 `result=="failed"` 计 failed、其余计 ok 的旧语义不变），另增 `routeExecutedOk`/`routeExecutedFailed`（仅统计 `origin=="route_llm"`，同样按 `result=="failed"` 二分，含 `queued`）与 `followupDirectExecuted`/`queueDrainExecuted`（对应 `origin` 的全部事件数）。若要算「真正下发到会话成功」而非入队成功，按原始事件 `result`（`sent`/`created`/`resumed_with_prompt`/`collab_started`）过滤。
 | `routing.sticky_followup` | 5 分钟跟进命中（后端在 `routing.decision` 里已带 `explicitRule:"sticky"`，本 kind 可不重复发或仅做便捷过滤） | `requestId, fromRequestId, action` |
 | `routing.feedback` | 用户对路由结果改派 / 新建 / 纠正 / 撤销跳转 | `requestId, correction:"reassign"\|"new_session"\|"edit_prompt"\|"revert_jump"` |
 | `routing.navigated` | 自动跳转结果（前端） | `requestId, action, targetProjectId?, targetTaskId?, elapsedMs, blockedReason?:"user_navigated"\|"window_hidden"\|"clarify"\|"auto_jump_disabled"` |

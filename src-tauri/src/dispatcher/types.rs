@@ -13,6 +13,16 @@ pub(crate) const ACT_STEER_COLLAB: &str = "steer_collab";
 pub(crate) const VALID_ACTIONS: [&str; 7] =
     [ACT_CONTINUE, ACT_RESUME, ACT_FORK, ACT_NEW, ACT_CLARIFY, ACT_COMMIT, ACT_STEER_COLLAB];
 
+/// `routing.executed` 来源标签（与前端 `ExecutionOrigin` 联合类型一致，catalog 共用本表校验）：
+/// - `route_llm`：本轮 `dispatcher_decide` 决策（含确认后执行、远程预决策）；
+/// - `followup_direct`：统一会话「回复继续处理」`followUpOnTask` 绕过 LLM 的定向追问；
+/// - `queue_drain`：排队项在排空阶段的投递/关单事件（同一 requestId 入队时可能已有一条 `queued`）。
+pub(crate) const ORIGIN_ROUTE_LLM: &str = "route_llm";
+pub(crate) const ORIGIN_FOLLOWUP_DIRECT: &str = "followup_direct";
+pub(crate) const ORIGIN_QUEUE_DRAIN: &str = "queue_drain";
+pub(crate) const VALID_EXECUTION_ORIGINS: [&str; 3] =
+    [ORIGIN_ROUTE_LLM, ORIGIN_FOLLOWUP_DIRECT, ORIGIN_QUEUE_DRAIN];
+
 #[derive(Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct DispatchRequest {

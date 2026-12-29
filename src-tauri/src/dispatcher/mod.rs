@@ -39,7 +39,7 @@ use self::router::{
 };
 use self::types::{
     DispatchFollowupContext, DispatchRequest, RouteDecision, ACT_CLARIFY, ACT_NEW, ACT_STEER_COLLAB,
-    VALID_ACTIONS,
+    VALID_ACTIONS, VALID_EXECUTION_ORIGINS,
 };
 
 pub(crate) const FOLLOWUP_CONTEXT_WINDOW_MS: i64 = 15 * 60 * 1000;
@@ -549,6 +549,8 @@ pub struct RecordExecutionInput {
     pub request_id: String,
     pub action: String,
     pub result: String,
+    /// 执行来源（`route_llm` / `followup_direct` / `queue_drain`），必填且白名单校验，区分本轮 LLM 决策与直发/补投
+    pub origin: String,
     #[serde(default)]
     pub target_task_id: Option<String>,
     #[serde(default)]
@@ -575,13 +577,13 @@ pub struct RouteAck {
     pub ok: bool,
 }
 
-#[tauri::command]
-pub async fn dispatcher_record_execution(
-    input: RecordExecutionInput,
-) -> Result<RouteAck, String> {
+fn validate_execution_input(input: &RecordExecutionInput) -> Result<(), String> {
     validate_id_component(&input.request_id)?;
     if !VALID_ACTIONS.contains(&input.action.as_str()) {
         return Err(format!("invalid action in record_execution: {}", input.action));
+    }
+    if !VALID_EXECUTION_ORIGINS.contains(&input.origin.as_str()) {
+        return Err(format!("invalid origin in record_execution: {}", input.origin));
     }
     if input.result.is_empty()
         || input.result.chars().count() > 40
@@ -589,6 +591,14 @@ pub async fn dispatcher_record_execution(
     {
         return Err("invalid result tag in record_execution".to_string());
     }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn dispatcher_record_execution(
+    input: RecordExecutionInput,
+) -> Result<RouteAck, String> {
+    validate_execution_input(&input)?;
 
     tokio::task::spawn_blocking(move || {
         let channel = input
@@ -602,6 +612,7 @@ pub async fn dispatcher_record_execution(
         exec_map.insert("requestId".into(), serde_json::json!(input.request_id));
         exec_map.insert("action".into(), serde_json::json!(input.action));
         exec_map.insert("result".into(), serde_json::json!(input.result));
+        exec_map.insert("origin".into(), serde_json::json!(input.origin));
         exec_map.insert("channel".into(), serde_json::json!(channel));
         if let Some(ref t) = input.target_task_id {
             exec_map.insert("targetTaskId".into(), serde_json::json!(t));
@@ -724,6 +735,7 @@ mod tests {
             "requestId": "req-1",
             "action": "continue_active",
             "result": "queued",
+            "origin": "route_llm",
             "targetTaskId": "t1",
             "targetProjectId": "p1",
             "durationMs": 12,
@@ -731,9 +743,42 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(input.request_id, "req-1");
+        assert_eq!(input.origin, "route_llm");
         assert_eq!(input.queue_position, Some(2));
         assert_eq!(input.duration_ms, Some(12));
         assert_eq!(input.channel, None, "未传 channel 时兼容反序列化，落遥测默认 desktop");
+        assert!(validate_execution_input(&input).is_ok());
+    }
+
+    #[test]
+    fn record_execution_origin_is_required_and_whitelisted() {
+        let missing: Result<RecordExecutionInput, _> = serde_json::from_value(serde_json::json!({
+            "requestId": "req-2",
+            "action": "continue_active",
+            "result": "sent"
+        }));
+        assert!(missing.is_err(), "origin 为必填字段，缺失必须反序列化失败");
+
+        for good in VALID_EXECUTION_ORIGINS {
+            let input: RecordExecutionInput = serde_json::from_value(serde_json::json!({
+                "requestId": "req-3",
+                "action": "continue_active",
+                "result": "sent",
+                "origin": good,
+            }))
+            .unwrap();
+            assert!(validate_execution_input(&input).is_ok(), "合法 origin 应通过：{good}");
+        }
+        for bad in ["", "llm", "follow_up", "ROUTE_LLM"] {
+            let input: RecordExecutionInput = serde_json::from_value(serde_json::json!({
+                "requestId": "req-4",
+                "action": "continue_active",
+                "result": "sent",
+                "origin": bad,
+            }))
+            .unwrap();
+            assert!(validate_execution_input(&input).is_err(), "非法 origin 必须拒绝：{bad:?}");
+        }
     }
 
     #[test]

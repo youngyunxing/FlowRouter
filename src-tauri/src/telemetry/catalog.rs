@@ -52,7 +52,7 @@ pub(crate) static CATALOG: &[CatalogEntry] = &[
     entry!("task.cancelled", "task", ["stage"]),
     // ── routing ──
     entry!("routing.decision", "routing", ["requestId", "chosenAction", "confidence", "outcome"]),
-    entry!("routing.executed", "routing", ["requestId", "action", "result"]),
+    entry!("routing.executed", "routing", ["requestId", "action", "result", "origin"]),
     entry!("routing.sticky_followup", "routing", ["requestId", "action"]),
     entry!("routing.feedback", "routing", ["requestId", "correction"]),
     entry!("routing.navigated", "routing", ["requestId", "action"]),
@@ -142,6 +142,12 @@ pub(crate) fn validate(kind: &str, data: &Value) -> Result<(), String> {
                 return Err(format!("invalid feedback.ui rating: {rating:?}"));
             }
         }
+        "routing.executed" => {
+            let origin = obj.get("origin").and_then(Value::as_str).unwrap_or("");
+            if !crate::dispatcher::types::VALID_EXECUTION_ORIGINS.contains(&origin) {
+                return Err(format!("invalid routing.executed origin: {origin:?}"));
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -216,6 +222,11 @@ mod tests {
                 serde_json::json!({"requestId":"r1","chosenAction":"create_new","confidence":0.9,"outcome":"auto"}),
                 serde_json::json!({"requestId":"r1"}),
             ),
+            (
+                "routing.executed",
+                serde_json::json!({"requestId":"r1","action":"continue_active","result":"sent","origin":"followup_direct"}),
+                serde_json::json!({"requestId":"r1","action":"continue_active","result":"sent"}),
+            ),
         ];
         for (kind, good, bad) in cases {
             assert!(validate(kind, &good).is_ok(), "{kind} good payload failed");
@@ -227,5 +238,17 @@ mod tests {
         )
         .is_err());
         assert!(validate("task.finished", &serde_json::json!({"status": null})).is_err());
+        assert!(validate(
+            "routing.executed",
+            &serde_json::json!({"requestId":"r1","action":"continue_active","result":"sent","origin":"bogus"})
+        )
+        .is_err());
+        for origin in crate::dispatcher::types::VALID_EXECUTION_ORIGINS {
+            assert!(validate(
+                "routing.executed",
+                &serde_json::json!({"requestId":"r1","action":"continue_active","result":"sent","origin":origin})
+            )
+            .is_ok());
+        }
     }
 }

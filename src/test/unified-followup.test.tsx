@@ -80,6 +80,9 @@ describe("DispatchExecutor.followUpOnTask：定向追问原会话、连续追问
     expect(h.sentInputs[0].taskId).toBe("t-a");
     expect(h.sentInputs[0].data).toContain("阈值改成 5% 试试");
     expect(h.sentInputs.some((x) => x.data === "\r")).toBe(true);
+    expect(h.deps.recordExecution).toHaveBeenCalledWith(
+      expect.objectContaining({ action: "continue_active", result: "sent", origin: "followup_direct" }),
+    );
 
     const queuedEv = h.events.find((e) => e.kind === "queued");
     const delivEv = h.events.find((e) => e.kind === "delivered");

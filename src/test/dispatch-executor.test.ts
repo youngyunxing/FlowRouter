@@ -708,3 +708,61 @@ describe("idle auto-sleep queue resume", () => {
     expect(s.sentInputs.map((x) => x.data)).toEqual([`${PASTE_START}排队事情2${PASTE_END}`, "\r"]);
   });
 });
+
+describe("routing.executed origin 与空壳任务拦截前端契约", () => {
+  test("本轮 LLM 路由派发：executed 带 origin=route_llm", async () => {
+    const s = setup([makeTask("t1")], () => makeDecision({ cleanPrompt: "补一下单测" }));
+    const p = s.executor.submitPrompt("帮我补一下单测");
+    await s.clock.advance(300);
+    await p;
+    expect(s.records).toHaveLength(1);
+    expect(s.records[0]).toMatchObject({ action: "continue_active", result: "sent", origin: "route_llm", channel: "desktop" });
+  });
+
+  test("定向追问入队后由队列排空：初始 queued 为 route_llm，排空送达为 queue_drain 且共用同一 requestId", async () => {
+    const s = setup([makeTask("t1", { status: "running" })], () => makeDecision({ cleanPrompt: "排队的需求" }));
+    const p = s.executor.submitPrompt("排队的需求");
+    await s.clock.advance(200);
+    await p;
+    expect(s.records).toHaveLength(1);
+    expect(s.records[0]).toMatchObject({ result: "queued", origin: "route_llm" });
+    const rid = s.records[0].requestId as string;
+
+    setStatus(s.state, "t1", "idle");
+    s.executor.onTasksChanged(s.state.tasks);
+    await s.clock.advance(500);
+    await settle();
+
+    expect(s.records.length).toBeGreaterThanOrEqual(2);
+    const drained = s.records.find((r) => r.origin === "queue_drain");
+    expect(drained).toBeDefined();
+    expect(drained).toMatchObject({ result: "sent", action: "continue_active", requestId: rid });
+  });
+
+  test("定向追问在会话忙碌入队（不经过 decide）：初始入队 executed 带 origin=followup_direct", async () => {
+    const s = setup([makeTask("t1", { status: "running" })], () => makeDecision());
+    const res = await s.executor.followUpOnTask("t1", "补充一句");
+    expect(res.ok).toBe(true);
+    expect(s.deps.decide).not.toHaveBeenCalled();
+    expect(s.records).toHaveLength(1);
+    expect(s.records[0]).toMatchObject({ result: "queued", origin: "followup_direct" });
+  });
+
+  test("ambiguous_tiny_input 澄清决策不建任务、不写 executed、桌面进入确认态并展示友好提示", async () => {
+    const s = setup(
+      [makeTask("t1")],
+      () => makeDecision({ action: "clarify", taskId: undefined, projectId: undefined, autoExecute: false, confidence: 0, blockReason: "ambiguous_tiny_input", reason: "你只发了一个简短字符", cleanPrompt: "1" }),
+    );
+    const p = s.executor.submitPrompt("1");
+    await s.clock.advance(100);
+    await p;
+
+    expect(s.deps.createTask).not.toHaveBeenCalled();
+    expect(s.createCalls).toHaveLength(0);
+    expect(s.sentInputs).toHaveLength(0);
+    expect(s.records).toHaveLength(0);
+    const snap = s.executor.getSnapshot();
+    expect(snap.phase).toBe("confirm");
+    expect(snap.decision?.blockReason).toBe("ambiguous_tiny_input");
+  });
+});

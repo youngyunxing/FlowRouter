@@ -386,11 +386,15 @@ export interface CommitMergeReport {
   summary: string;
 }
 
+/** `routing.executed` 来源：本轮路由决策 / 统一会话定向追问（绕过 LLM）/ 队列排空投递 */
+export type ExecutionOrigin = "route_llm" | "followup_direct" | "queue_drain";
+
 /** `dispatcher_record_execution` 输入（对应后端 `RecordExecutionInput`） */
 export interface RecordExecutionInput {
   requestId: string;
   action: RouteAction;
   result: string;
+  origin: ExecutionOrigin;
   targetTaskId?: string | null;
   targetProjectId?: string | null;
   durationMs?: number | null;

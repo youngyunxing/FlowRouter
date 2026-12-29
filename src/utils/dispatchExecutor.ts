@@ -1,5 +1,6 @@
 import type {
   DispatchRequest,
+  ExecutionOrigin,
   LocalClaudeSession,
   ModelPolicy,
   ModelTier,
@@ -110,6 +111,7 @@ type RouteCtx = {
   prevView: ViewSnapshot;
   userConfirmed: boolean;
   channel: string;
+  origin: ExecutionOrigin;
   remote?: RemoteExecContext;
   /** 静默定向续聊（统一会话记录「回复继续处理」）：不跳屏、不弹跳转浮条/确认卡、不弹 toast，结果写回时间线记录 */
   quiet?: boolean;
@@ -504,6 +506,7 @@ export class DispatchExecutor {
           prevView: job.prevView,
           userConfirmed: false,
           channel: job.channel,
+          origin: "route_llm",
         };
         // 异步派发：执行/新建/唤醒/排队不阻塞后续需求的路由判断
         void this.runRoute(d, job.item.prompt, ctx)
@@ -542,6 +545,7 @@ export class DispatchExecutor {
         prevView: this.deps.getCurrentView(),
         userConfirmed: true,
         channel: remote.channel === "wechat" ? "wechat" : "feishu",
+        origin: "route_llm",
         remote,
       });
     } catch (err) {
@@ -617,6 +621,7 @@ export class DispatchExecutor {
       prevView: this.deps.getCurrentView(),
       userConfirmed: true,
       channel: "desktop",
+      origin: "followup_direct",
       quiet: true,
       errorOut,
     };
@@ -656,11 +661,12 @@ export class DispatchExecutor {
       const action = kind === "resume" ? "resume_inactive" : "continue_active";
       d = { ...base, action, taskId: tid, projectId: t?.projectId ?? opts.candidate?.projectId ?? base.projectId, autoExecute: true };
     }
-    const ctx = {
+    const ctx: RouteCtx = {
       startEpoch: this.deps.getUserNavEpoch(),
       prevView: this.deps.getCurrentView(),
       userConfirmed: true,
       channel: "desktop",
+      origin: "route_llm",
     };
     const promptForRun = this.promptByRequestId.get(base.requestId) ?? this.snap.lastSubmittedPrompt;
     this.removeConfirm(base.requestId);
@@ -808,7 +814,8 @@ export class DispatchExecutor {
         targetProjectId: d.projectId ?? undefined,
         durationMs: this.timing.now() - startedAt,
         ...(ok ? {} : { error: message }),
-        channel: ctx.channel});
+        channel: ctx.channel,
+        origin: ctx.origin});
       if (ctx.channel === "desktop" && ctx.quiet) {
         // 静默追问模式下只回写状态，不打扰
       }
@@ -839,7 +846,8 @@ export class DispatchExecutor {
         result: ok ? "sent" : "failed",
         durationMs: this.timing.now() - startedAt,
         ...(ok ? {} : { error: replyText }),
-        channel: ctx.channel});
+        channel: ctx.channel,
+        origin: ctx.origin});
       this.notifyChannel(ctx, ok ? "已转给协同总控" : replyText, ok ? "info" : "warning");
       this.patchChannel(ctx, { phase: "done", decision: null, lastMessage: replyText, lastTone: ok ? "info" : "warning" });
       return;
@@ -873,7 +881,8 @@ export class DispatchExecutor {
               result: "collab_started",
               targetProjectId: collabPid,
               durationMs: this.timing.now() - collabStartedAt,
-              channel: ctx.channel});
+              channel: ctx.channel,
+              origin: ctx.origin});
             this.reportRemote(ctx.remote, { status: "immediate", kind: "collab", message: "已自动进入多模型协同（Planner → 执行 → 交叉 Reviewer），结果与进度可在右侧统一会话记录和底部协同卡查看。" });
             this.emitActivity({
               kind: "auto_collab",
@@ -942,7 +951,7 @@ export class DispatchExecutor {
     }
     if (!newTaskId) {
       this.reportRemote(ctx.remote, { status: "immediate", kind: "failed", projectId: pid, message: "新建会话失败：目标目录可能还没通过 Claude Code 信任确认，请先在桌面打开该项目确认信任后重发。" });
-      await this.safeRecord({ requestId: d.requestId, action: "create_new", result: "failed", targetProjectId: pid, durationMs: this.timing.now() - startedAt, error: errorMsg ?? "创建任务失败", channel: ctx.channel });
+      await this.safeRecord({ requestId: d.requestId, action: "create_new", result: "failed", targetProjectId: pid, durationMs: this.timing.now() - startedAt, error: errorMsg ?? "创建任务失败", channel: ctx.channel, origin: ctx.origin });
       this.patchChannel(ctx, { phase: "error", lastMessage: "新建会话失败，请检查项目目录或权限设置。", lastTone: "error" });
       this.notifyChannel(ctx, "新建会话失败，请检查项目目录或权限设置。", "error");
       return;
@@ -1015,7 +1024,7 @@ export class DispatchExecutor {
       if (!ok) {
         if (ctx.errorOut) ctx.errorOut.error = "未发送：唤醒该会话失败（窗口隐藏或终端未就绪），请打开该会话后重发。";
         this.reportRemote(ctx.remote, { status: "immediate", kind: "failed", targetTaskId: tid, projectId: fresh.projectId, message: "唤醒旧会话失败，请在桌面打开该会话手动点「恢复」后重试。" });
-        await this.safeRecord({ requestId: d.requestId, action: "resume_inactive", result: "failed", targetTaskId: tid, targetProjectId: fresh.projectId, durationMs: this.timing.now() - startedAt, error: "恢复会话失败" , channel: ctx.channel });
+        await this.safeRecord({ requestId: d.requestId, action: "resume_inactive", result: "failed", targetTaskId: tid, targetProjectId: fresh.projectId, durationMs: this.timing.now() - startedAt, error: "恢复会话失败" , channel: ctx.channel, origin: ctx.origin });
         this.patchChannel(ctx, { phase: "error", lastMessage: "唤醒会话失败，请打开该会话后手动点「恢复」。", lastTone: "error" });
         this.notifyChannel(ctx, "唤醒会话失败，请手动恢复重试。", "error");
         return;
@@ -1031,7 +1040,7 @@ export class DispatchExecutor {
       if (r.result !== "sent") {
         if (ctx.errorOut) ctx.errorOut.error = "未发送：写入前该会话弹出权限/提问菜单，为避免误选未写入终端，请处理后再发。";
         this.reportRemote(ctx.remote, { status: "immediate", kind: "input_required", targetTaskId: tid, projectId: fresh!.projectId, message: `目标会话「${this.taskLabel(tid)}」正在等待权限确认或回答，为避免误选菜单本条暂未写入。` });
-        await this.safeRecord({ requestId: d.requestId, action: "continue_active", result: r.result, targetTaskId: tid, targetProjectId: fresh!.projectId, durationMs: this.timing.now() - startedAt , channel: ctx.channel });
+        await this.safeRecord({ requestId: d.requestId, action: "continue_active", result: r.result, targetTaskId: tid, targetProjectId: fresh!.projectId, durationMs: this.timing.now() - startedAt , channel: ctx.channel, origin: ctx.origin });
         this.patchChannel(ctx, {
           phase: "confirm",
           decision: { ...d, action: "continue_active", taskId: tid, autoExecute: false, blockReason: "target_input_required" },
@@ -1049,7 +1058,7 @@ export class DispatchExecutor {
 
     if (kind === "queue") {
       const pos = this.enqueueItem({ requestId: d.requestId, prompt: clean, taskId: tid, projectId: fresh!.projectId, channel: ctx.channel, remote: ctx.remote });
-      await this.safeRecord({ requestId: d.requestId, action: "continue_active", result: "queued", targetTaskId: tid, targetProjectId: fresh!.projectId, queuePosition: pos, durationMs: this.timing.now() - startedAt , channel: ctx.channel });
+      await this.safeRecord({ requestId: d.requestId, action: "continue_active", result: "queued", targetTaskId: tid, targetProjectId: fresh!.projectId, queuePosition: pos, durationMs: this.timing.now() - startedAt , channel: ctx.channel, origin: ctx.origin });
       const title = this.taskLabel(tid);
       this.patchChannel(ctx, { phase: "done", lastMessage: `已加入排队（第 ${pos} 位），目标会话空闲后自动发送。`, lastTone: "info" });
       if (ctx.channel === "desktop") {
@@ -1078,7 +1087,7 @@ export class DispatchExecutor {
       });
       const result = kind === "input_required" ? "blocked_input_required" : "need_reconnect";
       const block = kind === "input_required" ? "target_input_required" : "process_alive";
-      await this.safeRecord({ requestId: d.requestId, action: "continue_active", result, targetTaskId: tid, targetProjectId: fresh?.projectId , channel: ctx.channel });
+      await this.safeRecord({ requestId: d.requestId, action: "continue_active", result, targetTaskId: tid, targetProjectId: fresh?.projectId , channel: ctx.channel, origin: ctx.origin });
       this.patchChannel(ctx, {
         phase: "confirm",
         decision: { ...d, action: "continue_active", taskId: tid, autoExecute: false, blockReason: block },
@@ -1091,7 +1100,7 @@ export class DispatchExecutor {
 
     if (ctx.errorOut) ctx.errorOut.error = "未发送：目标会话不存在或已取消。";
     this.reportRemote(ctx.remote, { status: "immediate", kind: "failed", targetTaskId: tid, message: "目标会话不存在或已取消，未能发送，请换会话或重发需求。" });
-    await this.safeRecord({ requestId: d.requestId, action: "continue_active", result: "failed", targetTaskId: tid, error: "目标会话不存在或已取消" , channel: ctx.channel });
+    await this.safeRecord({ requestId: d.requestId, action: "continue_active", result: "failed", targetTaskId: tid, error: "目标会话不存在或已取消" , channel: ctx.channel, origin: ctx.origin });
     this.patchChannel(ctx, { phase: "confirm", decision: { ...d, action: "clarify", autoExecute: false, blockReason: "target_missing" }, lastMessage: "目标会话不存在或已取消。", lastTone: "warning" });
   }
 
@@ -1139,7 +1148,8 @@ export class DispatchExecutor {
       durationMs: opts.durationMs,
       navigated: gate.jump,
       ...(gate.jump || ctx.quiet ? {} : { blockedReason: gate.blockedReason ?? "auto_jump_disabled" }),
-      channel: ctx.channel});
+      channel: ctx.channel,
+      origin: ctx.origin});
     if (ctx.quiet) {
       if (ctx.channel === "desktop") {
         this.patch({ phase: "idle", decision: null, lastMessage: `已交给「${this.taskLabel(taskId)}」继续处理`, lastTone: "info" });
@@ -1307,6 +1317,7 @@ export class DispatchExecutor {
       targetTaskId: newTaskId,
       targetProjectId: projectId,
       channel: item.channel ?? "desktop",
+      origin: "queue_drain",
     });
     this.reportRemote(item.remote, {
       status: "sent",
@@ -1360,6 +1371,7 @@ export class DispatchExecutor {
               targetProjectId: item.projectId,
               durationMs: this.timing.now() - startedAt,
               channel: item.channel ?? "desktop",
+              origin: "queue_drain",
             });
             if ((item.channel ?? "desktop") === "desktop") {
               this.deps.notify(`会话已自动休眠退出，已唤醒并继续处理排队消息：「${item.label}」`, "success");
@@ -1412,7 +1424,7 @@ export class DispatchExecutor {
             this.emitActivity({ kind: "delivered", requestId: item.requestId, prompt: item.prompt, taskId: tid, projectId: item.projectId, taskLabel: item.label });
             this.reportRemote(item.remote, { status: "sent", targetTaskId: tid, projectId: item.projectId, message: "排队消息已发送到会话" });
             armDrainLatch();
-            await this.safeRecord({ requestId: item.requestId, action: "continue_active", result: "sent", targetTaskId: tid, targetProjectId: item.projectId, durationMs: this.timing.now() - startedAt, channel: item.channel ?? "desktop" });
+            await this.safeRecord({ requestId: item.requestId, action: "continue_active", result: "sent", targetTaskId: tid, targetProjectId: item.projectId, durationMs: this.timing.now() - startedAt, channel: item.channel ?? "desktop", origin: "queue_drain" });
             // 排队排空不自动跳屏（避免几分钟后用户看别的东西时被拽走），只温和提示。
             if ((item.channel ?? "desktop") === "desktop") this.deps.notify(`排队消息已发送到「${item.label}」`, "success");
             return;
@@ -1445,7 +1457,7 @@ export class DispatchExecutor {
             replyText: "未自动送达：多次尝试仍被权限/提问确认或终端状态拦截，已停止自动重试。请处理确认后点下方「回复继续处理」重发。",
           });
           this.reportRemote(item.remote, { status: "immediate", kind: "input_required", targetTaskId: tid, projectId: item.projectId, message: `排队消息「${item.label}」因目标会话权限/提问确认未解除或终端未写入未能送达，已停止自动重试；请先处理确认后重发。` });
-          await this.safeRecord({ requestId: item.requestId, action: "continue_active", result: "failed", targetTaskId: tid, targetProjectId: item.projectId, durationMs: this.timing.now() - startedAt, error: "排队写入未送达（目标权限确认未解除或终端拒写）", channel: item.channel ?? "desktop" });
+          await this.safeRecord({ requestId: item.requestId, action: "continue_active", result: "failed", targetTaskId: tid, targetProjectId: item.projectId, durationMs: this.timing.now() - startedAt, error: "排队写入未送达（目标权限确认未解除或终端拒写）", channel: item.channel ?? "desktop", origin: "queue_drain" });
           if ((item.channel ?? "desktop") === "desktop") this.deps.notify(`排队消息未能自动提交到「${item.label}」，请处理权限/提问确认后重发`, "warning");
         });
       } finally {
