@@ -1163,13 +1163,15 @@ fn claude_assistant_blocks(blocks: &[serde_json::Value]) -> Vec<SessionContent> 
 
 // ── 会话摘要提取（供任务命名等上下文感知功能复用） ─────────────────────────────
 
-/// 摘要提取允许读取的最大会话文件尺寸。超过该值直接返回 None，
-/// 防止 100MB+ 长会话把整文件载入内存。
-const MAX_SESSION_BYTES_FOR_SUMMARY: u64 = 50 * 1024 * 1024;
+/// 摘要提取采用「头窗 + 尾窗」有界字节窗口读取：无论会话 JSONL 是 5MB 还是 150MB，
+/// 都绝不整文件载入内存，也绝不因文件过大直接放弃交接摘要。
+const SUMMARY_HEAD_WINDOW_BYTES: u64 = 512 * 1024;
+const SUMMARY_TAIL_WINDOW_BYTES: u64 = 4 * 1024 * 1024;
+const SUMMARY_WINDOW_TOTAL_BYTES: u64 = SUMMARY_HEAD_WINDOW_BYTES + SUMMARY_TAIL_WINDOW_BYTES;
 
-/// 摘要提取允许处理的最大行数。超过后只取头/尾各 `MAX_SESSION_LINES_FOR_SUMMARY / 2` 行，
-/// 中间整段丢弃，避免 50MB 文件×几 MB JSON 行导致解析阶段峰值内存爆炸。
+/// 小文件流式读取时的最大行数（头/尾各一半）；大文件字节窗口另受每侧最大行数约束，防超密短行撑爆内存。
 const MAX_SESSION_LINES_FOR_SUMMARY: usize = 20_000;
+const SUMMARY_WINDOW_MAX_LINES_PER_SIDE: usize = 3_000;
 
 /// 校验前端传入的 session_path 是否合法：
 /// - 必须绝对路径且文件存在
@@ -1571,41 +1573,86 @@ mod task_facts_tests {
     }
 }
 
+/// 有界读取摘要源行：小文件（≤4.5MB）沿用流式头/尾各 1 万行；超大文件只 Seek 读头 512KB + 尾 4MB，
+/// 每侧只保留含 `"message"` 的最多 3000 行（尾部丢弃首条不完整行），固定内存开销。
+fn read_summary_source_lines(session_path: &str) -> Option<Vec<String>> {
+    let metadata = std::fs::metadata(session_path).ok()?;
+    let mut file = File::open(session_path).ok()?;
+
+    if metadata.len() <= SUMMARY_WINDOW_TOTAL_BYTES {
+        let reader = BufReader::new(file);
+        let mut head: Vec<String> = Vec::new();
+        let mut tail: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+        let half = MAX_SESSION_LINES_FOR_SUMMARY / 2;
+        for line in reader.lines().map_while(Result::ok).filter(|l| !l.trim().is_empty()) {
+            if head.len() < half {
+                head.push(line);
+            } else {
+                tail.push_back(line);
+                if tail.len() > half {
+                    tail.pop_front();
+                }
+            }
+        }
+        head.extend(tail);
+        return Some(head);
+    }
+
+    let mut head_raw: Vec<u8> = Vec::new();
+    (&mut file)
+        .take(SUMMARY_HEAD_WINDOW_BYTES)
+        .read_to_end(&mut head_raw)
+        .ok()?;
+
+    let tail_start = metadata.len().saturating_sub(SUMMARY_TAIL_WINDOW_BYTES);
+    file.seek(SeekFrom::Start(tail_start)).ok()?;
+    let mut tail_raw: Vec<u8> = Vec::new();
+    (&mut file)
+        .take(SUMMARY_TAIL_WINDOW_BYTES)
+        .read_to_end(&mut tail_raw)
+        .ok()?;
+
+    let head_text = String::from_utf8_lossy(&head_raw);
+    let tail_text = String::from_utf8_lossy(&tail_raw);
+
+    let mut head: Vec<String> = head_text
+        .lines()
+        .filter(|l| l.contains("\"message\""))
+        .take(SUMMARY_WINDOW_MAX_LINES_PER_SIDE)
+        .map(str::to_string)
+        .collect();
+
+    let tail_lines: Vec<&str> = tail_text.lines().collect();
+    let skip_first = if tail_lines.is_empty() { 0 } else { 1 };
+    let tail: Vec<String> = tail_lines
+        .into_iter()
+        .skip(skip_first)
+        .filter(|l| l.contains("\"message\""))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .take(SUMMARY_WINDOW_MAX_LINES_PER_SIDE)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .map(str::to_string)
+        .collect();
+
+    head.extend(tail);
+    Some(head)
+}
+
 /// 读取并解析会话 JSONL，输出一段紧凑的纯文本摘要供 LLM 二次处理。
 /// 超出 `budget_bytes` 时按"头 + 中间省略 + 尾"裁剪。
-/// 当文件超过 `MAX_SESSION_BYTES_FOR_SUMMARY` 时返回 `None`，由调用方回退到仅 prompt 模式。
+/// 任意大小文件均可提取（>4.5MB 只读头 512KB + 尾 4MB 窗口，支持 100MB+ 超长会话交接），仅当文件不存在或提取不到对话文本时返回 `None`。
 pub(crate) fn extract_session_summary_text(
     session_path: &str,
     budget_bytes: usize,
 ) -> Option<String> {
-    let metadata = std::fs::metadata(session_path).ok()?;
-    if metadata.len() > MAX_SESSION_BYTES_FOR_SUMMARY {
+    let lines = read_summary_source_lines(session_path)?;
+    if lines.is_empty() {
         return None;
     }
-
-    // 使用 BufReader 流式读取；hard cap 行数，超过则丢弃中间段（仅留首尾各一半）。
-    use std::io::BufRead;
-    let file = File::open(session_path).ok()?;
-    let reader = BufReader::new(file);
-    let mut head: Vec<String> = Vec::new();
-    let mut tail: std::collections::VecDeque<String> = std::collections::VecDeque::new();
-    let half = MAX_SESSION_LINES_FOR_SUMMARY / 2;
-    for line in reader
-        .lines()
-        .map_while(Result::ok)
-        .filter(|l| !l.trim().is_empty())
-    {
-        if head.len() < half {
-            head.push(line);
-        } else {
-            tail.push_back(line);
-            if tail.len() > half {
-                tail.pop_front();
-            }
-        }
-    }
-    head.extend(tail);
-    let lines = head;
     let line_refs: Vec<&str> = lines.iter().map(String::as_str).collect();
 
     let messages = parse_claude_session(&line_refs);
@@ -1705,6 +1752,58 @@ fn truncate_summary_chars(s: &str, max_chars: usize) -> String {
     let mut out: String = trimmed.chars().take(max_chars).collect();
     out.push('…');
     out
+}
+
+/// 本地确定性交接底稿（零 LLM、固定窗口有界读取）：供压缩模型超时/失败时自动回退，保证「总结并分叉新会话」绝不卡死失败。
+pub(crate) fn extract_deterministic_handoff_digest(
+    session_path: &str,
+    max_user: usize,
+    max_assistant: usize,
+) -> Option<String> {
+    let lines = read_summary_source_lines(session_path)?;
+    if lines.is_empty() {
+        return None;
+    }
+    let line_refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let messages = parse_claude_session(&line_refs);
+    let is_noise = |s: &str| {
+        let t = s.trim_start();
+        t.starts_with("<local-command") || t.starts_with("<command-") || t.starts_with("Caveat:")
+    };
+    let mut users: Vec<String> = Vec::new();
+    let mut assistants: Vec<String> = Vec::new();
+    for m in &messages {
+        let Some(raw) = format_message_for_summary(m) else { continue; };
+        if m.role == "user" {
+            let body = raw.strip_prefix("[user] ").unwrap_or(&raw);
+            if !is_noise(body) {
+                users.push(body.to_string());
+            }
+        } else if m.role == "assistant" {
+            assistants.push(raw.strip_prefix("[assistant] ").unwrap_or(&raw).to_string());
+        }
+    }
+    if users.is_empty() && assistants.is_empty() {
+        return None;
+    }
+    let mut out = String::from("（本地确定性交接摘要：LLM 压缩不可用，按原会话顺序保留最近关键诉求与结论）\n");
+    if !users.is_empty() {
+        out.push_str("\n【最近的用户诉求】\n");
+        for u in users.iter().rev().take(max_user).rev() {
+            out.push_str("- ");
+            out.push_str(u);
+            out.push('\n');
+        }
+    }
+    if !assistants.is_empty() {
+        out.push_str("\n【最近的助手结论与进展】\n");
+        for a in assistants.iter().rev().take(max_assistant).rev() {
+            out.push_str("- ");
+            out.push_str(a);
+            out.push('\n');
+        }
+    }
+    Some(out)
 }
 
 // ── 会话文件工具函数 ──────────────────────────────────────────────────────────
@@ -2819,5 +2918,74 @@ mod replay_fallback_tests {
         let out = extract_session_modified_paths_from_reader(raw.as_bytes(), 10);
         assert_eq!(out, vec!["/proj/first.ts".to_string(), long_file]);
         assert_eq!(extract_session_modified_paths_from_reader(raw.as_bytes(), 0).len(), 0);
+    }
+}
+
+#[cfg(test)]
+mod summary_window_tests {
+    use super::*;
+    use crate::autonomy::store::test_support::{temp_dir, TempDirGuard};
+    use std::io::Write;
+
+    fn write_msg(f: &mut std::fs::File, role: &str, id: &str, text: &str) {
+        let v = serde_json::json!({
+            "type": role,
+            "message": { "id": id, "role": role, "content": [{ "type": "text", "text": text }] }
+        });
+        writeln!(f, "{}", v).unwrap();
+    }
+
+    #[test]
+    fn summary_extract_works_on_huge_over_50mb_jsonl_with_head_goal_and_tail_progress() {
+        let tmp: TempDirGuard = temp_dir("session-summary-huge");
+        let p = tmp.path.join("huge.jsonl");
+        let mut f = File::create(&p).unwrap();
+        write_msg(&mut f, "user", "u-head", "最初目标：给期权页面做统一 K 线比例与口径");
+        f.flush().unwrap();
+
+        // 写 >55MB 非对话填充块（超过旧版 50MB 硬上限），证明新窗口读取不再因体积放弃
+        let block = vec![b'a'; 1024 * 1024];
+        for i in 0..56 {
+            f.write_all(&block).unwrap();
+            f.write_all(b"\n").unwrap();
+            if i == 10 {
+                write_msg(&mut f, "user", "u-mid", "<local-command-stdout>ignored</local-command-stdout>");
+            }
+        }
+        write_msg(&mut f, "user", "u-tail1", "本轮要继续：把副仓合并权益和上一交易日对比也加上");
+        write_msg(&mut f, "assistant", "a-tail1", "最近结论：已完成比例尺统一，还剩副仓合并总权益对比未接");
+        f.flush().unwrap();
+        assert!(fs::metadata(&p).unwrap().len() > 55 * 1024 * 1024);
+
+        let out = extract_session_summary_text(&p.to_string_lossy(), 24_000).expect("超大文件必须仍能提取摘要，不再返回 None");
+        assert!(out.contains("最初目标"), "头窗保留最初目标：{}", &out[..out.len().min(200)]);
+        assert!(out.contains("最近结论：已完成比例尺统一"), "尾窗保留最近结论");
+        assert!(out.contains("副仓合并权益"));
+
+        let digest = extract_deterministic_handoff_digest(&p.to_string_lossy(), 8, 6).expect("确定性兜底摘要非空");
+        assert!(digest.contains("把副仓合并权益和上一交易日对比也加上"));
+        assert!(digest.contains("已完成比例尺统一"));
+        assert!(!digest.contains("local-command-stdout"), "命令回显不进交接底稿");
+
+        // 原文件字节与大小未因提取摘要发生任何改变（只读）
+        assert!(fs::metadata(&p).unwrap().len() > 55 * 1024 * 1024);
+    }
+
+    #[test]
+    fn summary_extract_small_and_empty_files_behave_cleanly() {
+        let tmp = temp_dir("session-summary-small");
+        let p = tmp.path.join("small.jsonl");
+        let mut f = File::create(&p).unwrap();
+        write_msg(&mut f, "user", "u1", "帮我查一下今天的信号");
+        write_msg(&mut f, "assistant", "a1", "今天创业板金叉，信号已推飞书");
+        f.flush().unwrap();
+        let out = extract_session_summary_text(&p.to_string_lossy(), 24_000).unwrap();
+        assert!(out.contains("帮我查一下今天的信号"));
+        assert!(out.contains("今天创业板金叉"));
+
+        let empty = tmp.path.join("empty.jsonl");
+        File::create(&empty).unwrap();
+        assert!(extract_session_summary_text(&empty.to_string_lossy(), 24_000).is_none());
+        assert!(extract_deterministic_handoff_digest(&empty.to_string_lossy(), 8, 6).is_none());
     }
 }

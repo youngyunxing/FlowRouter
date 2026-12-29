@@ -27,6 +27,7 @@ import {
   STALL_NO_PROGRESS_MS,
   INPUT_REQUIRED_GRACE_MS,
   buildQuestionWaitReason,
+  upsertCollabMergeStatusNote,
   isQuestionWaitPauseReason,
   parseCollabSessionControlIntent,
   reviewFindingsFingerprint,
@@ -407,7 +408,7 @@ export class CollabRunner {
         });
         if (res.summary) {
           this.patch(runId, null, (cur) =>
-            cur.stage === "done" ? { ...cur, statusNote: `${cur.statusNote}。${res.summary}` } : cur,
+            cur.stage === "done" ? { ...cur, statusNote: upsertCollabMergeStatusNote(cur.statusNote, res.summary) } : cur,
           );
           this.appendSteerMessage(runId, "hub", `📦 代码合并结果汇报：${res.summary}`);
         }

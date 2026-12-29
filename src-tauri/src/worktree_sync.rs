@@ -42,6 +42,10 @@ pub struct WorkspaceMergeReport {
     /// 纯文本补丁套用冲突、但经 git merge-tree 三方合并成功并落地的任务（用于透明汇报）
     #[serde(default)]
     pub three_way_merged: Vec<String>,
+    /// 内容已在当前分支 HEAD 中的来源项（其提交已被 `git merge-base --is-ancestor` 命中或快照树与 HEAD 完全一致）：
+    /// 无需再合入主工作区，也绝不应提示「说『提交』我再自动提交」。
+    #[serde(default)]
+    pub in_current_branch: Vec<String>,
     pub summary: String,
 }
 
@@ -193,6 +197,7 @@ pub(crate) fn merge_worktrees_to_main_sync(
         report.summary = "主仓库尚无可用的 HEAD commit，未自动合并（避免丢失基线）".into();
         return report;
     };
+    let main_head_tree = git_str(&root_canon, &["rev-parse", &format!("{main_head}^{{tree}}")]).ok();
 
     let mut seen_tasks: BTreeSet<&str> = BTreeSet::new();
     for t in targets {
@@ -213,12 +218,39 @@ pub(crate) fn merge_worktrees_to_main_sync(
             continue;
         }
 
+        // 若来源完整快照树已与主分支 HEAD 树完全一致（例如子会话已直接把改动 commit 进当前分支），
+        // 无需再打补丁，归入「已在当前分支」单独口径汇报，避免误导成「无文件改动」并提示去提交。
+        let wt_tree_sha = snapshot_worktree_tree(&wt, tmp_dir, &t.task_id).unwrap_or_default();
+        if !wt_tree_sha.is_empty() {
+            if let Some(head_tree) = main_head_tree.as_deref() {
+                if wt_tree_sha == head_tree {
+                    report.in_current_branch.push(t.task_id.clone());
+                    continue;
+                }
+            }
+        }
+
         // 用临时 GIT_INDEX_FILE 生成含未跟踪新文件的完整 diff（绝不再往 worker 真实 index 写 `git add -N` 占位，避免污染 status 与阻止 worktree remove）
         let base = git_str(&wt, &["merge-base", "HEAD", &main_head]).unwrap_or_else(|_| main_head.clone());
-        let patch = build_worktree_patch_with_temp_index(&wt, &base, tmp_dir, &t.task_id).unwrap_or_default();
+        let patch = if !wt_tree_sha.is_empty() {
+            git_output(&wt, &["diff", "--binary", "--full-index", &base, &wt_tree_sha])
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| o.stdout)
+                .unwrap_or_default()
+        } else {
+            build_worktree_patch_with_temp_index(&wt, &base, tmp_dir, &t.task_id).unwrap_or_default()
+        };
+        // 工作副本分支 HEAD 是否已被当前分支 HEAD 包含（只读 git merge-base --is-ancestor，不影响 apply 流程）。
+        // 若 HEAD 已被主分支包含且没有额外未提交改动，归入「已在当前分支」，绝不提示「无文件改动/去提交」。
+        let wt_head_in_main = wt_head_is_ancestor(&root_canon, &wt, &main_head);
 
         if patch.iter().all(|b| b.is_ascii_whitespace()) {
-            report.skipped_empty.push(t.task_id.clone());
+            if wt_head_in_main {
+                report.in_current_branch.push(t.task_id.clone());
+            } else {
+                report.skipped_empty.push(t.task_id.clone());
+            }
             continue;
         }
 
@@ -307,20 +339,54 @@ pub(crate) fn merge_worktrees_to_main_sync(
         });
     }
 
-    // 口径透明：区分「本次新合入」「此前已在主工作区」（整体差值重复套用会返回 0 新合入，不代表没合过），
-    // 并对未套用项列出分支名，避免用户误以为整个协同成果没进主工作区。
-    let total_targets = report.applied.len()
+    // 口径透明：区分「本次新合入工作区未提交」「此前已在主工作区」「已由子会话直接提交进当前分支/内容已在 HEAD」；
+    // 仅当主工作区此刻真有未提交改动时才提示「说『提交』我再自动提交」。
+    let has_uncommitted = git_output(&root_canon, &["status", "--porcelain"])
+        .map(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty())
+        .unwrap_or(false);
+    let head_short: String = main_head.chars().take(7).collect();
+    report.summary = format_workspace_merge_summary(&report, has_uncommitted, &head_short);
+    report
+}
+
+/// 只读判断 `wt` 的当前 HEAD commit 是否已是 `main_head` 的祖先（`git merge-base --is-ancestor`，对象库同仓共享）。
+fn wt_head_is_ancestor(root: &Path, wt: &Path, main_head: &str) -> bool {
+    let Ok(wt_head) = git_str(wt, &["rev-parse", "HEAD"]) else { return false; };
+    if wt_head.is_empty() || main_head.is_empty() {
+        return false;
+    }
+    git_output(root, &["merge-base", "--is-ancestor", &wt_head, main_head])
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+/// 纯函数：主工作区成果核对摘要（`has_uncommitted` 来自合并后真实 `git status --porcelain`）。
+fn format_workspace_merge_summary(
+    report: &WorkspaceMergeReport,
+    has_uncommitted: bool,
+    head_short: &str,
+) -> String {
+    let total = report.in_current_branch.len()
+        + report.applied.len()
         + report.skipped_already.len()
         + report.skipped_empty.len()
         + report.conflicted.len();
-    let mut summary = format!(
-        "主工作区成果核对（共核对 {total_targets} 项，未 commit，主分支 HEAD 不变）：本次新合入 {} 项、此前已在主工作区 {} 项、无文件改动 {} 项",
+    let mut s = format!(
+        "主工作区成果核对（共核对 {total} 项，当前分支 HEAD {head_short}）：本次新合入 {} 项、此前已在主工作区 {} 项",
         report.applied.len(),
         report.skipped_already.len(),
-        report.skipped_empty.len(),
     );
+    if !report.in_current_branch.is_empty() {
+        s.push_str(&format!(
+            "、已由子会话直接提交进当前分支或内容已在 HEAD 中 {} 项",
+            report.in_current_branch.len()
+        ));
+    }
+    if !report.skipped_empty.is_empty() {
+        s.push_str(&format!("、无文件改动 {} 项", report.skipped_empty.len()));
+    }
     if !report.three_way_merged.is_empty() {
-        summary.push_str(&format!("（含三方合并自动解重 {} 项）", report.three_way_merged.len()));
+        s.push_str(&format!("（其中三方合并自动解重 {} 项）", report.three_way_merged.len()));
     }
     if !report.conflicted.is_empty() {
         let branches: Vec<String> = report
@@ -329,15 +395,20 @@ pub(crate) fn merge_worktrees_to_main_sync(
             .take(3)
             .map(|c| c.branch.clone())
             .collect();
-        summary.push_str(&format!(
+        s.push_str(&format!(
             "；{} 项的剩余差异与主工作区局部重叠未整体套用（其主体改动可能已在主工作区；原 worktree 保留未丢代码：{}）",
             report.conflicted.len(),
             branches.join("、")
         ));
     }
-    summary.push_str("。说「提交」我再自动提交");
-    report.summary = summary;
-    report
+    if has_uncommitted {
+        s.push_str("。主工作区有未提交改动，说「提交」我再自动提交");
+    } else if !report.in_current_branch.is_empty() {
+        s.push_str("。主工作区无未提交改动，相关成果已在当前分支中，无需再提交");
+    } else {
+        s.push_str("。主工作区当前无未提交改动");
+    }
+    s
 }
 
 
@@ -1271,6 +1342,61 @@ mod tests {
         assert!(!r.ok && r.reason.as_deref().unwrap().contains("验证未通过"));
         assert!(!repo.join("extra.txt").exists(), "验证命令未通过时绝不在主工作区产生文件");
         cleanup_resolve_worktree_sync(&repo, &resolve_dir, &prep.branch);
+    }
+
+    #[test]
+    fn merge_summary_distinguishes_branch_committed_vs_uncommitted_and_commit_prompt() {
+        let tmp = temp_dir("wt-merge-summary-ancestor");
+        let repo = tmp.path.join("repo");
+        init_repo(&repo);
+        let tmp_dir = tmp.path.join("priv-tmp");
+        let wt_a = make_worktree(&repo, "worker-direct-commit");
+        let wt_b = make_worktree(&repo, "worker-uncommitted");
+
+        // 场景 A：子会话在自己的分支上 commit，并已合入/推送到主分支 HEAD（main HEAD 包含 worker HEAD）
+        fs::write(wt_a.join("from_worker_a.txt"), "done by worker A\n").unwrap();
+        ok_git(&wt_a, &["add", "."]);
+        ok_git(&wt_a, &["commit", "-m", "worker A direct commit"]);
+        ok_git(&repo, &["merge", "--no-ff", "worker-direct-commit", "-m", "merge worker A"]);
+        assert!(wt_head_is_ancestor(&repo, &wt_a, &git_str(&repo, &["rev-parse", "HEAD"]).unwrap()), "--is-ancestor 必须命中");
+
+        // 场景 B：另一个 worker 只改了文件未 commit
+        fs::write(wt_b.join("from_worker_b.txt"), "uncommitted change from worker B\n").unwrap();
+
+        let targets = vec![
+            WorktreeTarget { task_id: "wA".into(), worktree_path: wt_a.clone(), branch: "worker-direct-commit".into() },
+            WorktreeTarget { task_id: "wB".into(), worktree_path: wt_b.clone(), branch: "worker-uncommitted".into() },
+        ];
+        let r = merge_worktrees_to_main_sync(&repo, &targets, &tmp_dir);
+        assert_eq!(r.in_current_branch, vec!["wA".to_string()], "已在主分支 HEAD 的 worker 归入已在分支：{}", r.summary);
+        assert_eq!(r.applied, vec!["wB".to_string()], "未提交的 worker B 本次合入工作区：{}", r.summary);
+        assert_eq!(r.skipped_empty.len(), 0);
+        assert!(r.summary.contains("已由子会话直接提交进当前分支或内容已在 HEAD 中 1 项"), "{}", r.summary);
+        assert!(r.summary.contains("本次新合入 1 项"), "{}", r.summary);
+        assert!(r.summary.contains("主工作区有未提交改动，说「提交」我再自动提交"), "确有未提交改动才提示提交：{}", r.summary);
+
+        // 场景 C：主工作区把未提交改动也提交后，再核对一次 → 全部已在分支且无未提交改动，绝不再提示去「提交」
+        ok_git(&repo, &["add", "."]);
+        ok_git(&repo, &["commit", "-m", "commit merged worker B"]);
+        let r2 = merge_worktrees_to_main_sync(&repo, &targets, &tmp_dir);
+        assert_eq!(r2.applied.len(), 0);
+        assert_eq!(
+            r2.in_current_branch.len() + r2.skipped_already.len(),
+            2,
+            "两个 worker 改动都已在分支/工作区中（0 待合入）：{}",
+            r2.summary
+        );
+        assert!(!r2.summary.contains("说「提交」"), "无未提交改动绝不提示去提交：{}", r2.summary);
+        assert!(r2.summary.contains("无需再提交"), "{}", r2.summary);
+
+        // 纯函数边界：真正无差异但未进分支（skipped_empty）且无未提交改动时也不提示提交
+        let empty_report = WorkspaceMergeReport {
+            skipped_empty: vec!["x".into()],
+            summary: String::new(),
+            ..Default::default()
+        };
+        let s = format_workspace_merge_summary(&empty_report, false, "abc1234");
+        assert!(s.contains("无文件改动 1 项") && !s.contains("说「提交」") && s.contains("无未提交改动"));
     }
 
 }

@@ -132,6 +132,8 @@ export interface DispatcherDeps {
   markTaskRead: (taskId: string) => void;
   sendInput: (taskId: string, data: string) => Promise<boolean>;
   resumeWithPrompt: (task: Task, initialPrompt: string, modelId?: string, channel?: string) => Promise<boolean>;
+  /** 超长会话恢复前自动「总结并开新会话」（保留原任务与旧 JSONL 档）：返回新任务 id 接管本轮 prompt；null 表示未超阈值/不满足安全条件，走原 resume 兜底 */
+  handoffOversizedTask?: (task: Task, prompt: string) => Promise<{ newTaskId: string; sizeBytes: number } | null>;
   createTask: (input: DispatchCreateTaskInput) => Promise<string | null>;
   forkTask: (sourceTaskId: string, name: string) => Promise<string | null> | string | null;
   decide: (req: DispatchRequest) => Promise<RouteDecision>;
@@ -1014,6 +1016,17 @@ export class DispatchExecutor {
 
     if (kind === "resume") {
       if (!fresh) return;
+      if (this.deps.handoffOversizedTask) {
+        const ho = await this.deps.handoffOversizedTask(fresh, clean).catch(() => null);
+        if (ho && ho.newTaskId && ho.newTaskId !== tid) {
+          // 新轻量会话接管本轮需求：waiting_reply 与执行记录都写 newTaskId（若用户走「回复继续处理」预写了同 requestId 的 queued 卡，后端按 requestId 原地更新 task_id，回复绝不串卡）。
+          this.reportRemote(ctx.remote, { status: "sent", targetTaskId: ho.newTaskId, projectId: fresh.projectId, message: "原会话记录较大，已自动总结交接并开启轻量新会话继续处理" });
+          this.emitActivity({ kind: "waiting_reply", requestId: d.requestId, prompt: clean, taskId: ho.newTaskId, projectId: fresh.projectId, taskLabel: fresh.name || this.taskLabel(ho.newTaskId) });
+          this.notifyChannel(ctx, "原会话记录较大，已自动总结交接到新会话继续处理（原会话完整保留）。", "info");
+          this.afterSuccess({ requestId: d.requestId, action: "resume_inactive", result: "created", durationMs: this.timing.now() - startedAt, projectId: fresh.projectId, taskId: ho.newTaskId, ctx });
+          return;
+        }
+      }
       const modelId = modelIdOverride ?? resolveModelIdForDispatch(d, this.deps.getModelPolicy());
       let ok: boolean;
       try {

@@ -21,7 +21,7 @@ import { taskSessionId, taskSessionPath } from "../../types";
 import { sortTasks, taskRank, TASK_RANK_ACTIVE } from "./taskSort";
 import { LocalSessionRow } from "./LocalSessionRow";
 import { useI18n } from "../../i18n";
-import { collabShortTitle, collabStageLabel } from "../../utils/collabLogic";
+import { collabShortTitle, collabStageLabel, isDetachedCollabWorker } from "../../utils/collabLogic";
 import { ChevronDown, ChevronRight, GitBranch } from "lucide-react";
 import s from "../../styles";
 
@@ -35,6 +35,11 @@ type VirtualRow =
   | { type: "task"; key: string; task: Task; collabChild?: boolean; height: number }
   | { type: "local"; key: string; session: LocalClaudeSession; height: number }
   | { type: "deleted"; key: string; task: Task; height: number };
+
+function isVisibleCollabMemberTask(run: CollabRunRecord, t: Task): boolean {
+  const memberIds = Array.from(new Set([run.executorTaskId, ...run.workerTaskIds].filter((x): x is string => Boolean(x))));
+  return !isDetachedCollabWorker(run, t) && (memberIds.includes(t.id) || t.collabRunId === run.runId);
+}
 
 function findRowIndex(offsets: number[], value: number) {
   if (offsets.length <= 1) return 0;
@@ -235,21 +240,17 @@ export function TaskList({
     );
   }, [localSessions, query, matchedPaths]);
 
-  const runMemberIds = (run: CollabRunRecord) =>
-    Array.from(new Set([run.executorTaskId, ...run.workerTaskIds].filter((x): x is string => Boolean(x))));
-
   const collabMemberIds = useMemo(() => {
     const ids = new Set<string>();
-    for (const r of collabRuns) {
-      for (const id of runMemberIds(r)) ids.add(id);
+    for (const t of visibleTasks) {
+      if (collabRuns.some((r) => r.stage !== "cancelled" && isVisibleCollabMemberTask(r, t))) ids.add(t.id);
     }
-    for (const t of visibleTasks) if (t.collabRunId) ids.add(t.id);
     return ids;
   }, [collabRuns, visibleTasks]);
 
   const projectCollabRuns = useMemo(() => {
     return collabRuns
-      .filter((r) => r.stage !== "cancelled" && visibleTasks.some((t) => runMemberIds(r).includes(t.id) || t.collabRunId === r.runId))
+      .filter((r) => r.stage !== "cancelled" && visibleTasks.some((t) => isVisibleCollabMemberTask(r, t)))
       .sort((a, b) => b.updatedAt - a.updatedAt)
       .slice(0, 5);
   }, [collabRuns, visibleTasks]);
@@ -318,7 +319,7 @@ export function TaskList({
     // 协同总项置顶：每条协同只占 1 行主项（主项本身即手风琴开关），子卡片默认收拢，不再单独生成「子任务分组行」
     for (const run of projectCollabRuns) {
       const members = visibleTasks
-        .filter((t) => runMemberIds(run).includes(t.id) || t.collabRunId === run.runId)
+        .filter((t) => isVisibleCollabMemberTask(run, t))
         .sort((a, b) => a.createdAt - b.createdAt);
       if (members.length === 0) continue;
       const expanded = Boolean(expandedCollabGroups[run.runId]);

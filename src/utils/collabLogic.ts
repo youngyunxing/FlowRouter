@@ -357,16 +357,40 @@ export function sanitizeSteerActionsJs(
   return out.slice(0, 8);
 }
 
+/** 协同终态（done / failed）超过 24h 且 worker worktree 已弃用后，worker 视为已脱离协同历史成员归属。 */
+export const COLLAB_WORKER_DETACH_AFTER_MS = 24 * 60 * 60 * 1000;
+
 /**
- * 幂等迁移已有协同子任务归属（2026-12-26 用户拍板迁移已有协同会话）：
- * 按 `runs` 中 `executorTaskId`/`workerTaskIds` 权威清单，为非 cancelled run 的成员任务补齐 `collabRunId`/`collabRole`。
- * - 不碰 `deleted === true` 的软删除任务；普通非协同任务原引用保留；已是最新值的任务不新建对象（引用不变便于 React memo）；
- * - `collabRole` 与协同卡芯片口径一致：等于 `executorTaskId` 标 `"executor"`，其余并行成员标 `"worker"`。
+ * 纯函数：该任务是否属于「终态超 24h 且 worktree 已弃用」的已脱离 worker。
+ * - 只针对 worker：协同主执行器（`executorTaskId`）保留归属入口，不篡改 `run.workerTaskIds` 历史台账；
+ * - 脱离后：左侧任务列表不再把它收进协同子 Agent 分组、任务标签不再挂协同 worker、`migrateCollabTaskOwnership` 不再强补并清理残留标签。
+ */
+export function isDetachedCollabWorker(
+  run: Pick<CollabRunRecord, "runId" | "stage" | "updatedAt" | "executorTaskId">,
+  task: Pick<Task, "id" | "worktreeDiscarded">,
+  nowMs: number = Date.now(),
+): boolean {
+  if (task.id === run.executorTaskId) return false;
+  if (task.worktreeDiscarded !== true) return false;
+  if (run.stage !== "done" && run.stage !== "failed") return false;
+  const updated = run.updatedAt || 0;
+  return updated > 0 && nowMs - updated > COLLAB_WORKER_DETACH_AFTER_MS;
+}
+
+/**
+ * 幂等同步协同任务标签归属：
+ * - 对未取消且成员未脱离的协同 run，按 `executorTaskId`/`workerTaskIds` 补齐 `collabRunId`/`collabRole`；
+ * - 对「终态超 24h 且 worktreeDiscarded」的已脱离 worker（见 `isDetachedCollabWorker`），清理其挂在该 run 下的残留
+ *   `collabRunId`/`collabRole` 且绝不再补回，让复用会话回到普通任务列表按自身状态展示。
+ * - 不碰 `deleted === true` 的软删除任务；已是最新值的任务不新建对象（引用不变便于 React memo）。
  */
 export function migrateCollabTaskOwnership(
   tasks: readonly Task[],
   runs: readonly CollabRunRecord[],
+  nowMs: number = Date.now(),
 ): { nextTasks: Task[]; changedIds: string[] } {
+  const taskById = new Map(tasks.map((t) => [t.id, t] as const));
+  const runById = new Map(runs.map((r) => [r.runId, r] as const));
   const byTask = new Map<string, { runId: string; role: "executor" | "worker" }>();
   for (const r of runs) {
     if (r.stage === "cancelled") continue;
@@ -374,20 +398,53 @@ export function migrateCollabTaskOwnership(
     const execId = r.executorTaskId;
     const allIds = Array.from(new Set([...(execId ? [execId] : []), ...workerIds]));
     for (const id of allIds) {
+      const t = taskById.get(id);
+      if (t && isDetachedCollabWorker(r, t, nowMs)) continue;
       byTask.set(id, { runId: r.runId, role: id === execId ? "executor" : "worker" });
     }
   }
-  if (byTask.size === 0) return { nextTasks: [...tasks], changedIds: [] };
+  if (byTask.size === 0 && !tasks.some((t) => t.collabRunId)) return { nextTasks: [...tasks], changedIds: [] };
   const changedIds: string[] = [];
   const nextTasks = tasks.map((t) => {
     if (t.deleted) return t;
     const target = byTask.get(t.id);
-    if (!target) return t;
-    if (t.collabRunId === target.runId && t.collabRole === target.role) return t;
-    changedIds.push(t.id);
-    return { ...t, collabRunId: target.runId, collabRole: target.role };
+    if (target) {
+      if (t.collabRunId === target.runId && t.collabRole === target.role) return t;
+      changedIds.push(t.id);
+      return { ...t, collabRunId: target.runId, collabRole: target.role };
+    }
+    // 无补齐目标但当前标签指向某个终态超 24h 且已弃用的协同 → 清理残留归属标签
+    if (t.collabRunId) {
+      const curRun = runById.get(t.collabRunId);
+      if (curRun && isDetachedCollabWorker(curRun, t, nowMs)) {
+        changedIds.push(t.id);
+        return { ...t, collabRunId: undefined, collabRole: undefined };
+      }
+    }
+    return t;
   });
   return { nextTasks, changedIds };
+}
+
+const MERGE_SUMMARY_MARKER = "主工作区成果核对（";
+
+/**
+ * 纯函数：把自动合并结果摘要幂等写入协同 `statusNote`（重复触发不会叠出一串「主工作区成果核对…」），
+ * 并保留后续追加的「；已清理 N 个…」清理后缀。
+ */
+export function upsertCollabMergeStatusNote(statusNote: string, mergeSummary: string): string {
+  const cleanSummary = mergeSummary.trim();
+  if (!cleanSummary) return statusNote;
+  const base = statusNote ?? "";
+  const idx = base.indexOf(MERGE_SUMMARY_MARKER);
+  if (idx === -1) {
+    return base.trim() ? `${base.replace(/。+\s*$/, "")}。${cleanSummary}` : cleanSummary;
+  }
+  const before = base.slice(0, idx).replace(/[。；\s]+$/, "");
+  const after = base.slice(idx);
+  const cleanIdx = after.indexOf("；已清理");
+  const tail = cleanIdx !== -1 ? after.slice(cleanIdx) : "";
+  return before ? `${before}。${cleanSummary}${tail}` : `${cleanSummary}${tail}`;
 }
 
 /** 右侧统一会话输入框里的显式协同前缀：「给协同说…」「对协同说…」「给总控说…」（注意不抢 `/collab`，桌面 `/collab` 保留给「新建协同」）。 */

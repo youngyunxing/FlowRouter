@@ -373,6 +373,8 @@ export interface WorkspaceMergeReport {
   skippedEmpty: string[];
   conflicted: Array<{ taskId: string; branch: string; reason: string; conflictFiles?: string[] }>;
   threeWayMerged?: string[];
+  /** 已由子会话直接提交进当前分支或快照树与 HEAD 一致、无需再合/提交的项 */
+  inCurrentBranch?: string[];
   summary: string;
 }
 

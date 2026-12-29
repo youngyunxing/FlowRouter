@@ -77,6 +77,7 @@ import {
   type QuickInput as QuickInputItem,
 } from "./quickInputs";
 import { buildHandoffPrompt, sessionMessagesToText, type CopyableMessage } from "./sessionText";
+import { buildOversizedHandoffNote, shouldAutoHandoffOversizedTask } from "./utils/sessionHandoff";
 import type { HandoffOptions } from "./components/running-view/FlowHandoff";
 import { useWorktreeDiffStats } from "./hooks/useWorktreeDiffStats";
 import {
@@ -551,6 +552,28 @@ function App() {
     saveQuickAutoEnter(quickAutoEnter);
   }, [quickAutoEnter]);
 
+  /** 把源会话摘要包成交接开场白创建并启动一个新任务会话（旧任务与原始 JSONL 原样保留）。返回新任务 id 或 null。 */
+  async function launchHandoffNewTask(
+    sourceTask: Task,
+    project: Project,
+    contextText: string,
+    note: string,
+    opts: { name: string; modelId?: string; modelTier?: Task["modelTier"] },
+  ): Promise<string | null> {
+    return handleSubmitTask(project, {
+      prompt: buildHandoffPrompt({ sourceLabel: agentLabel(sourceTask.agent), contextText, note }),
+      agent: sourceTask.agent,
+      permissionMode: sourceTask.permissionMode,
+      images: [],
+      texts: [],
+      launchMode: "local",
+      baseBranch: "",
+      name: opts.name,
+      modelId: opts.modelId ?? sourceTask.modelId,
+      modelTier: opts.modelTier,
+    });
+  }
+
   /** 把当前会话的上下文交给新的 Claude Code 会话：新任务通过提示词接手上下文，
    *  不直接恢复源会话记录。新任务用占位名，跑完第一轮会自动起标题。 */
   async function handleHandoff(taskId: string, options: HandoffOptions): Promise<boolean> {
@@ -562,7 +585,7 @@ function App() {
     const sourceLabel = agentLabel(task.agent);
     const targetLabel = agentLabel(options.agent);
     try {
-      // 压缩摘要：让源 agent 把会话读一遍再写交接摘要（比原样搬更适合长会话）
+      // 压缩摘要：先让 fast 档模型压成交接摘要（超时/失败自动回退本地确定性底稿，>50MB 会话同样支持）
       const contextText =
         options.contextMode === "compress"
           ? await invoke<string>("compress_session_context", {
@@ -582,8 +605,7 @@ function App() {
         showToast(t("copySession.empty"), "warning");
         return false;
       }
-      showToast(t("handoff.created", { agent: targetLabel }), "success");
-      await handleSubmitTask(project, {
+      const newId = await handleSubmitTask(project, {
         prompt: buildHandoffPrompt({ sourceLabel, contextText, note: options.note }),
         agent: options.agent,
         permissionMode: "full_access",
@@ -593,11 +615,41 @@ function App() {
         baseBranch: "",
         name: defaultTaskName(options.agent, `${Date.now()}`),
       });
+      if (!newId) {
+        showToast(t("handoff.failed", { error: "新会话启动失败" }), "error");
+        return false;
+      }
+      showToast(t("handoff.created", { agent: targetLabel }), "success");
       return true;
     } catch (error) {
       showToast(t("handoff.failed", { error: String(error) }), "error");
       return false;
     }
+  }
+
+  /** 超长会话恢复前自动「总结并开新会话」：保留原任务与原 JSONL 档，新会话携带交接摘要直接执行本轮需求。 */
+  async function handleOversizedAutoHandoff(
+    task: Task,
+    prompt: string,
+  ): Promise<{ newTaskId: string; sizeBytes: number } | null> {
+    if (!task.claudeSessionPath) return null;
+    const sizeBytes = await sessionFileSize(task.claudeSessionPath);
+    if (!shouldAutoHandoffOversizedTask(task, sizeBytes)) return null;
+    const project = projectsRefForDispatch.current.find((p) => p.id === task.projectId) ?? projects.find((p) => p.id === task.projectId);
+    if (!project) return null;
+    const contextText = await invoke<string>("compress_session_context", {
+      projectPath: project.path,
+      agent: task.agent,
+      sessionPath: task.claudeSessionPath,
+    });
+    if (!contextText?.trim()) return null;
+    const baseName = (task.name || task.prompt || "会话").trim().slice(0, 16) || "会话";
+    const newId = await launchHandoffNewTask(task, project, contextText, buildOversizedHandoffNote(sizeBytes, prompt), {
+      name: `${baseName}·续`,
+      modelId: task.modelId,
+      modelTier: task.modelTier,
+    });
+    return newId ? { newTaskId: newId, sizeBytes } : null;
   }
 
   function handleSaveQuickInput(item: QuickInputItem) {
@@ -2405,6 +2457,7 @@ function App() {
     restoreView: restoreDispatchView,
     markTaskRead,
     resumeWithPrompt: resumeDispatchTask,
+    handoffOversizedTask: handleOversizedAutoHandoff,
     createTask: createDispatchTask,
     forkTask: forkDispatchTask,
     notify: notifyDispatch,

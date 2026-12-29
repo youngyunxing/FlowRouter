@@ -29,6 +29,8 @@ export interface UseDispatcherArgs {
   restoreView: (snap: ViewSnapshot) => void;
   markTaskRead: (taskId: string) => void;
   resumeWithPrompt: (task: Task, initialPrompt: string, modelId?: string, allowHiddenWindow?: boolean) => Promise<boolean>;
+  /** 超长会话恢复前自动总结交接并切到新任务会话继续（null 走原 resume 兜底） */
+  handoffOversizedTask?: (task: Task, prompt: string) => Promise<{ newTaskId: string; sizeBytes: number } | null>;
   createTask: (input: DispatchCreateTaskInput) => Promise<string | null>;
   forkTask: (sourceTaskId: string, name: string) => Promise<string | null>;
   notify: (message: string, tone: "success" | "warning" | "error" | "info") => void;
@@ -90,6 +92,14 @@ export function useDispatcher(args: UseDispatcherArgs): UseDispatcherResult {
           .catch(() => false),
       resumeWithPrompt: (task, initialPrompt, modelId, channel) =>
         argsRef.current.resumeWithPrompt(task, initialPrompt, modelId, channel === "feishu"),
+      handoffOversizedTask: async (task, prompt) => {
+        if (!argsRef.current.handoffOversizedTask) return null;
+        try {
+          return await argsRef.current.handoffOversizedTask(task, prompt);
+        } catch {
+          return null;
+        }
+      },
       createTask: (input) => argsRef.current.createTask(input),
       forkTask: (sourceTaskId, name) => argsRef.current.forkTask(sourceTaskId, name),
       decide: (request) => invoke("dispatcher_decide", { request }),

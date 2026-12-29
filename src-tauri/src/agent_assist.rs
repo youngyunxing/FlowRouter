@@ -567,8 +567,27 @@ mod tests {
 
 // ── 流转用的上下文压缩 ────────────────────────────────────────────────────────
 
-const COMPRESS_TIMEOUT: Duration = Duration::from_secs(120);
+const COMPRESS_TIMEOUT: Duration = Duration::from_secs(60);
 const COMPRESS_SUMMARY_CHARS: usize = 24000;
+
+fn build_compress_args(prompt: &str, fast_model: Option<&str>) -> Vec<String> {
+    let mut args = claude_assist_args(prompt, fast_model, false, None, None);
+    // 压缩是纯文本摘要任务：关外部 CLAUDE.md/Hook/Skill 注入并固定中档思考，避免受全局 max 影响拖慢
+    args.extend(["--safe-mode".to_string(), "--effort".to_string(), "medium".to_string()]);
+    args
+}
+
+/// 纯函数：仅当子进程成功退出且输出非空时接受 LLM 压缩结果，否则返回 None 交给本地确定性兜底。
+fn pick_llm_compress_summary(status_ok: bool, stdout: &[u8]) -> Option<String> {
+    if !status_ok {
+        return None;
+    }
+    let raw = String::from_utf8_lossy(stdout).into_owned();
+    extract_summary_answer(&raw).or_else(|| {
+        let trimmed = raw.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
+    })
+}
 
 const COMPRESS_PROMPT_TEMPLATE: &str = r#"下面是一段开发会话的记录。请把它压缩成一份**交接摘要**，给另一个 AI 助手接着干活用。
 
@@ -599,62 +618,74 @@ pub async fn compress_session_context(
 
     let raw_path = session_path.ok_or_else(|| "缺少会话文件路径".to_string())?;
     let project_for_summary = project_path.clone();
-    let transcript =
-        tokio::task::spawn_blocking(move || {
-            match crate::session::validate_session_path(&raw_path, &project_for_summary) {
-                Ok(canonical) => crate::session::extract_session_summary_text(
-                    &canonical.to_string_lossy(),
-                    COMPRESS_SUMMARY_CHARS,
-                ),
-                Err(e) => {
-                    eprintln!("[compress_session_context] session_path 校验失败：{}", e);
-                    None
-                }
+    let extracted: Result<(String, Option<String>), String> = tokio::task::spawn_blocking(move || {
+        let canonical = match crate::session::validate_session_path(&raw_path, &project_for_summary) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("[compress_session_context] session_path 校验失败：{}", e);
+                return Err("会话文件路径校验未通过".to_string());
             }
-        })
-        .await
-        .map_err(|e| format!("摘要线程错误: {}", e))?
-        .ok_or_else(|| "读不到会话内容".to_string())?;
+        };
+        let canon_str = canonical.to_string_lossy().into_owned();
+        let text = crate::session::extract_session_summary_text(&canon_str, COMPRESS_SUMMARY_CHARS);
+        Ok((canon_str, text))
+    })
+    .await
+    .map_err(|e| format!("摘要线程错误: {}", e))?;
+    let (canon_path, transcript_opt) = extracted?;
+    let transcript = transcript_opt.ok_or_else(|| "读不到会话内容".to_string())?;
 
     let prompt = COMPRESS_PROMPT_TEMPLATE.replace("{summary}", &transcript);
     let fast_model = tokio::task::spawn_blocking(crate::model_provider::fast_assist_model_arg)
         .await
         .ok()
         .flatten();
-    let args = claude_assist_args(&prompt, fast_model.as_deref(), false, None, None);
-    let output = run_assist_command_with_timeout(
+    let args = build_compress_args(&prompt, fast_model.as_deref());
+    let attempt = run_assist_command_with_timeout(
         &agent,
         &project_path,
         args,
         COMPRESS_TIMEOUT,
         "压缩会话上下文",
     )
-    .await?;
+    .await;
 
-    if !output.status.success() {
-        let (msg, _) = crate::autonomy::store::truncate_chars(
-            &format!(
-                "{}{}",
-                String::from_utf8_lossy(&output.stderr),
-                String::from_utf8_lossy(&output.stdout)
-            ),
-            500,
-        );
-        return Err(format!("Agent failed: {msg}"));
+    if let Ok(output) = &attempt {
+        if let Some(summary) = pick_llm_compress_summary(output.status.success(), &output.stdout) {
+            return Ok(summary);
+        }
     }
 
-    let raw = String::from_utf8_lossy(&output.stdout).into_owned();
-    extract_summary_answer(&raw)
-        .or_else(|| {
-            let trimmed = raw.trim();
-            (!trimmed.is_empty()).then(|| trimmed.to_string())
-        })
-        .ok_or_else(|| "压缩没有返回内容".to_string())
+    // 自动自愈：LLM 压缩超时/失败/空输出时回退本地确定性交接底稿，保证「总结并分叉新会话」闭环绝不静默卡死。
+    eprintln!("[compress_session_context] LLM 摘要不可用，自动回退本地确定性交接摘要");
+    let fallback = tokio::task::spawn_blocking(move || {
+        crate::session::extract_deterministic_handoff_digest(&canon_path, 8, 6)
+    })
+    .await
+    .map_err(|e| format!("本地兜底摘要线程错误: {e}"))?;
+    if let Some(text) = fallback {
+        return Ok(text);
+    }
+
+    Err(match attempt {
+        Ok(output) => {
+            let (msg, _) = crate::autonomy::store::truncate_chars(
+                &format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&output.stderr),
+                    String::from_utf8_lossy(&output.stdout)
+                ),
+                300,
+            );
+            format!("Agent failed: {msg}")
+        }
+        Err(e) => e,
+    })
 }
 
 #[cfg(test)]
 mod compress_tests {
-    use super::extract_summary_answer;
+    use super::{build_compress_args, extract_summary_answer, pick_llm_compress_summary};
 
     #[test]
     fn keeps_line_breaks_and_structure() {
@@ -663,6 +694,17 @@ mod compress_tests {
             extract_summary_answer(out).unwrap(),
             "1) 目标：修登录\n2) 已完成：改了 auth.ts"
         );
+    }
+
+    #[test]
+    fn compress_args_and_summary_picker_are_strict_and_safe() {
+        let args = build_compress_args("压缩这段会话", Some("deepseek-fast"));
+        assert!(args.contains(&"--safe-mode".to_string()));
+        assert!(args.contains(&"--effort".to_string()));
+        assert!(args.contains(&"--tools".to_string()));
+        assert_eq!(pick_llm_compress_summary(true, "<SUMMARY>\n目标：A\n</SUMMARY>".as_bytes()), Some("目标：A".to_string()));
+        assert_eq!(pick_llm_compress_summary(false, "<SUMMARY>好</SUMMARY>".as_bytes()), None, "非零退出绝不当成功摘要");
+        assert_eq!(pick_llm_compress_summary(true, b"   "), None, "空输出必须触发本地确定性兜底");
     }
 
     #[test]
