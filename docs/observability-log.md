@@ -112,7 +112,7 @@
 
 | kind | 触发 | data 关键字段 |
 |---|---|---|
-| `routing.decision` | 后端 `dispatcher_decide` 完成一次路由决策（含 clarify / 超时拒绝） | `requestId, channel:"desktop"\|"feishu", candidateCount, chosenAction:"continue_active"\|"resume_inactive"\|"fork"\|"create_new"\|"clarify", targetTaskId?, targetProjectId?, confidence, difficulty?, risk?, modelTier?, modelId?, routerModel?, latencyMs, explicitRule:"mention"\|"slash"\|"sticky"\|null, outcome:"auto"\|"confirm", blockReason?`（`blockReason` 如 `"router_timeout"\|"low_confidence"\|"untrusted_dir"\|"process_alive"`） |
+| `routing.decision` | 后端 `dispatcher_decide` 完成一次路由决策（含 clarify / 超时拒绝） | `requestId, channel:"desktop"\|"feishu", candidateCount, chosenAction:"continue_active"\|"resume_inactive"\|"fork"\|"create_new"\|"clarify", targetTaskId?, targetProjectId?, confidence, difficulty?, risk?, modelTier?, modelId?, routerModel?, latencyMs, inputTokens?（驻留总控本轮真实总输入 token = input+cache_read+cache_creation，本地硬门分支无此字段）, explicitRule, outcome:"auto"\|"confirm", blockReason?`（`blockReason` 如 `"router_timeout"\|"low_confidence"\|"untrusted_dir"\|"process_alive"\|"ambiguous_tiny_input"`；`explicitRule` 驻留总控为 `"resident_hub"`，本地硬门为 `"casual"`/`"ambiguous_tiny_input"`） |
 | `routing.executed` | 前端 `useDispatcher` 执行完一个动作或入队/挂起 | `requestId, action, targetTaskId, targetProjectId, result:"sent"\|"resumed_with_prompt"\|"created"\|"collab_started"\|"queued"\|"blocked_input_required"\|"need_trust"\|"need_reconnect"\|"failed", origin:"route_llm"\|"followup_direct"\|"queue_drain"（必填，catalog 强校验枚举）, channel, queuePosition?, error?（脱敏截断）, durationMs` |
 
 > **`routing.executed` 的 `origin` 口径（2026-12-29 新增，解释 `executed` 条数多于 `decision`）**：

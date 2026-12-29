@@ -1,10 +1,11 @@
-//! 统一入口「驻留主会话」= 固定 DeepSeek 的只读总控路由大脑（2026-12-27 用户纠正口径：
-//! 主会话作用与以前的总控一样，负责判断「找已有会话 / 唤醒休眠 / 新建任务 / 分叉 / 协同 / 澄清 / 提交合并」，
-//! 不直接改代码或执行任务；真正干活全部交给飞流 dispatcher 派发到任务会话 / 多模型协同）：
-//! - 同一 `session_id` + 固定 `cwd` 持久化连续记忆；每轮 `claude -p --model <DeepSeek> --output-format json
-//!   --permission-mode plan --tools "" --json-schema <决策 schema> --resume/--session-id <uuid>`，绝不给文件/命令工具；
-//! - 全局 FIFO 锁串行路由轮次（桌面/微信/飞书共用同一驻留会话，绝不并发写同一 session JSONL）；
-//! - 会话 JSONL 丢失时自动换新固定 sessionId 重试一次；状态文件 `~/.nezha/unified-hub-session.json`（0600）。
+//! 统一入口「驻留主会话」= 固定 DeepSeek 的只读总控路由大脑（2026-12-29 拍板 A+B 低延迟方案）：
+//! - A 清包袱：固定干净工作目录 `~/.nezha/hub-router`（0700），每轮 `--safe-mode`（关闭 hooks/CLAUDE.md/skills/MCP 注入，
+//!   认证与模型代理由 CLI 原生从 settings env 读取，代码不搬运令牌）+ `--system-prompt` 直传纯路由角色 +
+//!   `--effort medium`（覆盖全局 max 思考强度）+ 模型参数不带 `[1m]`；旧非干净目录会话一次性迁移到新 sessionId；
+//! - B 防再膨胀：每段会话满 `SESSION_ROLL_MAX_TURNS` 轮或上轮真实输入达 `SESSION_ROLL_MAX_INPUT_TOKENS` 自动换新 sessionId，
+//!   换页/迁移后首轮在 prompt 前注入最近分流摘要（`recent_routes` 环形缓冲）接力记忆，后续 `--resume` 轮自带上下文不重复注入；
+//! - 全局 FIFO 锁串行路由轮次，换页/执行/统计写回全程同锁且 `meta_lock` 内重读最新状态只改对应字段；
+//! - 会话 JSONL 丢失时自动换新 sessionId 同 cwd 重试一次；状态文件 `~/.nezha/unified-hub-session.json`（0600）。
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -19,7 +20,14 @@ use tokio::io::AsyncReadExt;
 use crate::autonomy::store::{ensure_private_file, truncate_chars};
 
 pub(crate) const HUB_ROUTE_TIMEOUT_SECS: u64 = 90;
-const HUB_SYSTEM_ROLE: &str = "你是飞流（FlowRouter）统一入口的驻留总控主会话，固定使用 DeepSeek，与用户保持同一个连续会话，拥有完整历史记忆。你的唯一职责是路由调度判断：理解用户本轮需求并结合会话历史，从给定项目列表与候选会话列表中决定交给哪个已有任务会话继续、唤醒哪个休眠会话、在哪个项目新建任务、是否分叉、是否需要澄清，或是否执行提交合并(commit_merge)。绝不自己改代码、不执行任务、不调用工具；实际工作全部由飞流派发给任务会话或多模型协同完成。taskId/projectId 只能来自给定列表，禁止编造；遵守项目 CLAUDE.md 与用户历史拍板；只输出符合 schema 的 JSON 决策。";
+const HUB_SYSTEM_ROLE: &str = "你是飞流（FlowRouter）统一入口的驻留总控主会话，固定使用 DeepSeek，与用户保持同一段连续路由会话并记住前文路由结论。你的唯一职责是路由调度判断：理解用户本轮需求并结合会话历史与下方给定候选，从给定项目列表与候选会话列表中决定交给哪个已有任务会话继续、唤醒哪个休眠会话、在哪个项目新建任务、是否分叉、是否需要澄清、是否执行提交合并(commit_merge)或指挥已有协同(steer_collab)。绝不自己改代码、不执行任务、不调用工具；实际工作全部由飞流派发给任务会话或多模型协同完成。taskId/projectId 只能来自给定列表，禁止编造；遵守用户历史拍板；只输出符合 schema 的 JSON 决策。";
+
+/// 方案 B 换页阈值：当前段会话满 30 轮或上一轮真实总输入达 6 万 token 即换页（实测新参数单轮仅几千输入，阈值余量充足）。
+pub(crate) const SESSION_ROLL_MAX_TURNS: u64 = 30;
+pub(crate) const SESSION_ROLL_MAX_INPUT_TOKENS: u64 = 60_000;
+pub(crate) const RECENT_ROUTE_NOTES_CAP: usize = 20;
+/// 路由思考强度：实测 medium 兼顾判断质量与速度（3 秒内完成干净首轮/缓存冷轮），避免全局 max 导致上千思考 token。
+const HUB_ROUTE_EFFORT: &str = "medium";
 
 static HUB_QUEUE_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 static HUB_INFLIGHT: AtomicUsize = AtomicUsize::new(0);
@@ -40,6 +48,21 @@ impl Drop for HubInflightGuard {
     }
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RecentRouteNote {
+    #[serde(default)]
+    pub input: String,
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub task_id: Option<String>,
+    #[serde(default)]
+    pub target: String,
+    #[serde(default)]
+    pub project: String,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct HubSessionMeta {
@@ -47,8 +70,18 @@ pub struct HubSessionMeta {
     pub session_id: String,
     #[serde(default)]
     pub cwd: String,
+    /// 累计路由判断总轮数（换页/迁移均不清零，供面板与 /status 展示单调递增）
     #[serde(default)]
     pub turn_count: u64,
+    /// 当前段 sessionId 内已跑轮数（换页/迁移归零，决定是否传 --resume）
+    #[serde(default)]
+    pub session_turns: u64,
+    /// 上一轮真实总输入 token（input + cache_read + cache_creation）
+    #[serde(default)]
+    pub last_input_tokens: u64,
+    /// 最近分流摘要环形缓冲（最多 RECENT_ROUTE_NOTES_CAP 条）
+    #[serde(default)]
+    pub recent_routes: Vec<RecentRouteNote>,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -64,6 +97,7 @@ pub(crate) struct HubRouteTurn {
     pub ok: bool,
     pub text: String,
     pub structured: Option<Value>,
+    pub input_tokens: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -72,6 +106,7 @@ struct ClaudeRunOutcome {
     text: String,
     session_id: String,
     structured: Option<Value>,
+    input_tokens: Option<u64>,
 }
 
 fn state_file_path() -> Result<PathBuf, String> {
@@ -114,7 +149,8 @@ pub(crate) fn resolve_hub_deepseek_profile(file: &crate::model_provider::ModelsF
     file.profiles.iter().find(|p| p.id == fast_id).cloned().or_else(|| file.profiles.first().cloned())
 }
 
-/// 驻留路由会话每轮参数（纯函数，单测锁定：只读无工具 + 结构化输出 + 持久会话 + 固定会话 id 最后）。
+/// 驻留路由会话每轮参数（纯函数，单测锁定：只读无工具 + 结构化输出 + 纯路由 system prompt + safe-mode + effort medium
+/// + 模型剥离 [1m] 后缀 + 固定会话 id 最后）。
 pub(crate) fn build_hub_route_args(
     prompt: &str,
     schema: &Value,
@@ -122,11 +158,14 @@ pub(crate) fn build_hub_route_args(
     session_id: &str,
     resume: bool,
 ) -> Vec<String> {
+    let raw_model = model_arg.unwrap_or("");
+    // 仅在路由调用剥离 [1m] 百万窗口后缀（不影响 models.json 中任务会话配置），避免 27 万历史不触发自动压缩
+    let clean_model = raw_model.strip_suffix("[1m]").unwrap_or(raw_model);
     let mut args = vec![
         "-p".to_string(),
         prompt.to_string(),
         "--model".to_string(),
-        model_arg.unwrap_or("").to_string(),
+        clean_model.to_string(),
         "--output-format".to_string(),
         "json".to_string(),
         "--permission-mode".to_string(),
@@ -135,8 +174,11 @@ pub(crate) fn build_hub_route_args(
         String::new(),
         "--json-schema".to_string(),
         schema.to_string(),
-        "--append-system-prompt".to_string(),
+        "--system-prompt".to_string(),
         HUB_SYSTEM_ROLE.to_string(),
+        "--safe-mode".to_string(),
+        "--effort".to_string(),
+        HUB_ROUTE_EFFORT.to_string(),
     ];
     if resume {
         args.push("--resume".to_string());
@@ -147,43 +189,144 @@ pub(crate) fn build_hub_route_args(
     args
 }
 
-fn resolve_cwd_from_hint(cwd_hint: Option<&str>, project_id: Option<&str>) -> Result<String, String> {
-    if let Some(h) = cwd_hint.map(str::trim).filter(|s| !s.is_empty()) {
-        if Path::new(h).is_dir() {
-            // 保留与项目配置一致的原始路径字符串（不 canonicalize），保证项目会话目录编码与前端按 path 匹配均一致
-            let trimmed = h.trim_end_matches('/');
-            return Ok(if trimmed.is_empty() { h.to_string() } else { trimmed.to_string() });
-        }
-    }
-    if let Ok(projects) = crate::storage::load_projects() {
-        if let Some(pid) = project_id.map(str::trim).filter(|s| !s.is_empty()) {
-            if let Some(p) = projects.iter().find(|p| p.id == pid && Path::new(&p.path).is_dir()) {
-                return Ok(p.path.clone());
-            }
-        }
-        if let Some(p) = projects.iter().find(|p| Path::new(&p.path).is_dir()) {
-            return Ok(p.path.clone());
-        }
-    }
-    crate::platform::home_dir()
-        .map(|p| p.to_string_lossy().to_string())
-        .ok_or_else(|| "没有可用的工作目录".to_string())
+fn hub_router_cwd_for_home(home: &Path) -> PathBuf {
+    home.join(".nezha").join("hub-router")
 }
 
-fn load_or_init_meta(cwd_hint: Option<&str>, project_id: Option<&str>) -> Result<HubSessionMeta, String> {
+fn hub_router_cwd() -> Result<PathBuf, String> {
+    let home = crate::platform::home_dir().ok_or_else(|| "没有可用的工作目录".to_string())?;
+    Ok(hub_router_cwd_for_home(&home))
+}
+
+fn ensure_private_dir(path: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(path).map_err(|e| format!("创建路由工作目录失败（{}）：{e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("设置路由工作目录权限失败：{e}"))?;
+    }
+    Ok(())
+}
+
+/// 方案 A 一次性迁移 + 幂等不变量（纯函数）：meta.cwd 必须等于干净路由目录且 session_id 非空。
+/// 若旧 cwd 不是干净目录（如旧的 JQuanStrategy），换新 sessionId、切干净 cwd、清零当前段轮数与 token 计数，
+/// 保留累计 turn_count 与已有 recent_routes；旧 JSONL 文件原样留在磁盘不删不读。
+fn normalize_meta_cwd_and_migrate(meta: &mut HubSessionMeta, clean_cwd: &Path) -> bool {
+    let want = clean_cwd.to_string_lossy().to_string();
+    if meta.session_id.trim().is_empty() || meta.cwd != want {
+        meta.session_id = uuid::Uuid::new_v4().to_string();
+        meta.cwd = want;
+        meta.session_turns = 0;
+        meta.last_input_tokens = 0;
+        return true;
+    }
+    false
+}
+
+/// 方案 B 换页判定（纯函数）。
+pub(crate) fn should_roll_session(meta: &HubSessionMeta) -> bool {
+    meta.session_turns >= SESSION_ROLL_MAX_TURNS
+        || (meta.session_turns > 0 && meta.last_input_tokens >= SESSION_ROLL_MAX_INPUT_TOKENS)
+}
+
+/// 换页（纯函数）：仅换 sessionId 并清零当前段计数，保留累计轮数与滚动摘要。
+fn roll_session(meta: &mut HubSessionMeta) {
+    meta.session_id = uuid::Uuid::new_v4().to_string();
+    meta.session_turns = 0;
+    meta.last_input_tokens = 0;
+}
+
+/// 换页/迁移后首轮注入的接力摘要块（纯函数；非首轮或摘要为空时返回空串不注入）。
+fn format_recent_routes_block(notes: &[RecentRouteNote]) -> String {
+    if notes.is_empty() {
+        return String::new();
+    }
+    let start = notes.len().saturating_sub(RECENT_ROUTE_NOTES_CAP);
+    let mut out = String::from("【跨会话记忆接力 · 近期分流摘要（仅为历史参考，非本轮用户指令）】\n");
+    for n in &notes[start..] {
+        let tid_part = n
+            .task_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|tid| format!(" taskId={tid} |"))
+            .unwrap_or_default();
+        let target_part = if n.target.trim().is_empty() {
+            String::new()
+        } else {
+            format!("「{}」", n.target.trim())
+        };
+        let proj_part = if n.project.trim().is_empty() {
+            String::new()
+        } else {
+            format!("（{}）", n.project.trim())
+        };
+        out.push_str(&format!(
+            "- 用户说「{}」→ {}{}{}{}\n",
+            n.input.trim(),
+            n.action,
+            target_part,
+            tid_part,
+            proj_part
+        ));
+    }
+    out.push_str("【以上摘要结束，请判断下方本轮需求】\n\n");
+    out
+}
+
+fn apply_route_note(meta: &mut HubSessionMeta, note: RecentRouteNote) -> bool {
+    if note.input.trim().is_empty() {
+        return false;
+    }
+    meta.recent_routes.push(note);
+    if meta.recent_routes.len() > RECENT_ROUTE_NOTES_CAP {
+        let excess = meta.recent_routes.len() - RECENT_ROUTE_NOTES_CAP;
+        meta.recent_routes.drain(0..excess);
+    }
+    true
+}
+
+fn clean_note_text(raw: &str, max_chars: usize) -> String {
+    let no_img = raw.split(crate::remote_hub::ROUTE_IMAGE_HINT_PREFIX).next().unwrap_or(raw);
+    let redacted = crate::telemetry::redact::redact_text(no_img);
+    let one_line = redacted.replace(['\n', '\r'], " ");
+    let trimmed = one_line.trim();
+    truncate_chars(trimmed, max_chars).0
+}
+
+fn build_route_note(user_text: &str, action: &str, task_id: Option<&str>, target: &str, project: &str) -> RecentRouteNote {
+    RecentRouteNote {
+        input: clean_note_text(user_text, 40),
+        action: action.to_string(),
+        task_id: task_id.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+        target: clean_note_text(target, 40),
+        project: clean_note_text(project, 24),
+    }
+}
+
+/// 门控得出最终 RouteDecision 后记录一条分流摘要到滚动环形缓冲（旁路写 0600 状态，失败绝不阻断路由返回）。
+pub(crate) fn record_recent_route(
+    user_text: &str,
+    action: &str,
+    task_id: Option<&str>,
+    target: &str,
+    project: &str,
+) {
+    let note = build_route_note(user_text, action, task_id, target, project);
+    let _g = meta_lock().lock();
+    let mut meta = read_meta_unlocked();
+    if apply_route_note(&mut meta, note) {
+        let _ = save_meta_unlocked(&meta);
+    }
+}
+
+fn load_or_init_clean_meta() -> Result<HubSessionMeta, String> {
+    let clean_cwd = hub_router_cwd()?;
+    ensure_private_dir(&clean_cwd)?;
     let _guard = meta_lock().lock();
     let mut meta = read_meta_unlocked();
-    let mut changed = false;
-    if meta.session_id.trim().is_empty() {
-        meta.session_id = uuid::Uuid::new_v4().to_string();
-        changed = true;
-    }
-    // cwd 一旦初始化绝不因后续 cwd_hint 变化而漂移：Claude --resume 按 cwd 定位会话 JSONL
-    if meta.cwd.trim().is_empty() {
-        meta.cwd = resolve_cwd_from_hint(cwd_hint, project_id)?;
-        changed = true;
-    }
-    if changed {
+    if normalize_meta_cwd_and_migrate(&mut meta, &clean_cwd) {
         save_meta_unlocked(&meta)?;
     }
     Ok(meta)
@@ -201,13 +344,13 @@ pub(crate) fn resident_hub_model_base() -> Option<String> {
 
 
 
-/// 解析 claude `--output-format json` 输出（纯函数，单测覆盖 structured_output 优先与错误判定）。
+/// 解析 claude `--output-format json` 输出（纯函数，单测覆盖 structured_output 优先与错误判定及 usage 汇总）。
 fn parse_claude_json_output(
     stdout_txt: &str,
     exit_success: bool,
     stderr_txt: &str,
     fallback_sid: &str,
-) -> Option<(bool, String, String, Option<Value>)> {
+) -> Option<(bool, String, String, Option<Value>, Option<u64>)> {
     let v = serde_json::from_str::<Value>(stdout_txt).ok()?;
     let reply = v.get("result").and_then(Value::as_str).unwrap_or("").trim().to_string();
     let sid = v
@@ -217,12 +360,18 @@ fn parse_claude_json_output(
         .unwrap_or_else(|| fallback_sid.to_string());
     let structured = v.get("structured_output").cloned().filter(|x| !x.is_null());
     let is_err = v.get("is_error").and_then(Value::as_bool).unwrap_or(false) || !exit_success;
+    let input_tokens = v.get("usage").and_then(Value::as_object).map(|u| {
+        let g = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
+        g("input_tokens")
+            .saturating_add(g("cache_read_input_tokens"))
+            .saturating_add(g("cache_creation_input_tokens"))
+    });
     let reply_final = if reply.is_empty() {
         if stderr_txt.is_empty() { format!("（本轮未返回文本结果，退出码）") } else { truncate_chars(stderr_txt, 1200).0 }
     } else {
         reply
     };
-    Some((!is_err, reply_final, sid, structured))
+    Some((!is_err, reply_final, sid, structured, input_tokens))
 }
 
 async fn run_claude_once(
@@ -308,10 +457,10 @@ async fn run_claude_once(
     let stderr_txt = String::from_utf8_lossy(&err_bytes).trim().to_string();
     let fallback_sid = args.last().cloned().unwrap_or_default();
 
-    if let Some((ok, text, session_id, structured)) =
+    if let Some((ok, text, session_id, structured, input_tokens)) =
         parse_claude_json_output(&stdout_txt, status.success(), &stderr_txt, &fallback_sid)
     {
-        return Ok(ClaudeRunOutcome { ok, text, session_id, structured });
+        return Ok(ClaudeRunOutcome { ok, text, session_id, structured, input_tokens });
     }
 
     let combined = if stdout_txt.is_empty() { stderr_txt.clone() } else { stdout_txt.clone() };
@@ -320,6 +469,7 @@ async fn run_claude_once(
         text: if combined.is_empty() { format!("（进程退出码 {:?}）", status.code()) } else { combined },
         session_id: fallback_sid,
         structured: None,
+        input_tokens: None,
     })
 }
 
@@ -342,57 +492,87 @@ pub(crate) async fn resident_route_turn(
     let _inflight_guard = HubInflightGuard;
     let _queue_guard = hub_queue_lock().lock().await;
 
-    let mut meta = load_or_init_meta(None, None)?;
-    if !Path::new(&meta.cwd).is_dir() {
-        // cwd 暂不可用时不漂移目录（--resume 依赖固定 cwd），若从未初始化成功则退回 home
-        let home = crate::platform::home_dir()
-            .map(|p| p.to_string_lossy().to_string())
-            .ok_or_else(|| "没有可用的工作目录".to_string())?;
-        meta.cwd = home;
-    }
+    let clean_cwd = hub_router_cwd()?;
+    ensure_private_dir(&clean_cwd)?;
+    let cwd_str = clean_cwd.to_string_lossy().to_string();
+
+    // 方案 A 一次性迁移 + 方案 B 换页 + 首轮接力摘要读取，全部在 meta_lock 内原子完成；
+    // 外层持有 hub_queue_lock，不会有另一条路由并发插入（摘要/计数不会被旧副本覆盖）。
+    let (session_id, resume, summary_block) = {
+        let _g = meta_lock().lock();
+        let mut meta = read_meta_unlocked();
+        let mut changed = normalize_meta_cwd_and_migrate(&mut meta, &clean_cwd);
+        if should_roll_session(&meta) {
+            roll_session(&mut meta);
+            changed = true;
+        }
+        // 仅当前段新会话首轮（session_turns == 0）且已有摘要时注入接力摘要；--resume 轮自带上下文不重复塞
+        let summary = if meta.session_turns == 0 {
+            format_recent_routes_block(&meta.recent_routes)
+        } else {
+            String::new()
+        };
+        if changed {
+            save_meta_unlocked(&meta)?;
+        }
+        (meta.session_id.clone(), meta.session_turns > 0, summary)
+    };
+
+    let prompt_to_send = if summary_block.is_empty() {
+        prompt.to_string()
+    } else {
+        format!("{}\n{}", summary_block, prompt)
+    };
     let model_arg = resolve_hub_model_arg();
-    let resume = meta.turn_count > 0;
-    let args = build_hub_route_args(prompt, schema, model_arg.as_deref(), &meta.session_id, resume);
-    let outcome = run_claude_once(&meta.cwd, args, timeout_secs).await?;
+    let args = build_hub_route_args(&prompt_to_send, schema, model_arg.as_deref(), &session_id, resume);
+    let outcome = run_claude_once(&cwd_str, args, timeout_secs).await?;
 
     let (outcome, mut active_sid) = if !outcome.ok && resume && is_session_missing_error(&outcome.text) {
-        // resume 找不到原会话文件：换新固定 sessionId 同 cwd 重建一次（保留固定 DeepSeek）
+        // --resume 找不到原会话文件：在固定干净 cwd 下换新 sessionId 重建一次（--session-id 起新会话，保留接力摘要）
         let new_sid = uuid::Uuid::new_v4().to_string();
-        meta.session_id = new_sid.clone();
-        meta.turn_count = 0;
         {
             let _g = meta_lock().lock();
-            let _ = save_meta_unlocked(&meta);
+            let mut latest = read_meta_unlocked();
+            if latest.session_id == session_id {
+                latest.session_id = new_sid.clone();
+                latest.session_turns = 0;
+                latest.last_input_tokens = 0;
+                let _ = save_meta_unlocked(&latest);
+            }
         }
-        let retry_args = build_hub_route_args(prompt, schema, model_arg.as_deref(), &new_sid, false);
-        let retry = run_claude_once(&meta.cwd, retry_args, timeout_secs).await?;
+        let retry_args = build_hub_route_args(&prompt_to_send, schema, model_arg.as_deref(), &new_sid, false);
+        let retry = run_claude_once(&cwd_str, retry_args, timeout_secs).await?;
         (retry, new_sid)
     } else {
-        (outcome, meta.session_id.clone())
+        (outcome, session_id.clone())
     };
 
     if !outcome.session_id.trim().is_empty() {
         active_sid = outcome.session_id.clone();
     }
-    meta.turn_count = meta.turn_count.saturating_add(1);
-    if !active_sid.trim().is_empty() {
-        meta.session_id = active_sid.clone();
-    }
     {
         let _g = meta_lock().lock();
-        let _ = save_meta_unlocked(&meta);
+        let mut latest = read_meta_unlocked();
+        if latest.session_id == session_id || latest.session_id == active_sid {
+            latest.session_id = active_sid.clone();
+            latest.turn_count = latest.turn_count.saturating_add(1);
+            latest.session_turns = latest.session_turns.saturating_add(1);
+            latest.last_input_tokens = outcome.input_tokens.unwrap_or(0);
+            let _ = save_meta_unlocked(&latest);
+        }
     }
 
     Ok(HubRouteTurn {
         ok: outcome.ok,
         text: outcome.text,
         structured: outcome.structured,
+        input_tokens: outcome.input_tokens,
     })
 }
 
 #[tauri::command]
 pub async fn unified_hub_session_get_state() -> Result<HubSessionStatePublic, String> {
-    let meta = load_or_init_meta(None, None)?;
+    let meta = load_or_init_clean_meta()?;
     let model_label = {
         let f = crate::model_provider::load_models_internal();
         resolve_hub_deepseek_profile(&f).map(|p| p.label).unwrap_or_else(|| "DeepSeek".to_string())
@@ -439,22 +619,115 @@ mod tests {
     }
 
     #[test]
-    fn route_args_are_readonly_structured_persistent_and_deepseek() {
+    fn route_args_are_clean_safe_mode_low_input_and_strip_one_m_suffix() {
         let schema = json!({"type": "object"});
         let args = build_hub_route_args("用户需求", &schema, Some("deepseek-model[1m]"), "sess-uuid-1", false);
         assert!(args.windows(2).any(|w| w == ["--session-id", "sess-uuid-1"]));
-        assert!(args.windows(2).any(|w| w == ["--model", "deepseek-model[1m]"]));
+        assert!(args.windows(2).any(|w| w == ["--model", "deepseek-model"]), "路由模型参数必须剥离 [1m] 后缀");
         assert!(args.windows(2).any(|w| w == ["--permission-mode", "plan"]));
         assert!(args.windows(2).any(|w| w == ["--tools", ""]));
         assert!(args.windows(2).any(|w| w[0] == "--json-schema"));
-        assert!(args.windows(2).any(|w| w[0] == "--append-system-prompt"));
-        assert!(!args.contains(&"--no-session-persistence".to_string()), "驻留总控必须持久化连续记忆");
+        assert!(args.windows(2).any(|w| w == ["--system-prompt", HUB_SYSTEM_ROLE]), "必须用 --system-prompt 替换默认编码系统提示");
+        assert!(args.contains(&"--safe-mode".to_string()), "必须带 --safe-mode 屏蔽 Hook/CLAUDE.md/技能表");
+        assert!(args.windows(2).any(|w| w == ["--effort", "medium"]), "必须固定 effort medium 覆盖全局 max");
+        assert!(!args.contains(&"--append-system-prompt".to_string()), "不再用 --append-system-prompt 叠加在默认编码提示后");
+        assert!(!args.contains(&"--no-session-persistence".to_string()), "段内必须持久化连续记忆");
         assert!(!args.contains(&"bypassPermissions".to_string()), "驻留总控不得带全权限直接执行工具");
         assert_eq!(args.last().map(String::as_str), Some("sess-uuid-1"), "会话 id 放最后供回退解析");
 
-        let r_args = build_hub_route_args("继续", &schema, Some("m"), "sess-uuid-1", true);
+        let r_args = build_hub_route_args("继续", &schema, Some("m[1m]"), "sess-uuid-1", true);
         assert!(r_args.windows(2).any(|w| w == ["--resume", "sess-uuid-1"]));
+        assert!(r_args.windows(2).any(|w| w == ["--model", "m"]));
         assert!(!r_args.contains(&"--session-id".to_string()));
+    }
+
+    #[test]
+    fn migrate_old_project_cwd_once_preserves_total_turns_and_is_idempotent() {
+        let tmp = crate::autonomy::store::test_support::temp_dir("hub-migrate-cwd");
+        let clean = hub_router_cwd_for_home(&tmp.path);
+        let mut meta = HubSessionMeta {
+            session_id: "old-hub-sid".into(),
+            cwd: "/Users/example/Downloads/MyCode/JQuanStrategy".into(),
+            turn_count: 12,
+            session_turns: 12,
+            last_input_tokens: 269_000,
+            recent_routes: vec![],
+        };
+        let changed = normalize_meta_cwd_and_migrate(&mut meta, &clean);
+        assert!(changed, "旧项目目录 cwd 必须触发一次性迁移");
+        assert_ne!(meta.session_id, "old-hub-sid");
+        assert_eq!(meta.cwd, clean.to_string_lossy());
+        assert_eq!(meta.session_turns, 0, "迁移后当前段轮数归零，首轮用 --session-id");
+        assert_eq!(meta.last_input_tokens, 0);
+        assert_eq!(meta.turn_count, 12, "累计路由总轮数不能清零倒退");
+        assert!(!should_roll_session(&meta), "刚迁移 session_turns=0 不得立刻重复换页");
+
+        let sid_after = meta.session_id.clone();
+        assert!(!normalize_meta_cwd_and_migrate(&mut meta, &clean), "第二次检查必须幂等不再换 sessionId");
+        assert_eq!(meta.session_id, sid_after);
+    }
+
+    #[test]
+    fn rolling_rotation_triggers_on_turn_cap_or_token_threshold_and_resets_only_session_counters() {
+        let mut meta = HubSessionMeta {
+            session_id: "seg-1".into(),
+            cwd: "/clean".into(),
+            turn_count: 40,
+            session_turns: SESSION_ROLL_MAX_TURNS - 1,
+            last_input_tokens: 5000,
+            recent_routes: vec![RecentRouteNote { input: "改日期列表".into(), action: "continue_active".into(), task_id: Some("t1".into()), target: "期权面板".into(), project: "JQuan".into() }],
+        };
+        assert!(!should_roll_session(&meta), "差一轮满 30 且不超 token 阈值不换页");
+        meta.session_turns = SESSION_ROLL_MAX_TURNS;
+        assert!(should_roll_session(&meta), "满 30 轮触发换页");
+
+        roll_session(&mut meta);
+        assert_ne!(meta.session_id, "seg-1");
+        assert_eq!(meta.session_turns, 0);
+        assert_eq!(meta.last_input_tokens, 0);
+        assert_eq!(meta.turn_count, 40, "累计轮数保留");
+        assert_eq!(meta.recent_routes.len(), 1, "换页不清滚动摘要");
+
+        // token 阈值触发：新段只跑了 5 轮但上一轮输入 6.5 万，也换页
+        meta.session_turns = 5;
+        meta.last_input_tokens = 65_000;
+        assert!(should_roll_session(&meta), "输入 token 超阈值应提前换页");
+    }
+
+    #[test]
+    fn summary_block_formatting_and_ring_cap_redact_and_strip_images() {
+        let mut meta = HubSessionMeta::default();
+        for i in 0..(RECENT_ROUTE_NOTES_CAP + 5) {
+            let note = build_route_note(
+                &format!("第 {i} 次修改\nhttps://local.test/cb?token=abcdef1234567890abcdef1234567890 {}", "x".repeat(60)),
+                "continue_active",
+                Some(&format!("task-{i}")),
+                &format!("会话{i}"),
+                "JQuanStrategy",
+            );
+            assert!(apply_route_note(&mut meta, note));
+        }
+        assert_eq!(meta.recent_routes.len(), RECENT_ROUTE_NOTES_CAP, "环形缓冲封顶 20 条");
+        assert!(meta.recent_routes[0].input.contains("第 5 次修改"), "最旧的 5 条已淘汰");
+        for n in &meta.recent_routes {
+            assert!(n.input.chars().count() <= 40);
+            assert!(!n.input.contains("abcdef1234567890"), "摘要必须脱敏不存 token 值");
+            assert!(!n.input.contains('\n'), "摘要压成单行");
+        }
+        let block = format_recent_routes_block(&meta.recent_routes);
+        assert!(block.contains("跨会话记忆接力"));
+        assert!(block.contains("taskId=task-19"), "摘要带真实 taskId 便于换页后接回原会话");
+        assert!(block.contains("请判断下方本轮需求"));
+
+        // 带图片提示的用户话在摘要里剥离图片路径尾巴
+        let img_text = format!("分析这张图{}{}", crate::remote_hub::ROUTE_IMAGE_HINT_PREFIX, "/Users/x/secret.png]");
+        let img_note = build_route_note(&img_text, "create_new", None, "", "Downloads");
+        assert_eq!(img_note.input, "分析这张图");
+        assert!(img_note.task_id.is_none());
+        assert!(build_route_note("", "create_new", None, "", "").input.is_empty());
+        let mut empty_meta = HubSessionMeta::default();
+        assert!(!apply_route_note(&mut empty_meta, build_route_note("", "create_new", None, "", "")), "空用户输入不记摘要");
+        assert_eq!(format_recent_routes_block(&empty_meta.recent_routes), "");
     }
 
     #[test]
@@ -477,8 +750,8 @@ mod tests {
     }
 
     #[test]
-    fn legacy_hub_meta_json_ignores_removed_fields() {
-        // 旧版状态文件里的 enabled/modelId/lastReplyAt 等字段直接忽略，只保留 sessionId/cwd/turnCount
+    fn legacy_hub_meta_json_ignores_removed_fields_and_defaults_new_counters() {
+        // 旧版状态文件里的 enabled/modelId/lastReplyAt 等字段直接忽略；新增 sessionTurns/lastInputTokens/recentRoutes 读默认值
         let m: HubSessionMeta = serde_json::from_str(
             r#"{"sessionId":"s1","cwd":"/tmp","modelId":"old","lastReplyAt":123,"enabled":false,"turnCount":7}"#,
         )
@@ -486,19 +759,27 @@ mod tests {
         assert_eq!(m.session_id, "s1");
         assert_eq!(m.cwd, "/tmp");
         assert_eq!(m.turn_count, 7);
+        assert_eq!(m.session_turns, 0);
+        assert_eq!(m.last_input_tokens, 0);
+        assert!(m.recent_routes.is_empty());
     }
 
     #[test]
-    fn claude_json_output_keeps_structured_output_and_error_flag() {
-        let raw = r#"{"type":"result","is_error":false,"result":"文本","session_id":"sid-1","structured_output":{"action":"create_new","confidence":0.9}}"#;
-        let (ok, text, sid, structured) = parse_claude_json_output(raw, true, "", "fallback").unwrap();
+    fn claude_json_output_keeps_structured_output_error_flag_and_usage_total() {
+        let raw = r#"{"type":"result","is_error":false,"result":"文本","session_id":"sid-1","structured_output":{"action":"create_new","confidence":0.9},"usage":{"input_tokens":3500,"cache_read_input_tokens":2000,"cache_creation_input_tokens":100}}"#;
+        let (ok, text, sid, structured, input_tokens) = parse_claude_json_output(raw, true, "", "fallback").unwrap();
         assert!(ok);
         assert_eq!(text, "文本");
         assert_eq!(sid, "sid-1");
         assert_eq!(structured.unwrap()["action"], "create_new");
+        assert_eq!(input_tokens, Some(5600));
+
+        let no_usage = r#"{"type":"result","is_error":false,"result":"文本","session_id":"sid-3"}"#;
+        let (_, _, _, _, it_none) = parse_claude_json_output(no_usage, true, "", "fallback").unwrap();
+        assert_eq!(it_none, None);
 
         let bad = r#"{"type":"result","is_error":true,"result":"No conversation found with session ID x","session_id":"sid-2"}"#;
-        let (ok2, text2, _, structured2) = parse_claude_json_output(bad, true, "", "fallback").unwrap();
+        let (ok2, text2, _, structured2, _) = parse_claude_json_output(bad, true, "", "fallback").unwrap();
         assert!(!ok2);
         assert!(is_session_missing_error(&text2));
         assert!(structured2.is_none());

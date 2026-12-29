@@ -204,7 +204,7 @@ pub async fn dispatcher_decide(
         let mut d = decide_clarify_manual(&request_id, "请先输入你的需求", "empty_prompt", &params);
         d.clean_prompt = None;
         d.workflow = Some("single".to_string());
-        audit::emit_decision_telemetry(&d, 0, None, None, started.elapsed().as_millis() as u64, &source_channel);
+        audit::emit_decision_telemetry(&d, 0, None, None, started.elapsed().as_millis() as u64, &source_channel, None);
         return Ok(d);
     }
 
@@ -321,6 +321,7 @@ pub async fn dispatcher_decide(
     };
 
     let mut resident_extras = ResidentRouteExtras::default();
+    let mut hub_input_tokens: Option<u64> = None;
     let (mut decision, router_model_base, explicit_rule, from_resident): (
         RouteDecision,
         Option<String>,
@@ -370,6 +371,7 @@ pub async fn dispatcher_decide(
         .await;
         let parsed = match turn_res {
             Ok(turn) if turn.ok => {
+                hub_input_tokens = turn.input_tokens;
                 if let Some(val) = extract_route_value(turn.structured.as_ref(), &turn.text) {
                     resident_extras = parse_resident_route_extras(&val);
                 }
@@ -476,7 +478,32 @@ pub async fn dispatcher_decide(
         router_model_base.as_deref(),
         started.elapsed().as_millis() as u64,
         &source_channel,
+        hub_input_tokens,
     );
+
+    // 方案 B 滚动摘要：记录经过策略门控后的最终路由结果（带真实 taskId/会话名/项目名），供换页首轮接力记忆
+    if from_resident {
+        let target_label = decision
+            .task_id
+            .as_deref()
+            .and_then(|tid| light_cards.iter().find(|c| c.task_id == tid))
+            .map(|c| c.title.clone())
+            .or_else(|| decision.task_name.clone())
+            .unwrap_or_default();
+        let proj_label = decision
+            .project_id
+            .as_deref()
+            .and_then(|pid| data.projects.iter().find(|p| p.id == pid))
+            .map(|p| p.name.clone())
+            .unwrap_or_default();
+        crate::unified_hub_session::record_recent_route(
+            &prompt_trim,
+            &decision.action,
+            decision.task_id.as_deref(),
+            &target_label,
+            &proj_label,
+        );
+    }
 
     Ok(decision)
 }
