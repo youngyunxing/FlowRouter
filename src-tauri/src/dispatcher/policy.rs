@@ -435,6 +435,36 @@ pub(crate) fn is_casual_greeting(prompt: &str) -> bool {
     )
 }
 
+/// 纯函数：极短无实义输入（纯数字、纯标点、低信息语气词），本身不含可执行动作。
+/// 不识别「好 / 行 / ok / 继续」等可能承接上下文的词，也不拦截附带本地图片的消息（图片本身即上下文）。
+pub(crate) fn is_ambiguous_tiny_input(prompt: &str) -> bool {
+    let s = prompt.trim();
+    if s.is_empty() || s.contains(crate::remote_hub::ROUTE_IMAGE_HINT_PREFIX) {
+        return false;
+    }
+    let cleaned: String = s
+        .chars()
+        .filter(|c| {
+            !c.is_whitespace()
+                && !matches!(c, '。' | '.' | '!' | '！' | '?' | '？' | ',' | '，' | '~' | '～' | '、')
+        })
+        .collect();
+    if cleaned.is_empty() {
+        return true;
+    }
+    if cleaned.chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    matches!(cleaned.to_lowercase().as_str(), "嗯" | "嗯嗯" | "哦" | "噢" | "啊" | "呀" | "呃" | "欸")
+}
+
+/// 空壳任务拦截硬门（2026-12-29 用户拍板）：仅当输入为极短无实义字符**且当前聊天无有效 followup 上下文**时，
+/// 本地直接改 `clarify` 而不交驻留总控新建空任务；有 followup 上下文时照常交驻留总控判断「接着上一条做第 1 点」。
+/// 不影响 `create_new` 对真实需求的低置信直接执行总规则（本函数不放进 `gate_llm`/`apply_default_new_fallback`）。
+pub(crate) fn should_clarify_ambiguous_tiny(prompt: &str, has_followup: bool) -> bool {
+    !has_followup && is_ambiguous_tiny_input(prompt)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -652,6 +682,45 @@ mod tests {
         for non in ["你好，帮我改下脚本", "查一下期权面板", "加一个二级超跌", ""] {
             assert!(!is_casual_greeting(non), "真实需求不误判寒暄：{non}");
         }
+    }
+
+    #[test]
+    fn ambiguous_tiny_input_matches_only_bare_digits_punctuation_and_fillers() {
+        for tiny in ["1", "2", "01", " 12。 ", "12345", "?", "？", "...", "嗯", "嗯嗯", "哦", "呃", "，"] {
+            assert!(is_ambiguous_tiny_input(tiny), "应识别为极短无实义输入：{tiny:?}");
+        }
+        for meaningful in [
+            "",
+            "好", "好的", "ok", "行", "继续", "提交一下", "在吗",
+            "1. 先改左侧日期列表", "选第1个方案", "查一下期权面板", "把 1 号任务跑完",
+            "嗯，把前面说的同步做了", "帮我跑一下回测",
+        ] {
+            assert!(!is_ambiguous_tiny_input(meaningful), "真实需求或承接词不误判：{meaningful:?}");
+        }
+        // 附带图片路径提示时，即便文字只是 "1" 也按带图消息交给总控，不拦截
+        let with_img = format!("1{}", crate::remote_hub::ROUTE_IMAGE_HINT_PREFIX);
+        let with_img = format!("{with_img}/tmp/a.png]");
+        assert!(!is_ambiguous_tiny_input(&with_img), "带图消息不走纯文本极短拦截");
+    }
+
+    #[test]
+    fn ambiguous_tiny_clarify_only_without_followup_and_never_changes_default_new() {
+        assert!(should_clarify_ambiguous_tiny("1", false), "无上下文单发数字应本地拦截澄清");
+        assert!(should_clarify_ambiguous_tiny("嗯", false));
+        assert!(!should_clarify_ambiguous_tiny("1", true), "有 followup 上下文时交驻留总控理解选项");
+
+        // 总规则不变：有真实需求文本时 create_new 低置信仍直接执行；极短输入不经 gate_llm 默认新建
+        let f = fixture("idle", true);
+        let d_new = gate_llm("r-new", llm(ACT_NEW, None, Some("p1"), 0.42), &f.params());
+        assert_eq!(d_new.action, crate::dispatcher::types::ACT_NEW);
+        assert!(d_new.auto_execute, "真实需求 create_new 低置信直接执行总规则不得被改动");
+
+        // 本地 clarify 硬门本身恒不自动执行、不转新建
+        let params = GateParams { context_project_id: None, ..f.params() };
+        let d_clarify = decide_clarify_manual("r-tiny", "请补充完整需求", "ambiguous_tiny_input", &params);
+        assert_eq!(d_clarify.action, crate::dispatcher::types::ACT_CLARIFY);
+        assert!(!d_clarify.auto_execute);
+        assert_eq!(d_clarify.block_reason.as_deref(), Some("ambiguous_tiny_input"));
     }
 
     #[test]

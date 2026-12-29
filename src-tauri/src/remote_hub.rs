@@ -342,6 +342,13 @@ pub(crate) fn upsert_peer_clarify(st: &mut RemoteHubState, pc: PendingClarify) {
     st.pending_clarifies.push(pc);
 }
 
+/// 纯函数：未自动下发时是否把该条 prompt 暂存为 `pending_clarifies` 供下一条合并。
+/// `ambiguous_tiny_input`（如单发 `"1"`）在无附带图片时不暂存——否则用户下一条真实需求会被拼成
+/// `"1\n用户补充说明：<真实需求>"`，污染路由输入；有附带图片时仍暂存以保住图片路径。
+pub(crate) fn should_save_pending_clarify(block_reason: Option<&str>, has_images: bool) -> bool {
+    !(block_reason == Some("ambiguous_tiny_input") && !has_images)
+}
+
 /// 纯函数：给某 (channel, chatKey) 登记一次权限推送（仅 permission_prompt 调用方会调用）。
 pub(crate) fn record_perm_push_in(st: &mut RemoteHubState, task_id: &str, channel: &str, chat_key: &str, kind: &str, now: i64) {
     st.perm_pushes.retain(|e| now.saturating_sub(e.notified_at) <= PERM_PUSH_TTL_MS);
@@ -1067,18 +1074,21 @@ pub(crate) async fn handle_incoming(
     }
 
     if !d.auto_execute {
-        // 自「默认新建」规则后，走到这里只剩安全/状态硬门；暂存合并后的需求与图片路径供后续补充/「新建」继续用
-        let saved_prompt = if route_prompt.trim().is_empty() { user_text.trim().to_string() } else { route_prompt.clone() };
-        let _ = mutate_state(|st| {
-            upsert_peer_clarify(st, PendingClarify {
-                channel: channel.to_string(),
-                chat_key: chat_key.to_string(),
-                prompt: saved_prompt,
-                project_id: d.project_id.clone(),
-                created_at: now,
-                image_paths: all_image_paths.clone(),
+        // 自「默认新建」规则后，走到这里只剩安全/状态硬门与寒暄/极短输入澄清；暂存合并后的需求与图片路径供后续补充/「新建」继续用
+        // （极短无实义输入无图片时不暂存文本前缀，避免污染下一条真实需求）
+        if should_save_pending_clarify(d.block_reason.as_deref(), !all_image_paths.is_empty()) {
+            let saved_prompt = if route_prompt.trim().is_empty() { user_text.trim().to_string() } else { route_prompt.clone() };
+            let _ = mutate_state(|st| {
+                upsert_peer_clarify(st, PendingClarify {
+                    channel: channel.to_string(),
+                    chat_key: chat_key.to_string(),
+                    prompt: saved_prompt,
+                    project_id: d.project_id.clone(),
+                    created_at: now,
+                    image_paths: all_image_paths.clone(),
+                });
             });
-        });
+        }
         let mut msg = match d.block_reason.as_deref() {
             Some("target_input_required") => {
                 let label = d.task_id.as_deref().map(|tid| resolve_task_label(tid, d.project_id.as_deref())).unwrap_or_else(|| "目标会话".to_string());
@@ -1089,6 +1099,7 @@ pub(crate) async fn handle_incoming(
             Some("fork_confirm") => "分叉会话需要你在桌面确认一下：可点右侧面板确认，或直接回复「新建」以普通新会话执行。".to_string(),
             Some("project_unresolved") => "目前还没有可用的项目目录，请先在飞流桌面添加一个项目目录后再发。".to_string(),
             Some("casual_greeting") => "你好！我在线～直接告诉我你想做什么就行（比如「查一下期权面板…」或「把飞流 logo 发我」），寒暄不会给你新建空任务。".to_string(),
+            Some("ambiguous_tiny_input") => "这条消息太短（像单个数字或语气词），我还不知道要做什么，已拦下没有新建任务。\n请直接补一句完整需求（比如「继续刚才的期权面板把第 1 点做了」或「帮我整理今天的操作记录」）。".to_string(),
             _ => format!("这条消息暂未自动下发（{}）。你可以补充具体项目名后重发，或回「新建」直接开新会话执行。", d.reason),
         };
         if !all_image_paths.is_empty() {
@@ -1941,6 +1952,19 @@ mod tests {
         // 无 targetTaskId 的 sent 不登记
         assert!(apply_report_to_state(&mut st, &report("sent", None), 300).is_none());
         assert_eq!(st.pending_replies.len(), 1);
+    }
+
+    #[test]
+    fn tiny_input_clarify_not_saved_without_images_so_next_prompt_stays_clean() {
+        assert!(!should_save_pending_clarify(Some("ambiguous_tiny_input"), false));
+        assert!(should_save_pending_clarify(Some("ambiguous_tiny_input"), true), "有图仍需暂存图片路径");
+        assert!(should_save_pending_clarify(Some("untrusted_dir"), false), "安全硬门仍按原逻辑暂存");
+        assert!(should_save_pending_clarify(Some("casual_greeting"), false), "寒暄原有行为不变");
+        assert!(should_save_pending_clarify(None, false));
+
+        let mut st = RemoteHubState::default();
+        // 模拟极短输入拦截后未写 pending_clarifies：下一条真实需求原样进入路由，不带 "1\n用户补充说明：" 前缀
+        assert!(take_peer_clarify(&mut st, "wechat", "chat-a", 1000).is_none());
     }
 
     #[test]

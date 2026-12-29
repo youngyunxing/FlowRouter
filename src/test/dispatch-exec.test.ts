@@ -73,10 +73,12 @@ describe("dispatchExec pure helpers", () => {
   });
 
   test("block reason descriptions are localized and non-empty", () => {
-    for (const code of ["target_input_required", "untrusted_dir", "low_confidence", "target_missing", "process_alive", "project_unresolved", "fork_confirm", "router_error"]) {
+    for (const code of ["target_input_required", "untrusted_dir", "low_confidence", "target_missing", "process_alive", "project_unresolved", "fork_confirm", "router_error", "ambiguous_tiny_input"]) {
       expect(describeBlockReason(code).length).toBeGreaterThan(5);
     }
     expect(describeBlockReason("casual_greeting")).toContain("直接说要做什么");
+    expect(describeBlockReason("ambiguous_tiny_input")).toContain("没有新建任务");
+    expect(describeBlockReason("ambiguous_tiny_input")).not.toContain("未自动执行（ambiguous_tiny_input）");
   });
 
   test("isDispatcherToggleShortcut only matches plain Cmd+K case-insensitively", () => {

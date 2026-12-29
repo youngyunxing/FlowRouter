@@ -137,6 +137,8 @@ export function describeBlockReason(reason: string | undefined): string {
       return "还没确定要在哪个项目新建，请选择一个项目。";
     case "casual_greeting":
       return "你好！直接说要做什么就行，寒暄不会新建任务。";
+    case "ambiguous_tiny_input":
+      return "你只发了一个简短字符，还不确定要做什么，已拦下没有新建任务。请补充一句完整需求，或在下方选择要交给的会话。";
     case "fork_confirm":
       return "将从所选会话分叉出一个新会话（不影响原会话），请确认。";
     case "router_error":

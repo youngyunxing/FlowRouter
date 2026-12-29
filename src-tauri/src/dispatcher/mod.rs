@@ -1,6 +1,7 @@
 //! Dispatcher 后端纯决策入口（绝不执行 PTY、绝不写 tasks.json）。
 //! 路由大脑是固定 DeepSeek 的驻留总控主会话（`unified_hub_session::resident_route_turn`），
-//! 产出 `RouteDecision` 由前端 `useDispatcher` 复用手动任务编排函数执行；不保留本地快路径分支（2026-12-28 用户拍板）。
+//! 产出 `RouteDecision` 由前端 `useDispatcher` 复用手动任务编排函数执行；不保留本地路由派发快路径分支（2026-12-28 用户拍板），
+//! 仅保留纯寒暄与无 followup 上下文的极短无实义输入两类本地 `clarify` 硬门（绝不自动派发/新建）。
 
 pub(crate) mod audit;
 pub(crate) mod explicit;
@@ -28,7 +29,8 @@ use self::index::{
     recall_candidates, ScoredCard, SessionCard,
 };
 use self::policy::{
-    decide_clarify_manual, gate_llm, is_casual_greeting, trusted_paths_from_claude_json, GateParams,
+    decide_clarify_manual, gate_llm, is_casual_greeting, should_clarify_ambiguous_tiny,
+    trusted_paths_from_claude_json, GateParams,
 };
 use self::router::{
     build_resident_route_prompt, extract_route_value, parse_llm_route_json,
@@ -334,6 +336,19 @@ pub async fn dispatcher_decide(
             ),
             None,
             Some("casual"),
+            false,
+        )
+    } else if should_clarify_ambiguous_tiny(&prompt_trim, followup.is_some()) {
+        // 空壳任务拦截（2026-12-29 拍板）：无有效 followup 上下文的单字符/纯数字等，本地澄清不新建
+        (
+            decide_clarify_manual(
+                &request_id,
+                "你只发了一个简短字符，我还不知道具体要做什么，请补充一句完整需求",
+                "ambiguous_tiny_input",
+                &params,
+            ),
+            None,
+            Some("ambiguous_tiny_input"),
             false,
         )
     } else {
