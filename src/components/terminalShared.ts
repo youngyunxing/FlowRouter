@@ -263,24 +263,32 @@ export function attachMacWebKitTerminalGuard({
     syncSelectionGuard();
   };
 
-  const handlePointerUp = (e: PointerEvent) => {
-    if (e.button !== 0) return;
-    // document 级监听：必须先确认是终端发起的拖选流程，否则会把别处输入框的焦点抢走。
+  const endSelection = (refocus: boolean) => {
     if (!pointerSelecting) return;
     pointerSelecting = false;
     writer?.setSelectionPaused(false);
     terminalHasSelection = term.hasSelection();
     syncSelectionGuard();
-    refocusTextarea();
+    if (refocus) refocusTextarea();
+  };
+
+  const handlePointerUp = (e: PointerEvent) => {
+    if (e.button !== 0) return;
+    // window capture 级监听：鼠标在终端外松手、或下游 stopPropagation 时也能立刻恢复输出，避免选区后终端冻结。
+    endSelection(true);
   };
 
   const handlePointerCancel = () => {
-    if (!pointerSelecting) return;
-    pointerSelecting = false;
-    writer?.setSelectionPaused(false);
-    terminalHasSelection = term.hasSelection();
-    syncSelectionGuard();
-    refocusTextarea();
+    endSelection(true);
+  };
+
+  const handleWindowBlur = () => {
+    endSelection(false);
+  };
+
+  // 选区后（或鼠标仍在按住）直接滚轮：先解除输出暂停，保证终端立即可滚动/刷新。
+  const handleContainerWheel = () => {
+    endSelection(false);
   };
 
   const handleDocumentPointerDown = (e: PointerEvent) => {
@@ -310,16 +318,20 @@ export function attachMacWebKitTerminalGuard({
   });
 
   container.addEventListener("pointerdown", handlePointerDown);
-  document.addEventListener("pointerup", handlePointerUp);
-  document.addEventListener("pointercancel", handlePointerCancel);
+  window.addEventListener("pointerup", handlePointerUp, true);
+  window.addEventListener("pointercancel", handlePointerCancel, true);
+  window.addEventListener("blur", handleWindowBlur);
+  container.addEventListener("wheel", handleContainerWheel, { passive: true });
   document.addEventListener("pointerdown", handleDocumentPointerDown, true);
   document.addEventListener("keydown", handleKeyDown, true);
 
   return () => {
     selectionDisposable.dispose();
     container.removeEventListener("pointerdown", handlePointerDown);
-    document.removeEventListener("pointerup", handlePointerUp);
-    document.removeEventListener("pointercancel", handlePointerCancel);
+    window.removeEventListener("pointerup", handlePointerUp, true);
+    window.removeEventListener("pointercancel", handlePointerCancel, true);
+    window.removeEventListener("blur", handleWindowBlur);
+    container.removeEventListener("wheel", handleContainerWheel);
     document.removeEventListener("pointerdown", handleDocumentPointerDown, true);
     document.removeEventListener("keydown", handleKeyDown, true);
     // 兜底：若卸载时仍处于选区拖动状态，恢复 textarea，避免下次输入丢失。
@@ -676,6 +688,8 @@ export function attachClaudeAltScreenWheelScroll(
     if (term.buffer.active.type !== "alternate") return true;
     if (term.modes.mouseTrackingMode !== "none") return true;
     const seq = altScreenWheelScrollSequence(state, ev.deltaY, ev.deltaMode, term.rows);
+    // 全屏固定视口滚动后，旧屏幕坐标的选区高亮会错位：滚轮滚动时清掉本地选区（已复制内容不受影响）
+    if (term.hasSelection()) term.clearSelection();
     if (seq) sendInput(seq);
     ev.preventDefault();
     return false;
