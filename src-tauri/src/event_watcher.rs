@@ -67,6 +67,12 @@ fn current_activity_epoch(task_id: &str) -> u64 {
     activity_epoch().lock().get(task_id).copied().unwrap_or(0)
 }
 
+/// PTY 退出时递增代次，使仍在等待输出安静的迟到 Stop 线程在写状态/回填回复前退出，
+/// 由退出收尾统一结算最后一轮，避免两边重复或竞态覆盖。
+pub(crate) fn invalidate_task_epoch(task_id: &str) {
+    bump_activity_epoch(task_id);
+}
+
 #[derive(Clone, Debug, Deserialize)]
 struct HookEvent {
     #[serde(default)]
@@ -566,7 +572,9 @@ pub(crate) fn reconcile_clear_input_required(app: &AppHandle, task_id: &str, nex
 pub fn cleanup_task_events(task_id: &str) {
     last_status().lock().remove(task_id);
     attention_kind().lock().remove(task_id);
-    activity_epoch().lock().remove(task_id);
+    // 代次 +1 而非删除回 0：正在等待输出安静的 Stop 线程拿着旧代次（≥1），
+    // 若直接删成 0 会立即判过期返回（丢掉退出前最后一轮回复），若未来复用旧键也可能撞代次。
+    invalidate_task_epoch(task_id);
     crate::pty::clear_pty_output_state(task_id);
     if let Ok(dir) = crate::hooks::events_dir_for(task_id) {
         let _ = fs::remove_dir_all(dir);
@@ -683,5 +691,23 @@ mod tests {
         let (off3, recs3, _) = drain_inject_log_file(&p, off2).unwrap();
         assert_eq!(recs3.len(), 1);
         assert_eq!(off3 as usize, format!("{line4}\n").len());
+    }
+
+    #[test]
+    fn cleanup_task_events_invalidates_pending_stop_epoch_instead_of_resetting_to_zero() {
+        let tid = "test-cleanup-epoch-unique-1";
+        let ep = bump_activity_epoch(tid);
+        assert!(ep >= 1);
+        assert_eq!(current_activity_epoch(tid), ep);
+
+        // 模拟 Stop 线程还在等输出安静时 PTY 已退出并清理：代次必须变大而非回 0，保证 Stop 线程判过期退出
+        cleanup_task_events(tid);
+        let after_cleanup = current_activity_epoch(tid);
+        assert!(after_cleanup > ep, "cleanup 后代次必须严格大于 Stop 记录的代次，不能清零");
+        assert_ne!(after_cleanup, current_activity_epoch("never-seen-task"), "不能回落到未见过任务的默认值 0");
+
+        let ep2 = bump_activity_epoch(tid);
+        assert!(ep2 > after_cleanup);
+        activity_epoch().lock().remove(tid);
     }
 }

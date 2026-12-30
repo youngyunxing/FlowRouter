@@ -1218,6 +1218,70 @@ pub(crate) fn on_task_turn_completed(task_id: &str, transcript_path_hint: &str) 
     });
 }
 
+/// PTY 已退出且非 App 正常退出时，结算仍挂在该任务上的远程期望回复（`pending_replies`）。
+/// 若退出前最后一轮已干净完成（`final_reply` 非空）：把真实回复发给最早一个期望回复（FIFO），其余仍挂着的期望回复单独说明收尾；
+/// 若本轮未生成完成回复（手动中断/拒绝工具后退出）：把所有期望回复收口并主动通知对应聊天，避免挂到数小时超时。
+/// 若调用方在落盘前已拉起新 PTY（`child_handles` 含该 task）则完全不动，防误清新一轮的期望回复。
+pub(crate) fn on_task_exit_settle_pending(app: &AppHandle, task_id: &str, final_reply: Option<String>) {
+    {
+        let tm = app.state::<crate::TaskManager>();
+        if tm.child_handles.lock().contains_key(task_id) {
+            return;
+        }
+    }
+    let (reply_item, leftover) = mutate_state(|st| {
+        let reply_item = final_reply
+            .as_ref()
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|_| pop_fifo_pending_for_task(&mut st.pending_replies, task_id));
+        let mut taken = Vec::new();
+        st.pending_replies.retain(|p| {
+            if p.task_id == task_id {
+                taken.push(p.clone());
+                false
+            } else {
+                true
+            }
+        });
+        (reply_item, taken)
+    })
+    .unwrap_or((None, Vec::new()));
+    if reply_item.is_none() && leftover.is_empty() {
+        return;
+    }
+    let task_id_owned = task_id.to_string();
+    tauri::async_runtime::spawn(async move {
+        let mut sent_pairs: HashSet<(String, String)> = HashSet::new();
+        if let (Some(item), Some(reply)) = (reply_item, final_reply) {
+            let pair = (item.channel.clone(), item.chat_key.clone());
+            sent_pairs.insert(pair);
+            let body = reply.trim().to_string();
+            if send_remote_text(&item.channel, &item.chat_key, &body).await.is_err() {
+                // 发送失败时插回（保留原 created_at，FIFO 仍排最前）以便重试，避免静默丢失
+                let _ = mutate_state(|st| {
+                    st.pending_replies.insert(0, item);
+                });
+            }
+        }
+        if leftover.is_empty() {
+            return;
+        }
+        let label = resolve_task_label(&task_id_owned, None);
+        let note = if sent_pairs.is_empty() {
+            format!("「{label}」会话已退出，本轮未生成完成回复（可能已手动中断或退出终端）；如需继续请直接回复「继续」或补充要求。")
+        } else {
+            format!("「{label}」会话已退出，部分后续消息未单独回复；如需继续请直接回复「继续」或补充要求。")
+        };
+        for p in leftover {
+            let pair = (p.channel.clone(), p.chat_key.clone());
+            if !sent_pairs.insert(pair) {
+                continue;
+            }
+            let _ = send_remote_text(&p.channel, &p.chat_key, &note).await;
+        }
+    });
+}
+
 pub(crate) fn on_task_input_required(task_id: &str) {
     let now = chrono::Local::now().timestamp_millis();
     let kind = task_attention_kind(task_id);

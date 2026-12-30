@@ -248,6 +248,12 @@ fn finalize_task_exit(
     }
 
     if is_cancelled {
+        crate::event_watcher::invalidate_task_epoch(task_id);
+        crate::unified_session::close_task_waiting_records(
+            app,
+            task_id,
+            "任务已取消，结束该轮等待；可点「回复继续处理」重新发送。",
+        );
         let _ = fs::remove_dir_all(task_attachments_dir(project_path, task_id));
         return;
     }
@@ -349,6 +355,64 @@ fn finalize_task_exit(
         facts_session_path.is_some(),
         status,
     );
+    if status == "done" {
+        // 用户手动 Esc 中断/拒绝工具不会触发 Stop Hook（若再直接 /exit，进程以 code 0 落 done），
+        // 或 Stop 尚在等输出安静时 PTY 已退出（cleanup 使迟到 Stop 作废）：
+        // 退出收尾统一结算遗留 waiting_reply 卡与未回的远程 pending_replies，避免永久转圈/挂到超时。
+        // 先递增代次让仍在等输出安静的 Stop 线程退出，再由本线程在 1.2s 后统一结算（期间若拉起新 PTY 则不动）。
+        crate::event_watcher::invalidate_task_epoch(task_id);
+        let app_for_settle = app.clone();
+        let tid_for_settle = task_id.to_string();
+        let path_from_exit = facts_session_path.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1_200));
+            if is_app_exiting() {
+                return;
+            }
+            let has_live_child = {
+                let tm = app_for_settle.state::<TaskManager>();
+                let live = tm.child_handles.lock().contains_key(&tid_for_settle);
+                live
+            };
+            if has_live_child {
+                return;
+            }
+            // 解析最新任务会话信息（与 record_stopped_turn 一致）
+            let mut task_session_id: Option<String> = None;
+            let mut task_session_path: Option<String> = None;
+            if let Ok(projects) = crate::storage::load_projects() {
+                'outer: for p in &projects {
+                    if let Ok(tasks) = crate::storage::load_project_tasks(p.id.clone()) {
+                        for t in tasks {
+                            if t.id == tid_for_settle {
+                                task_session_id = t.claude_session_id;
+                                task_session_path = t.claude_session_path;
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+            }
+            let path = path_from_exit
+                .filter(|p| !p.trim().is_empty())
+                .or(task_session_path.clone())
+                .unwrap_or_default();
+            let final_turn = crate::unified_session::extract_clean_final_turn_reply(&path);
+            crate::unified_session::settle_task_exit_cards(
+                &app_for_settle,
+                &tid_for_settle,
+                task_session_id,
+                if path.is_empty() { None } else { Some(path) },
+                final_turn.clone(),
+                false,
+            );
+            if is_app_exiting() {
+                return;
+            }
+            let reply_for_remote = final_turn.map(|(_, r)| r);
+            crate::remote_hub::on_task_exit_settle_pending(&app_for_settle, &tid_for_settle, reply_for_remote);
+        });
+    }
     crate::event_watcher::cleanup_task_events(task_id);
 }
 
@@ -1494,6 +1558,12 @@ pub async fn cancel_task(
     // 清理任务附件
     let _ = fs::remove_dir_all(task_attachments_dir(&project_path, &task_id));
     crate::event_watcher::cleanup_task_events(&task_id);
+    // 取消任务立即关闭该任务尚未完成的统一会话等待卡片（无活 PTY 时 finalize_task_exit 不会再跑，也必须收口）
+    crate::unified_session::close_task_waiting_records(
+        &app,
+        &task_id,
+        "任务已取消，结束该轮等待；可点「回复继续处理」重新发送。",
+    );
 
     Ok(())
 }

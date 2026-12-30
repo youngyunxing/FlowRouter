@@ -6,12 +6,14 @@
 //!   **只记录统一入口产生的对话**：用户直接在左侧/终端输入的轮次不新建记录；旧 `source="terminal"` 记录读取过滤、写盘清理；
 //! - 每次变更 emit `unified-session:changed` 通知前端刷新。
 
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 use crate::autonomy::store::{hash16_hex, read_json_from, truncate_chars, write_json_atomic};
 
@@ -21,6 +23,15 @@ const MAX_REPLY_CHARS: usize = 3000;
 const DUP_REPLY_WINDOW_MS: i64 = 120_000;
 /// 孤儿 `queued` 记录收口宽限期：保护 `followUpOnTask` 预写 `queued` 卡后到 `enqueueItem` 入队之间的在途窗口。
 const ORPHAN_QUEUED_GRACE_MS: i64 = 120_000;
+/// 任务终态 `waiting_reply` 对账宽限期：仅对超 90s 未更新且任务已终态、当前无活 PTY 的卡片自愈，
+/// 保护退出前最后一刻正在落盘的 Stop 回填与立即 resume 拉起新 PTY 的窗口。
+const ORPHAN_WAITING_TERMINAL_GRACE_MS: i64 = 90_000;
+const NOTE_EXIT_NO_REPLY: &str =
+    "会话已退出，本轮未收到完成回调（可能已手动中断或拒绝工具调用后退出）；可点「回复继续处理」继续。";
+const NOTE_EXIT_LEFT_OVER: &str =
+    "会话进程已退出，该条未获得单独回复；可点「回复继续处理」继续。";
+const NOTE_CANCELLED_WAITING: &str =
+    "任务已取消，结束该轮等待；可点「回复继续处理」重新发送。";
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -450,6 +461,294 @@ pub(crate) fn close_task_waiting_records(app: &AppHandle, task_id: &str, note: &
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LastContentKind {
+    Prompt,
+    Text,
+    ToolUse,
+    ToolResult,
+}
+
+/// 纯函数：流式提取「最后一轮干净完成」的真实用户原话与助手回复。
+/// 只有最后一条内容型消息（user/assistant，忽略 system/attachment/snapshot 等非内容行）是 assistant 纯文本、
+/// 且该用户原话之后确实出现过 assistant 文本时才返回 `Some`。
+/// 中途 Esc 中断（尾部是拒绝 tool_result 或中断提示）、assistant 停在 tool_use 等未完成轮一律返回 `None`，
+/// 避免把上一轮的旧回复错填给本轮未答完的提问。
+pub(crate) fn extract_clean_final_turn_reply_from_reader<R: BufRead>(reader: R) -> Option<(String, String)> {
+    let mut last_prompt = String::new();
+    let mut last_reply = String::new();
+    let mut last_kind: Option<LastContentKind> = None;
+
+    for line_res in reader.lines() {
+        let Ok(line) = line_res else { continue };
+        if line.trim().is_empty() || line.len() > 2 * 1024 * 1024 {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+        if value.get("isSidechain").and_then(serde_json::Value::as_bool).unwrap_or(false) {
+            continue;
+        }
+        let is_meta = value.get("isMeta").and_then(serde_json::Value::as_bool).unwrap_or(false);
+        match value.get("type").and_then(serde_json::Value::as_str).unwrap_or("") {
+            "user" if !is_meta => {
+                let Some(content) = value.get("message").and_then(|m| m.get("content")) else { continue };
+                match content {
+                    serde_json::Value::String(s) => {
+                        let t = s.trim();
+                        if t.is_empty() || crate::session::is_local_command_echo(t) {
+                            continue;
+                        }
+                        last_prompt = crate::telemetry::redact::redact_text(t);
+                        last_reply.clear();
+                        last_kind = Some(LastContentKind::Prompt);
+                    }
+                    serde_json::Value::Array(blocks) => {
+                        if blocks.iter().any(|b| b.get("type").and_then(serde_json::Value::as_str) == Some("tool_result")) {
+                            last_kind = Some(LastContentKind::ToolResult);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "assistant" => {
+                let Some(blocks) = value.get("message").and_then(|m| m.get("content")).and_then(serde_json::Value::as_array) else {
+                    continue;
+                };
+                let mut last_text_in_msg: Option<String> = None;
+                let mut has_tool_use = false;
+                for block in blocks {
+                    match block.get("type").and_then(serde_json::Value::as_str) {
+                        Some("text") => {
+                            if let Some(t) = block.get("text").and_then(serde_json::Value::as_str).map(str::trim).filter(|t| !t.is_empty()) {
+                                last_text_in_msg = Some(crate::telemetry::redact::redact_text(t));
+                            }
+                        }
+                        Some("tool_use") => has_tool_use = true,
+                        _ => {}
+                    }
+                }
+                if let Some(t) = last_text_in_msg {
+                    last_reply = t;
+                }
+                if has_tool_use {
+                    last_kind = Some(LastContentKind::ToolUse);
+                } else if !last_reply.is_empty() {
+                    last_kind = Some(LastContentKind::Text);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if last_kind == Some(LastContentKind::Text) && !last_prompt.trim().is_empty() && !last_reply.trim().is_empty() {
+        Some((last_prompt, last_reply))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn extract_clean_final_turn_reply(session_path: &str) -> Option<(String, String)> {
+    if session_path.trim().is_empty() {
+        return None;
+    }
+    let file = std::fs::File::open(session_path).ok()?;
+    extract_clean_final_turn_reply_from_reader(BufReader::new(file))
+}
+
+/// 纯函数：只收口仍为 `waiting_reply` 的目标任务记录（绝不触碰 `queued` 排队项、`collab` 卡或已 `completed` 卡），
+/// 并遵守 `min_age_ms` 宽限期，防止误伤刚写入或刚 resume 到的新一轮卡片。
+pub(crate) fn close_terminal_waiting_only_in(
+    list: &mut Vec<UnifiedSessionRecord>,
+    task_notes: &HashMap<String, String>,
+    now: i64,
+    min_age_ms: i64,
+) -> bool {
+    let mut changed = false;
+    for r in list.iter_mut() {
+        if r.status != "waiting_reply" {
+            continue;
+        }
+        let Some(tid) = r.task_id.as_deref() else { continue };
+        let Some(note) = task_notes.get(tid) else { continue };
+        if now.saturating_sub(r.updated_at) < min_age_ms {
+            continue;
+        }
+        r.status = "completed".into();
+        r.reply_text = Some(note.clone());
+        r.finished_at = Some(now);
+        r.updated_at = now;
+        changed = true;
+    }
+    changed
+}
+
+/// PTY 退出时（非 App 正常退出）结算该任务遗留的 `waiting_reply` 卡：
+/// - 若最后一轮在 JSONL 中干净完成（常见于 `/exit` 太快、Stop 还在等输出安静）：用真实回复回填；
+/// - 若最后一轮被中断/未产生回复或有多余在等卡：写明原因关闭为 `completed`，保留「回复继续处理」入口；
+/// - 全程以 `is_live()`（当前 `TaskManager` 是否又持有该 task 的活 PTY 子进程）做护栏，已拉起新进程则绝不动卡。
+pub(crate) fn settle_task_exit_cards(
+    app: &AppHandle,
+    task_id: &str,
+    session_id: Option<String>,
+    session_path: Option<String>,
+    final_turn: Option<(String, String)>,
+    cancelled: bool,
+) {
+    if task_id.trim().is_empty() {
+        return;
+    }
+    let is_live = || {
+        let tm = app.state::<crate::TaskManager>();
+        let live = tm.child_handles.lock().contains_key(task_id);
+        live
+    };
+    let now = chrono::Local::now().timestamp_millis();
+    let note = if cancelled {
+        NOTE_CANCELLED_WAITING.to_string()
+    } else if final_turn.is_some() {
+        NOTE_EXIT_LEFT_OVER.to_string()
+    } else {
+        NOTE_EXIT_NO_REPLY.to_string()
+    };
+    let mut notes = HashMap::new();
+    notes.insert(task_id.to_string(), note);
+
+    if is_live() {
+        return;
+    }
+    let changed = mutate_records(|list| {
+        if is_live() {
+            return false;
+        }
+        let mut changed = false;
+        if let Some((orig_user, reply_text)) = final_turn.as_ref() {
+            let input = TurnReplyInput {
+                task_id: task_id.to_string(),
+                project_id: None,
+                session_id: session_id.clone(),
+                session_path: session_path.clone(),
+                orig_user: orig_user.clone(),
+                reply_text: reply_text.clone(),
+            };
+            if record_turn_reply_in(list, &input, now) {
+                changed = true;
+            }
+        }
+        if close_terminal_waiting_only_in(list, &notes, now, 0) {
+            changed = true;
+        }
+        changed
+    });
+    if let Ok(true) = changed {
+        notify_changed(app);
+    }
+}
+
+/// 读取时自愈：把「`waiting_reply` 超 90s 未更新、任务在 `tasks.json` 已是终态且当前无活 PTY」的历史遗留卡收口。
+/// 平时没有候选卡直接返回 false、零磁盘 IO；只对候选卡所在项目读取 `tasks.json` 与必要的会话 JSONL 尾部事实。
+pub(crate) fn reconcile_terminal_task_waiting_from_storage(
+    list: &mut Vec<UnifiedSessionRecord>,
+    live_pty_ids: &HashSet<String>,
+    now: i64,
+) -> bool {
+    let last_live: HashMap<String, String> = crate::event_watcher::last_status().lock().clone();
+    let is_busy = |tid: &str| {
+        live_pty_ids.contains(tid)
+            || last_live
+                .get(tid)
+                .map(|s| matches!(s.as_str(), "running" | "pending" | "input_required"))
+                .unwrap_or(false)
+    };
+    let mut candidate_tasks: HashSet<String> = HashSet::new();
+    let mut candidate_projects: HashSet<String> = HashSet::new();
+    let mut has_unscoped = false;
+    for r in list.iter().filter(|r| r.status == "waiting_reply") {
+        if now.saturating_sub(r.updated_at) < ORPHAN_WAITING_TERMINAL_GRACE_MS {
+            continue;
+        }
+        let Some(tid) = r.task_id.as_deref().filter(|s| !s.is_empty()) else { continue };
+        if is_busy(tid) {
+            continue;
+        }
+        candidate_tasks.insert(tid.to_string());
+        match r.project_id.as_deref().filter(|s| !s.is_empty()) {
+            Some(pid) => {
+                candidate_projects.insert(pid.to_string());
+            }
+            None => has_unscoped = true,
+        }
+    }
+    if candidate_tasks.is_empty() {
+        return false;
+    }
+
+    let Ok(projects) = crate::storage::load_projects() else { return false };
+    let mut status_by_task: HashMap<String, String> = HashMap::new();
+    let mut meta_by_task: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
+    for p in projects {
+        if !has_unscoped && !candidate_projects.contains(&p.id) {
+            continue;
+        }
+        let Ok(tasks) = crate::storage::load_project_tasks(p.id.clone()) else { continue };
+        for t in tasks {
+            if candidate_tasks.contains(&t.id)
+                && matches!(t.status.as_str(), "done" | "cancelled" | "interrupted" | "failed")
+                && !is_busy(&t.id)
+            {
+                status_by_task.insert(t.id.clone(), t.status.clone());
+                meta_by_task.insert(t.id.clone(), (t.claude_session_id, t.claude_session_path));
+            }
+        }
+    }
+    if status_by_task.is_empty() {
+        return false;
+    }
+
+    let mut changed = false;
+    // 先在锁内做纯记录回填（不读 JSONL），随后统一收口仍处 waiting_reply 的卡
+    let mut notes = HashMap::new();
+    for (tid, st) in &status_by_task {
+        let note = match st.as_str() {
+            "cancelled" => NOTE_CANCELLED_WAITING.to_string(),
+            "interrupted" => "会话已中断，结束该轮等待；可点「回复继续处理」唤醒继续。".to_string(),
+            "failed" => "本轮执行未正常完成（任务已失败），结束等待；可在桌面查看或点「回复继续处理」。".to_string(),
+            _ => NOTE_EXIT_LEFT_OVER.to_string(),
+        };
+        notes.insert(tid.clone(), note);
+    }
+
+    // 对 done 任务解析一次最后干净轮回复（只对仍有超宽限期 waiting_reply 卡的任务读文件，收口后不再触发）
+    let mut done_turns: Vec<(String, Option<String>, Option<String>, Option<(String, String)>)> = Vec::new();
+    for (tid, st) in &status_by_task {
+        if st != "done" {
+            continue;
+        }
+        let (sid, sp) = meta_by_task.get(tid).cloned().unwrap_or((None, None));
+        let final_turn = sp.as_deref().and_then(extract_clean_final_turn_reply);
+        done_turns.push((tid.clone(), sid, sp, final_turn));
+    }
+
+    for (tid, sid, sp, final_turn) in done_turns {
+        if let Some((orig_user, reply_text)) = final_turn {
+            let input = TurnReplyInput {
+                task_id: tid,
+                project_id: None,
+                session_id: sid,
+                session_path: sp,
+                orig_user,
+                reply_text,
+            };
+            if record_turn_reply_in(list, &input, now) {
+                changed = true;
+            }
+        }
+    }
+    if close_terminal_waiting_only_in(list, &notes, now, ORPHAN_WAITING_TERMINAL_GRACE_MS) {
+        changed = true;
+    }
+    changed
+}
+
 /// 纯函数：把超过宽限期仍停留在 `queued`、但其 `requestId` 已不在前端当前派发队列（`active_request_ids`）中的孤儿记录
 /// 收口为 `completed` 并写明未自动送达原因（保留一键「回复继续处理」入口）。绝不触碰 `waiting_reply` / `collab` 或在队记录。
 pub(crate) fn close_orphan_queued_records_in(
@@ -843,8 +1142,15 @@ pub(crate) fn sync_collab_terminal_card_sync(
 }
 
 #[tauri::command]
-pub async fn unified_session_list_records(limit: Option<usize>) -> Result<Vec<UnifiedSessionRecord>, String> {
+pub async fn unified_session_list_records(app: AppHandle, limit: Option<usize>) -> Result<Vec<UnifiedSessionRecord>, String> {
     tokio::task::spawn_blocking(move || {
+        let live_pty_ids: HashSet<String> = app
+            .state::<crate::TaskManager>()
+            .child_handles
+            .lock()
+            .keys()
+            .cloned()
+            .collect();
         let _guard = store_lock().lock();
         let path = records_file_path()?;
         let mut list: Vec<UnifiedSessionRecord> = read_json_from(&path, Vec::new());
@@ -853,6 +1159,9 @@ pub async fn unified_session_list_records(limit: Option<usize>) -> Result<Vec<Un
             changed = true;
         }
         if reconcile_terminal_collab_cards_from_storage(&mut list) {
+            changed = true;
+        }
+        if reconcile_terminal_task_waiting_from_storage(&mut list, &live_pty_ids, chrono::Local::now().timestamp_millis()) {
             changed = true;
         }
         sort_newest_first(&mut list);
@@ -1459,5 +1768,146 @@ mod tests {
         assert_eq!(list[3].collab_run_id.as_deref(), None, "非终态 executing 不回填");
         assert_eq!(list[4].collab_run_id.as_deref(), Some("rP2"), "p2 同项目卡正常绑 p2 的 run");
         assert_eq!(list[5].collab_run_id.as_deref(), None, "超过 60s 窗口不兜底绑定");
+    }
+
+    fn jsonl_lines(objs: Vec<serde_json::Value>) -> std::io::Cursor<Vec<u8>> {
+        let mut s = String::new();
+        for o in objs {
+            s.push_str(&serde_json::to_string(&o).unwrap());
+            s.push('\n');
+        }
+        std::io::Cursor::new(s.into_bytes())
+    }
+
+    fn u_msg(content: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({ "type": "user", "timestamp": "2026-12-29T15:53:41Z", "message": { "role": "user", "content": content } })
+    }
+
+    fn a_msg(blocks: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({ "type": "assistant", "timestamp": "2026-12-29T15:53:50Z", "message": { "role": "assistant", "content": blocks } })
+    }
+
+    #[test]
+    fn clean_final_turn_reply_extracts_only_completed_last_turn() {
+        // 1) 用户 Esc 拒绝工具并中断、随后 /exit（真实 2026-12-29 rednote 卡片形态）：必须返回 None，不拿上一轮旧文案冒充
+        let interrupted = jsonl_lines(vec![
+            u_msg(serde_json::json!("https://www.rednote.com/zh/download 帮我把安卓apk下载下来")),
+            a_msg(serde_json::json!([{"type":"text","text":"我先去找下载地址"},{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"curl x"}}])),
+            u_msg(serde_json::json!([{"type":"tool_result","tool_use_id":"t1","is_error":true,"content":"The user doesn't want to proceed with this tool use."}])),
+            u_msg(serde_json::json!([{"type":"text","text":"[Request interrupted by user for tool use]"}])),
+            serde_json::json!({ "type": "file-history-snapshot" }),
+            u_msg(serde_json::json!("<command-name>/exit</command-name>")),
+            u_msg(serde_json::json!("<local-command-stdout>Goodbye!</local-command-stdout>")),
+        ]);
+        assert_eq!(extract_clean_final_turn_reply_from_reader(interrupted), None);
+
+        // 2) 工具完成后模型给出最终文本，随后 /exit 本地命令回显与非内容行：返回真实最终回复与原 prompt
+        let clean_after_tools = jsonl_lines(vec![
+            u_msg(serde_json::json!("查一下收益")),
+            a_msg(serde_json::json!([{"type":"tool_use","id":"t2","name":"Bash","input":{"command":"ls"}}])),
+            u_msg(serde_json::json!([{"type":"tool_result","tool_use_id":"t2","content":"ok"}])),
+            a_msg(serde_json::json!([{"type":"text","text":"今日收益 +1.2%，运行正常。"}])),
+            serde_json::json!({ "type": "attachment" }),
+            serde_json::json!({ "type": "system", "subtype": "turn_duration" }),
+            u_msg(serde_json::json!("<command-name>/exit</command-name>")),
+            u_msg(serde_json::json!("<local-command-caveat>Caveat: ...</local-command-caveat>")),
+        ]);
+        assert_eq!(
+            extract_clean_final_turn_reply_from_reader(clean_after_tools),
+            Some(("查一下收益".to_string(), "今日收益 +1.2%，运行正常。".to_string()))
+        );
+
+        // 3) assistant 停在 tool_use（进程在工具执行中被退出）：返回 None
+        let mid_tool = jsonl_lines(vec![
+            u_msg(serde_json::json!("跑一下测试")),
+            a_msg(serde_json::json!([{"type":"text","text":"马上跑"},{"type":"tool_use","id":"t3","name":"Bash","input":{"command":"pytest"}}])),
+        ]);
+        assert_eq!(extract_clean_final_turn_reply_from_reader(mid_tool), None);
+
+        // 4) 新一轮只有 prompt 尚未回复时不能取上一轮回复
+        let new_turn_only = jsonl_lines(vec![
+            u_msg(serde_json::json!("第一问")),
+            a_msg(serde_json::json!([{"type":"text","text":"第一答"}])),
+            u_msg(serde_json::json!("第二问")),
+        ]);
+        assert_eq!(extract_clean_final_turn_reply_from_reader(new_turn_only), None);
+    }
+
+    #[test]
+    fn close_terminal_waiting_only_preserves_queued_collab_and_fresh_cards() {
+        let base = UnifiedSessionRecord {
+            id: "w1".into(),
+            request_id: Some("r-old-wait".into()),
+            task_id: Some("t1".into()),
+            project_id: Some("p1".into()),
+            task_title: "测试".into(),
+            user_text: "第一轮".into(),
+            reply_text: None,
+            session_id: None,
+            session_path: None,
+            status: "waiting_reply".into(),
+            source: "unified".into(),
+            created_at: 1_000,
+            updated_at: 1_000,
+            finished_at: None,
+            collab_run_id: None,
+            reply_to_record_id: None,
+        };
+        let mut list = vec![base.clone()];
+        let mut queued_t1 = list[0].clone();
+        queued_t1.id = "q1".into();
+        queued_t1.status = "queued".into();
+        let mut other_task = list[0].clone();
+        other_task.id = "w2".into();
+        other_task.task_id = Some("t2".into());
+        let mut collab_c = list[0].clone();
+        collab_c.id = "c1".into();
+        collab_c.status = "collab".into();
+        let mut fresh_t1 = list[0].clone();
+        fresh_t1.id = "fresh".into();
+        fresh_t1.updated_at = 19_900;
+        list.extend([queued_t1, other_task, collab_c, fresh_t1]);
+
+        let mut notes = HashMap::new();
+        notes.insert("t1".to_string(), NOTE_EXIT_NO_REPLY.to_string());
+        assert!(close_terminal_waiting_only_in(&mut list, &notes, 20_000, 1_000));
+        assert_eq!(list[0].status, "completed");
+        assert_eq!(list[0].reply_text.as_deref(), Some(NOTE_EXIT_NO_REPLY));
+        assert_eq!(list[0].finished_at, Some(20_000));
+        assert_eq!(list[1].status, "queued", "queued 卡绝不因 PTY 退出直接收口，交给前端队列对账");
+        assert_eq!(list[2].status, "waiting_reply", "其它任务卡不受影响");
+        assert_eq!(list[3].status, "collab", "collab 卡不受影响");
+        assert_eq!(list[4].status, "waiting_reply", "宽限期内的新卡不误关");
+        assert!(!close_terminal_waiting_only_in(&mut list, &notes, 20_500, 1_000), "幂等：宽限期未过且无可关卡时不重复变更");
+        assert!(close_terminal_waiting_only_in(&mut list, &notes, 21_000, 1_000), "原新卡过宽限期后若仍挂起则正常收口");
+        assert_eq!(list[4].status, "completed");
+    }
+
+    #[test]
+    fn record_reply_first_then_close_leftover_does_not_overwrite_real_reply() {
+        let mut list = Vec::new();
+        assert!(apply_activity_in(&mut list, &act("waiting_reply", "r1", "t1", "第一条"), 1_000));
+        assert!(apply_activity_in(&mut list, &act("waiting_reply", "r2", "t1", "第二条"), 2_000));
+
+        let input = TurnReplyInput {
+            task_id: "t1".into(),
+            project_id: None,
+            session_id: Some("sid".into()),
+            session_path: Some("/tmp/s.jsonl".into()),
+            orig_user: "第一条".into(),
+            reply_text: "第一条的真实回复".into(),
+        };
+        assert!(record_turn_reply_in(&mut list, &input, 5_000));
+        let mut notes = HashMap::new();
+        notes.insert("t1".to_string(), NOTE_EXIT_LEFT_OVER.to_string());
+        assert!(close_terminal_waiting_only_in(&mut list, &notes, 5_001, 0));
+
+        let r1 = by_rid(&list, "r1");
+        let r2 = by_rid(&list, "r2");
+        assert_eq!(r1.status, "completed");
+        assert_eq!(r1.reply_text.as_deref(), Some("第一条的真实回复"), "真实回复绝不被退出收口说明覆盖");
+        assert_eq!(r1.session_id.as_deref(), Some("sid"));
+        assert_eq!(r2.status, "completed");
+        assert_eq!(r2.reply_text.as_deref(), Some(NOTE_EXIT_LEFT_OVER));
     }
 }

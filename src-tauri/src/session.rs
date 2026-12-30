@@ -1241,7 +1241,7 @@ pub(crate) struct TaskFacts {
     pub turn_count: usize,
 }
 
-fn is_local_command_echo(s: &str) -> bool {
+pub(crate) fn is_local_command_echo(s: &str) -> bool {
     let t = s.trim_start();
     t.starts_with("<local-command") || t.starts_with("<command-name>")
 }
