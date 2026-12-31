@@ -1,5 +1,5 @@
 //! 会话空闲自动停进程与后续用到自动恢复（`docs/状态机.md` 空闲自动休眠、`docs/dispatcher-prd.md` FR-16 后条款）：
-//! - 默认开启、无开关：连续 `idle`/`awaiting_review` 满 30 分钟才向 Claude PTY 发送 `/exit` + `\r` 优雅退出；
+//! - 默认开启、无开关：连续 `idle`/`awaiting_review` 满 24 小时才向 Claude PTY 发送 `/exit` + `\r` 优雅退出（2026-12-31 起由 30 分钟延长为 24 小时）；
 //! - 绝不停 `running`/`pending`/`input_required` 与 shell 终端；进入非空闲状态立即重置连续空闲计时；
 //! - 不伪造 task-status：真实子进程退出后由既有 `pty.rs` `finalize_task_exit` 置 `done` 并清理句柄/挂载；
 //! - 后续 Dispatcher 分类（`done` / `idle`+`processAlive=false`）自动 `resume_task --resume` 恢复并发送新需求。
@@ -14,7 +14,7 @@ use tauri::{AppHandle, Manager};
 
 use crate::TaskManager;
 
-pub(crate) const IDLE_TIMEOUT_SECS: u64 = 30 * 60;
+pub(crate) const IDLE_TIMEOUT_SECS: u64 = 24 * 60 * 60;
 const SCAN_INTERVAL_SECS: u64 = 15;
 const EXIT_RESEND_COOLDOWN_MS: i64 = 5 * 60 * 1000;
 
@@ -201,6 +201,15 @@ pub(crate) fn init_idle_reaper(app: AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_timeout_default_is_24_hours() {
+        assert_eq!(IDLE_TIMEOUT_SECS, 24 * 60 * 60);
+        let t0 = 1_000_000i64;
+        let tr = next_idle_track(IdleTrackState::default(), "idle", t0);
+        assert!(!should_send_idle_exit(tr, "claude", "idle", true, t0 + 23 * 3600_000, IDLE_TIMEOUT_SECS));
+        assert!(should_send_idle_exit(tr, "claude", "idle", true, t0 + 24 * 3600_000, IDLE_TIMEOUT_SECS));
+    }
 
     #[test]
     fn collab_member_tasks_are_exempt_from_idle_exit() {
