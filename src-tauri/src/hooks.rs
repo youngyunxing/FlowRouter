@@ -153,12 +153,12 @@ fn hook_command(script: &str) -> String {
 
 /// 全局 settings 专用命令：先判 `NEZHA_DEDICATED_HOOKS=1`（`--settings` 通道已加载时由 shell 内建 exit 直接退出，
 /// 不 spawn 第二个 Node 进程），否则 `exec node` 正常执行以覆盖手动终端 `claude`。
+fn global_hook_exec_prefix() -> String {
+    format!("if [ \"${DEDICATED_HOOKS_ENV}\" = \"1\" ]; then exit 0; fi; exec ")
+}
+
 fn global_hook_command(script: &str) -> String {
-    format!(
-        "if [ \"${}\" = \"1\" ]; then exit 0; fi; exec {}",
-        DEDICATED_HOOKS_ENV,
-        hook_command(script)
-    )
+    format!("{}{}", global_hook_exec_prefix(), hook_command(script))
 }
 
 /// 构造 Nezha 自有 Claude settings 值。
@@ -309,8 +309,10 @@ fn is_nezha_managed(value: &Value) -> bool {
 
 /// 识别历史旧版注入、但**没有 `_nezha_managed` 标记**的纯 Nezha hook 组（不能误删用户/其它工具配置）。
 /// 三重约束：① 组对象键仅限 `hooks`（及可选空/`*` `matcher`）；② `hooks` 内恰好一个 `command` hook 且其键仅限
-/// `type`/`command`（有自定义 timeout/env 等配置的不动）；③ 命令精确匹配当前 `node "<script>"`，或（`script`
-/// 为空时按通用后缀）指向 `.nezha/hooks/nezha-hook.mjs` 本身。自定义 `Bash` matcher、AgentPet/orca 等绝不命中。
+/// `type`/`command`（有自定义 timeout/env 等配置的不动）；③ 命令精确匹配当前 `node "<script>"` 或带
+/// `NEZHA_DEDICATED_HOOKS` 守卫的 `global_hook_command`（`exec` 后为 `node "<script>"`），或（`script`
+/// 为空时按通用后缀）`node "<…/.nezha/hooks/nezha-hook.mjs>"`。自定义 `Bash` matcher、AgentPet/orca、
+/// 带额外参数或拼接其它 shell 片段的命令一律不动。
 fn is_unmarked_nezha_hook_group(item: &Value, script: &str) -> bool {
     let Some(obj) = item.as_object() else { return false };
     if is_nezha_managed(item) {
@@ -341,15 +343,24 @@ fn is_unmarked_nezha_hook_group(item: &Value, script: &str) -> bool {
         return false;
     }
     let Some(cmd) = h.get("command").and_then(Value::as_str).map(str::trim) else { return false };
+    // 历史无标记组既可能是裸 `node "<script>"`，也可能是早期未加 `_nezha_managed` 标记时写入的
+    // `global_hook_command`（带守卫 shell 前缀）；先精确剥掉固定守卫前缀再匹配 `node` 部分，
+    // 否则这类无标记旧组在每次注入与卸载时都会漏清并残留累积。
+    let body = cmd
+        .strip_prefix(&global_hook_exec_prefix())
+        .map(str::trim)
+        .unwrap_or(cmd);
     if !script.trim().is_empty() {
-        if cmd == hook_command(script) || cmd == format!("node {script}") {
+        if body == hook_command(script) || body == format!("node {script}") {
             return true;
         }
     }
-    // 通用回落（uninject 无 script 参数时）：只认 .nezha/hooks/nezha-hook.mjs 这一 Nezha 自有路径结尾
-    let unquoted = cmd.strip_prefix("node ").map(str::trim).unwrap_or(cmd);
-    let unquoted = unquoted.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(unquoted);
-    unquoted.ends_with("/.nezha/hooks/nezha-hook.mjs")
+    // 通用回落（uninject 无 script 参数时）：只认 `node "<…/.nezha/hooks/nezha-hook.mjs>"` 纯单命令
+    let Some(rest) = body.strip_prefix("node ").map(str::trim) else { return false };
+    if let Some(inner) = rest.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        return !inner.contains('"') && inner.ends_with("/.nezha/hooks/nezha-hook.mjs");
+    }
+    !rest.contains(char::is_whitespace) && rest.ends_with("/.nezha/hooks/nezha-hook.mjs")
 }
 
 /// 从 settings JSON 对象上移除 Nezha hooks。
@@ -548,9 +559,8 @@ pub fn ensure_installed() -> HookInstallStatus {
         Ok(_) => status.claude_installed = true,
         Err(e) => status.error = format!("claude settings: {}", e),
     }
-    // 全局 claude settings：当 `claude_global_hooks=true`（默认）时注入带 marker 的 hook 块 ——
-    // 这样手动在 Nezha 终端里起的 claude 也能上报并走 cwd 匹配注入规则。为 false 时精确 uninject
-    // 全局 marker 项，只保留 `--settings` 通道。
+    // 全局 claude settings：恒注入带 marker 的 hook 块（原 `claude_global_hooks` 开关已移除）——
+    // 这样手动在 Nezha 终端里起的 claude 也能上报并走 cwd 匹配注入规则；同时清理历史无标记重复组。
     // 双通道同时开启时同一事件会并发触发两次 hook 进程，`nezha-hook.mjs` 的 `wx` 独占锁保证只有一个赢家
     // 写 events.jsonl / 输出 additionalContext，输家立即静默 exit 0（A3 去重）。
     if let Ok(p) = claude_settings_path() {
@@ -831,6 +841,79 @@ mod tests {
         let arr = uninj["hooks"]["SessionEnd"].as_array().unwrap();
         assert_eq!(arr.len(), 1);
         assert_eq!(arr[0]["hooks"][0]["command"], "my-own-backup.sh");
+    }
+
+    #[test]
+    fn unmarked_guarded_global_groups_do_not_accumulate_and_uninject_cleanly() {
+        let script = "/Users/apple/.nezha/hooks/nezha-hook.mjs";
+        let guarded = global_hook_command(script);
+        assert_eq!(
+            guarded,
+            format!(
+                "if [ \"$NEZHA_DEDICATED_HOOKS\" = \"1\" ]; then exit 0; fi; exec node \"{script}\""
+            )
+        );
+
+        // 复现真实 settings.json：每个事件残留 2 个无标记 guarded 组 + 1 个带标记 guarded 组
+        let mut hooks = Map::new();
+        for ev in CLAUDE_EVENTS {
+            hooks.insert(
+                (*ev).to_string(),
+                serde_json::json!([
+                    { "hooks": [{ "type": "command", "command": guarded.clone() }] },
+                    { "hooks": [{ "type": "command", "command": guarded.clone() }] },
+                    { NEZHA_MARKER_FIELD: "1", "hooks": [{ "type": "command", "command": guarded.clone() }] }
+                ]),
+            );
+        }
+        let input = serde_json::json!({ "hooks": hooks });
+
+        // 注入幂等：清理后每个事件只剩 1 个受管项
+        let injected = inject_claude_value(input.clone(), script);
+        for ev in CLAUDE_EVENTS {
+            let arr = injected["hooks"][ev].as_array().unwrap();
+            assert_eq!(arr.len(), 1, "{ev} 注入后应只保留 1 个受管 hook 组，实际 {arr:?}");
+            assert_eq!(is_nezha_managed(&arr[0]), true);
+            assert_eq!(arr[0]["hooks"][0]["command"], guarded);
+        }
+
+        // 卸载彻底：所有受管与无标记 Nezha 组全部清掉
+        let uninj = uninject_claude_value(input);
+        for ev in CLAUDE_EVENTS {
+            let arr = uninj["hooks"][ev].as_array().unwrap();
+            assert!(arr.is_empty(), "{ev} 卸载后应清空全部 Nezha hook 组，实际 {arr:?}");
+        }
+    }
+
+    #[test]
+    fn is_unmarked_nezha_hook_group_recognizes_guarded_only_for_pure_nezha_commands() {
+        let script = "/Users/apple/.nezha/hooks/nezha-hook.mjs";
+        let g = global_hook_command(script);
+
+        for cmd in [
+            g.clone(),
+            "node \"/Users/apple/.nezha/hooks/nezha-hook.mjs\"".to_string(),
+            "node /Users/apple/.nezha/hooks/nezha-hook.mjs".to_string(),
+            "node \"/old/.nezha/hooks/nezha-hook.mjs\"".to_string(),
+        ] {
+            let item = serde_json::json!({ "hooks": [{ "type": "command", "command": cmd }] });
+            assert!(is_unmarked_nezha_hook_group(&item, ""), "应识别为纯 Nezha 组: {cmd}");
+        }
+
+        // 非纯 Nezha 命令/结构必须保留（自定义参数、拼接命令、包装脚本、自定义键）
+        for cmd in [
+            "node \"/Users/apple/.nezha/hooks/nezha-hook.mjs\" --custom-flag".to_string(),
+            format!("{g} && echo done"),
+            format!("{g} & node \"{}\"", script),
+            "node \"/Users/apple/.nezha/hooks/nezha-hook.mjs\" && echo hi".to_string(),
+            "sh -c 'node \"/Users/apple/.nezha/hooks/nezha-hook.mjs\"'".to_string(),
+            "node /path with spaces/.nezha/hooks/nezha-hook.mjs".to_string(),
+            "node \"/Users/apple/.nezha/hooks/nezha-hook.mjs.extra\"".to_string(),
+        ] {
+            let item = serde_json::json!({ "hooks": [{ "type": "command", "command": cmd }] });
+            assert!(!is_unmarked_nezha_hook_group(&item, ""), "不应误删非纯 Nezha 命令: {cmd}");
+            assert!(!is_unmarked_nezha_hook_group(&item, script), "不应误删非纯 Nezha 命令(带 script): {cmd}");
+        }
     }
 
     #[test]
