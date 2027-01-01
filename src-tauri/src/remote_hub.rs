@@ -1,4 +1,4 @@
-//! 远程统一入口中枢（`docs/dispatcher-prd.md` §9.0）：微信与飞书「只对接这一个地方」。
+//! 远程统一入口中枢（`docs/dispatcher-prd.md` §9.0）：飞书直连统一入口「只对接这一个地方」（微信通道已于 2027-01-01 按用户拍板移除）。
 //! - 入站统一走 `handle_incoming` → `dispatcher_decide`（统一入口）→ emit `remote-hub:execute` 给前端 `DispatchExecutor`；
 //! - 执行结果经 `remote_hub_execution_result` 回报，按 `taskId` FIFO 登记期望回复；目标会话 `Stop` 后把回复发回原渠道；
 //! - 纯文字远程权限审批（Allow `\r` / AllowAll `\x1b[B\r` / Deny ESC 温和取消），仅对「当前聊天推过权限提醒、且权限框此刻仍在屏幕上」的任务写 PTY；
@@ -46,8 +46,6 @@ const PERM_PUSH_TTL_MS: i64 = 2 * 60 * 60 * 1000;
 pub struct RemotePeer {
     pub channel: String,
     pub chat_key: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub context_token: Option<String>,
     pub updated_at: i64,
 }
 
@@ -93,7 +91,7 @@ pub struct RemoteHubState {
     pub perm_notified: BTreeMap<String, i64>,
     #[serde(default)]
     pub pending_clarifies: Vec<PendingClarify>,
-    /// 首次配置本人白名单绑定窗口：channel（"wechat" / "feishu"）→ 过期时间戳(ms)；窗口内首条私聊/本人消息自动写入白名单并消费一次
+    /// 首次配置本人白名单绑定窗口：channel（"feishu"）→ 过期时间戳(ms)；窗口内首条私聊/本人消息自动写入白名单并消费一次
     #[serde(default)]
     pub owner_bind_windows: BTreeMap<String, i64>,
     /// 持久化每个任务的 attention kind（permission_prompt / elicitation_dialog），重启后仍不丢「提问不能批」信息
@@ -202,11 +200,11 @@ pub(crate) fn parse_collab_steer_input(text: &str) -> Option<String> {
     None
 }
 
-pub(crate) fn build_image_note(channel: &str, image_paths: &[String]) -> String {
+pub(crate) fn build_image_note(_channel: &str, image_paths: &[String]) -> String {
     if image_paths.is_empty() {
         return String::new();
     }
-    let src = if channel == "wechat" { "微信" } else { "飞书" };
+    let src = "飞书";
     format!(
         "\n\n[用户从{src}发来的图片已保存为本地文件，请用 Read 工具查看图片内容后再回答：{}]",
         image_paths.join(", ")
@@ -589,7 +587,7 @@ pub(crate) fn lookup_task_origin_for_env(task_id: &str) -> Option<(String, Strin
     let _guard = task_origin_lock().lock();
     let dir = hub_dir().ok()?;
     let f: TaskOriginFile = read_json_from(&dir.join("task-origins.json"), TaskOriginFile { version: 1, items: BTreeMap::new() });
-    f.items.get(task_id).map(|e| (e.channel.clone(), e.chat_key.clone()))
+    f.items.get(task_id).filter(|e| e.channel == "feishu").map(|e| (e.channel.clone(), e.chat_key.clone()))
 }
 
 fn mutate_state<T, F: FnOnce(&mut RemoteHubState) -> T>(f: F) -> Result<T, String> {
@@ -597,6 +595,7 @@ fn mutate_state<T, F: FnOnce(&mut RemoteHubState) -> T>(f: F) -> Result<T, Strin
     let dir = hub_dir()?;
     let path = dir.join("state.json");
     let mut st: RemoteHubState = read_json_from(&path, RemoteHubState::default());
+    prune_retired_remote_channel_entries(&mut st);
     let out = f(&mut st);
     if st.pending_replies.len() > MAX_PENDING_REPLIES {
         let excess = st.pending_replies.len() - MAX_PENDING_REPLIES;
@@ -608,7 +607,19 @@ fn mutate_state<T, F: FnOnce(&mut RemoteHubState) -> T>(f: F) -> Result<T, Strin
 }
 
 fn read_state() -> RemoteHubState {
-    hub_dir().map(|d| read_json_from(&d.join("state.json"), RemoteHubState::default())).unwrap_or_default()
+    let mut st = hub_dir().map(|d| read_json_from(&d.join("state.json"), RemoteHubState::default())).unwrap_or_default();
+    prune_retired_remote_channel_entries(&mut st);
+    st
+}
+
+/// 清理已下线微信渠道遗留的绑定聊天、待回传回复、澄清暂存、权限推送与绑定窗口（一次性迁移，不落回磁盘）。
+fn prune_retired_remote_channel_entries(st: &mut RemoteHubState) {
+    st.peers.retain(|p| p.channel == "feishu");
+    st.pending_replies.retain(|p| p.channel == "feishu");
+    st.pending_clarifies.retain(|p| p.channel == "feishu");
+    st.perm_pushes.retain(|p| p.channel == "feishu");
+    st.last_turns.retain(|k, _| !k.starts_with("wechat\n"));
+    st.owner_bind_windows.remove("wechat");
 }
 
 fn save_attachments_dir() -> Result<PathBuf, String> {
@@ -627,72 +638,22 @@ fn detect_image_ext(bytes: &[u8]) -> &'static str {
     }
 }
 
-/// 纯函数：仅当「微信发送目标是本人私聊」且错误为「发送凭证失效需激活」时才允许自动转飞书本人，
-/// 绝不把他人/外部聊天的回复转去本人飞书，也绝不把真正的限流当成需激活。
-pub(crate) fn should_fallback_wechat_activation_to_feishu(
-    channel: &str,
-    chat_key: &str,
-    self_wechat_user: Option<&str>,
-    err: &str,
-) -> bool {
-    if channel != "wechat" || !crate::wechat::is_wechat_activation_err(err) {
-        return false;
-    }
-    let key = chat_key.trim();
-    if key.is_empty() {
-        return false;
-    }
-    self_wechat_user.map(|u| u.trim() == key).unwrap_or(false)
-}
-
-/// 返回 `(发送结果, 是否由微信降级到了本人飞书)`。降级到本人飞书成功即视为已送达（Ok），
-/// 防止 `pendingReplies` 插回队首反复重试直到超时丢消息。
-pub(crate) async fn send_remote_text_ex(channel: &str, chat_key: &str, text: &str) -> (Result<(), String>, bool) {
+pub(crate) async fn send_remote_text(channel: &str, chat_key: &str, text: &str) -> Result<(), String> {
     if text.trim().is_empty() {
-        return (Ok(()), false);
+        return Ok(());
     }
     match channel {
-        "wechat" => {
-            match crate::wechat::send_wechat_text(chat_key, text).await {
-                Ok(()) => (Ok(()), false),
-                Err(e) => {
-                    let self_user = crate::wechat::media::default_self_wechat_user();
-                    if !should_fallback_wechat_activation_to_feishu(channel, chat_key, self_user.as_deref(), &e) {
-                        return (Err(e), false);
-                    }
-                    if crate::wechat::claim_activation_notice_once() {
-                        let _ = crate::feishu::send_feishu_self_text(
-                            "【飞流提醒】微信主动发送凭证已失效：请在微信里给飞流机器人发任意一句话（如「在吗」）重新激活。在你激活前，给你的回复和告警会自动转到飞书发给你，不会漏消息。",
-                        )
-                        .await;
-                    }
-                    let body = format!("[自动转飞书 · 微信待激活]\n{text}");
-                    match crate::feishu::send_feishu_self_text(&body).await {
-                        Ok(()) => (Ok(()), true),
-                        Err(_) => (Err(e), false),
-                    }
-                }
-            }
-        }
-        "feishu" => (crate::feishu::send_feishu_text_for_hub(chat_key, text).await, false),
-        _ => (Err(format!("未知远程渠道 {channel}")), false),
+        "feishu" => crate::feishu::send_feishu_text_for_hub(chat_key, text).await,
+        _ => Err(format!("未知或不支持的远程渠道 {channel}")),
     }
 }
 
-pub(crate) async fn send_remote_text(channel: &str, chat_key: &str, text: &str) -> Result<(), String> {
-    send_remote_text_ex(channel, chat_key, text).await.0
-}
-
-fn upsert_peer(channel: &str, chat_key: &str, context_token: Option<String>, now: i64) {
+fn upsert_peer(channel: &str, chat_key: &str, now: i64) {
     let _ = mutate_state(|st| {
-        let clean_ctx = context_token.filter(|s| !s.trim().is_empty());
         if let Some(p) = st.peers.iter_mut().find(|p| p.channel == channel && p.chat_key == chat_key) {
             p.updated_at = now;
-            if clean_ctx.is_some() {
-                p.context_token = clean_ctx;
-            }
         } else {
-            st.peers.push(RemotePeer { channel: channel.to_string(), chat_key: chat_key.to_string(), context_token: clean_ctx, updated_at: now });
+            st.peers.push(RemotePeer { channel: channel.to_string(), chat_key: chat_key.to_string(), updated_at: now });
         }
         st.peers.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
         st.peers.truncate(50);
@@ -917,12 +878,11 @@ pub(crate) async fn handle_incoming(
     app: &AppHandle,
     channel: &str,
     chat_key: &str,
-    context_token: Option<String>,
     user_text: &str,
     image_paths: Vec<String>,
 ) {
     let now = chrono::Local::now().timestamp_millis();
-    upsert_peer(channel, chat_key, context_token, now);
+    upsert_peer(channel, chat_key, now);
     let text_trim = user_text.trim();
 
     // 1) 纯文字远程权限审批：只对「本聊天收到过推送 + 屏幕尾帧仍有权限框 + 类型为 permission_prompt」的任务生效。
@@ -1153,7 +1113,7 @@ pub(crate) async fn handle_feishu_inbound(app: &AppHandle, m: &crate::feishu::mo
         }
     }
     let text = if m.text.trim().is_empty() { String::new() } else { m.text.clone() };
-    handle_incoming(app, "feishu", &m.chat_id, None, &text, image_paths).await;
+    handle_incoming(app, "feishu", &m.chat_id, &text, image_paths).await;
 }
 
 #[tauri::command]
@@ -1656,7 +1616,6 @@ pub async fn remote_hub_get_status() -> Result<Value, String> {
     let input_count = crate::event_watcher::last_status().lock().values().filter(|s| s.as_str() == "input_required").count();
     Ok(json!({
         "mode": "unified-hub",
-        "wechat": crate::wechat::get_wechat_status(),
         "feishu": {
             "enabled": feishu_enabled,
             "state": feishu_state,
@@ -1665,11 +1624,9 @@ pub async fn remote_hub_get_status() -> Result<Value, String> {
             "lastInboundAt": feishu_last_in,
         },
         "setup": {
-            "wechatAllowedUsersCount": crate::wechat::allowed_users_count(),
             "feishuHasAppId": feishu_has_app_id,
             "feishuAllowedUsersCount": feishu_allowed_count,
             "defaultProjectId": configured_default_project_id(),
-            "wechatBindExpiresAt": st.owner_bind_windows.get("wechat").copied().filter(|exp| *exp > now),
             "feishuBindExpiresAt": st.owner_bind_windows.get("feishu").copied().filter(|exp| *exp > now),
         },
         "pendingReplies": st.pending_replies.len(),
@@ -1751,15 +1708,12 @@ fn default_project_command_reply(text: &str) -> String {
 }
 
 /// 纯函数：选取「需人确认 / 异常停机告警」推送目标（`remote_hub_notify_peers`）。
-/// peers 是曾主动给机器人发过消息的已绑定远程聊天（`upsert_peer` 已按时间倒序截断到 50 条）。
-/// 绝不按「最后入站 <24h」过滤：`updated_at` 只在收到入站消息时刷新，主动推送不刷新，而发送只依赖持久化
-/// context_token / chat_key，不依赖 `updated_at`——否则用户跨天没主动发言时，协同打转保护/卡死告警会静默发给 0 人。
-/// 按 (channel, chat_key) 去重，跳过空 chat_key 与非远程渠道，上限 50 个。
+/// 仅推已绑定飞书远程聊天，按 (channel, chat_key) 去重，跳过空 chat_key，上限 50 个；不按最后入站时间过滤，防跨天未发言漏推。
 pub(crate) fn select_human_notify_targets(peers: &[RemotePeer]) -> Vec<RemotePeer> {
     let mut out: Vec<RemotePeer> = Vec::new();
     for p in peers {
         let key = p.chat_key.trim();
-        if key.is_empty() || !matches!(p.channel.as_str(), "wechat" | "feishu") {
+        if key.is_empty() || p.channel != "feishu" {
             continue;
         }
         if out.iter().any(|x| x.channel == p.channel && x.chat_key == p.chat_key) {
@@ -1773,54 +1727,18 @@ pub(crate) fn select_human_notify_targets(peers: &[RemotePeer]) -> Vec<RemotePee
     out
 }
 
-/// 纯函数：合并 `state.json` 的 `st.peers` 与微信已持久化 `context_token` 的绑定聊天（其 `chat_key` 即 user_id），
-/// 返回 `(补全后的 st.peers, 去重截断后的告警推送目标)`。用于当 `st.peers` 曾被历史 24.5h 清理逻辑清空时立即自愈恢复微信告警目标。
-pub(crate) fn merge_human_notify_peers(
-    st_peers: &[RemotePeer],
-    wechat_bound_chat_keys: &[String],
-    now: i64,
-) -> (Vec<RemotePeer>, Vec<RemotePeer>) {
-    let mut merged = st_peers.to_vec();
-    for key in wechat_bound_chat_keys {
-        let k = key.trim();
-        if k.is_empty() || merged.iter().any(|p| p.channel == "wechat" && p.chat_key == k) {
-            continue;
-        }
-        merged.push(RemotePeer { channel: "wechat".into(), chat_key: k.to_string(), context_token: None, updated_at: now });
-    }
-    merged.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-    merged.truncate(50);
-    let targets = select_human_notify_targets(&merged);
-    (merged, targets)
-}
-
 #[tauri::command]
 pub async fn remote_hub_notify_peers(text: String) -> Result<u32, String> {
     let clean = truncate_chars(text.trim(), 1200).0;
     if clean.is_empty() {
         return Ok(0);
     }
-    let wechat_keys = crate::wechat::bound_wechat_chat_keys();
-    let now = chrono::Local::now().timestamp_millis();
-    let peers = mutate_state(|st| {
-        let (merged, targets) = merge_human_notify_peers(&st.peers, &wechat_keys, now);
-        st.peers = merged;
-        targets
-    })
-    .unwrap_or_else(|_| merge_human_notify_peers(&read_state().peers, &wechat_keys, now).1);
+    let peers = mutate_state(|st| select_human_notify_targets(&st.peers))
+        .unwrap_or_else(|_| select_human_notify_targets(&read_state().peers));
     let mut sent = 0u32;
-    let mut feishu_covered_by_fallback = false;
     for p in peers {
-        // 若前序微信本人消息已因凭证失效转飞书送达，跳过本次循环中后续的飞书目标，防本人飞书收到重复两条
-        if p.channel == "feishu" && feishu_covered_by_fallback {
-            continue;
-        }
-        let (res, fell_back) = send_remote_text_ex(&p.channel, &p.chat_key, &clean).await;
-        if res.is_ok() {
+        if send_remote_text(&p.channel, &p.chat_key, &clean).await.is_ok() {
             sent += 1;
-            if fell_back {
-                feishu_covered_by_fallback = true;
-            }
         }
     }
     Ok(sent)
@@ -2100,9 +2018,9 @@ mod tests {
 
     #[test]
     fn image_note_and_timeout_cleanup_pure_behavior() {
-        assert!(build_image_note("wechat", &[]).is_empty());
-        let note = build_image_note("wechat", &["/tmp/a.png".to_string()]);
-        assert!(note.contains("微信") && note.contains("/tmp/a.png") && note.contains("Read"));
+        assert!(build_image_note("feishu", &[]).is_empty());
+        let note = build_image_note("feishu", &["/tmp/a.png".to_string()]);
+        assert!(note.contains("飞书") && note.contains("/tmp/a.png") && note.contains("Read"));
         let merged = merge_image_paths(&["/tmp/old.png".into()], &["/tmp/new.png".into(), "/tmp/old.png".into()]);
         assert_eq!(merged, vec!["/tmp/old.png".to_string(), "/tmp/new.png".to_string()], "合并旧澄清与新图片去重保序");
         let route_in = format!("分析这张图{}{}", ROUTE_IMAGE_HINT_PREFIX, "/tmp/old.png]");
@@ -2326,22 +2244,20 @@ mod tests {
         let peer = |ch: &str, key: &str, age_ms: i64| RemotePeer {
             channel: ch.into(),
             chat_key: key.into(),
-            context_token: Some("secret-token-must-not-leak".into()),
             updated_at: now - age_ms,
         };
-        // 复现 2026-12-26 21:13:43 实机事故：wechat peer 25.4h、feishu peer 29.1h 未发入站消息，
-        // run_de3b80220ef0rm 触发审查打转保护 pauseForHumanConfirm，旧 24h 过滤把两端全滤掉导致 sent=0 静默漏推。
         let peers = vec![
-            peer("wechat", "wx-self", 26 * 3600 * 1000),
-            peer("feishu", "fs-self", 72 * 3600 * 1000),
-            peer("wechat", "wx-self", 30 * 60 * 1000), // 同聊天重复条目去重
-            peer("wechat", "   ", 10_000),            // 空白 chat_key 跳过
-            peer("desktop", "desk-1", 1_000),          // 非远程渠道跳过
-            peer("wechat", "wx-recent", 60_000),       // 最近活跃聊天同样包含
+            peer("feishu", "fs-self", 72 * 3600 * 1000), // 超 72h 未入站仍可推
+            peer("feishu", "fs-self", 30 * 60 * 1000),   // 同聊天重复条目去重
+            peer("feishu", "   ", 10_000),               // 空白 chat_key 跳过
+            peer("desktop", "desk-1", 1_000),            // 非远程渠道跳过
+            peer("wechat", "wx-old", 60_000),            // 已下线的微信渠道跳过
+            peer("feishu", "fs-recent", 60_000),         // 最近活跃聊天同样包含
         ];
         let targets = select_human_notify_targets(&peers);
         let pairs: Vec<(&str, &str)> = targets.iter().map(|p| (p.channel.as_str(), p.chat_key.as_str())).collect();
-        assert_eq!(pairs, vec![("wechat", "wx-self"), ("feishu", "fs-self"), ("wechat", "wx-recent")]);
+        assert_eq!(pairs, vec![("feishu", "fs-self"), ("feishu", "fs-recent")]);
+
 
         // 超过 50 条同样封顶，且空输入返回空
         let many: Vec<RemotePeer> = (0..80).map(|i| peer("feishu", &format!("k{i}"), 10 * 24 * 3600 * 1000)).collect();
@@ -2349,38 +2265,30 @@ mod tests {
         assert!(select_human_notify_targets(&[]).is_empty());
     }
 
-    #[test]
-    fn human_notify_recovers_wechat_targets_when_state_peers_were_pruned() {
-        let now = 200_000_000i64;
-        // 实机复现：历史 24.5h retain 把 state.json 的 peers 清空，但微信 contextTokens 里本人绑定仍在
-        let wx_keys = vec!["wx-bound-self".to_string(), "  ".to_string(), "wx-bound-self".to_string()];
-        let (healed, targets) = merge_human_notify_peers(&[], &wx_keys, now);
-        assert_eq!(healed.len(), 1);
-        assert_eq!(targets.len(), 1);
-        assert_eq!(targets[0].channel, "wechat");
-        assert_eq!(targets[0].chat_key, "wx-bound-self");
-        assert!(targets[0].context_token.is_none(), "兜底合并不拷贝/外泄 token");
-
-        // 自愈回填后，即便后续 st.peers 无新入站（updated_at 很久），select_human_notify_targets 仍不过滤
-        let later = now + 10 * 24 * 3600 * 1000;
-        let (_, targets_10d) = merge_human_notify_peers(&healed, &[], later);
-        assert_eq!(targets_10d.len(), 1, "超过 10 天未入站也不被过滤");
-        assert_eq!(targets_10d[0].chat_key, "wx-bound-self");
-
-        // 与已有飞书 peer 合并去重，50 条上限仍生效
-        let fs_peer = RemotePeer { channel: "feishu".into(), chat_key: "oc_self".into(), context_token: None, updated_at: now - 1000 };
-        let (m2, t2) = merge_human_notify_peers(&[fs_peer], &wx_keys, now);
-        assert_eq!(t2.len(), 2, "wechat 兜底 + feishu 原有各 1 个");
-        assert_eq!(m2.len(), 2);
-    }
 
     #[test]
-    fn wechat_activation_fallback_only_applies_to_self_and_activation_error() {
-        let activation_err = "微信主动发送凭证已失效需重新激活（WECHAT_NEEDS_ACTIVATION）";
-        assert!(should_fallback_wechat_activation_to_feishu("wechat", "u-self", Some("u-self"), activation_err));
-        assert!(!should_fallback_wechat_activation_to_feishu("wechat", "u-other", Some("u-self"), activation_err), "外部聊天绝不转本人飞书");
-        assert!(!should_fallback_wechat_activation_to_feishu("wechat", "u-self", None, activation_err));
-        assert!(!should_fallback_wechat_activation_to_feishu("wechat", "u-self", Some("u-self"), "微信 iLink 发送限流（ret=-2）"), "真限流不误判为需激活");
-        assert!(!should_fallback_wechat_activation_to_feishu("feishu", "u-self", Some("u-self"), activation_err));
+    fn prune_retired_remote_channel_entries_removes_wechat_only() {
+        let mut st = RemoteHubState {
+            peers: vec![
+                RemotePeer { channel: "wechat".into(), chat_key: "wx".into(), updated_at: 1 },
+                RemotePeer { channel: "feishu".into(), chat_key: "fs".into(), updated_at: 2 },
+            ],
+            pending_replies: vec![PendingReply { id: "w".into(), channel: "wechat".into(), chat_key: "wx".into(), task_id: "t1".into(), project_id: "p1".into(), user_text: "u".into(), created_at: 1, slow_notified: false, last_activity_at: None }],
+            pending_clarifies: vec![PendingClarify { channel: "wechat".into(), chat_key: "wx".into(), prompt: "x".into(), project_id: None, created_at: 1, image_paths: vec![] }],
+            perm_pushes: vec![PermPushEntry { task_id: "t1".into(), channel: "wechat".into(), chat_key: "wx".into(), kind: "permission_prompt".into(), notified_at: 1 }],
+            owner_bind_windows: std::iter::once(("wechat".to_string(), 123)).collect(),
+            last_turns: std::iter::once(("wechat\nwx".to_string(), RemoteLastTurn { prompt: "old".into(), task_id: None, collab_run_id: None, ts: 1 })).collect(),
+            ..Default::default()
+        };
+        st.last_turns.insert("feishu\nfs".into(), RemoteLastTurn { prompt: "keep".into(), task_id: Some("t2".into()), collab_run_id: None, ts: 2 });
+        prune_retired_remote_channel_entries(&mut st);
+        assert_eq!(st.peers.len(), 1);
+        assert_eq!(st.peers[0].channel, "feishu");
+        assert!(st.pending_replies.is_empty());
+        assert!(st.pending_clarifies.is_empty());
+        assert!(st.perm_pushes.is_empty());
+        assert!(st.owner_bind_windows.is_empty());
+        assert_eq!(st.last_turns.len(), 1);
+        assert!(st.last_turns.contains_key("feishu\nfs"));
     }
 }

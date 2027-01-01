@@ -181,7 +181,7 @@ pub async fn dispatcher_decide(
         pool.first().map(|p| p.id.clone())
     };
     // 远程（微信/飞书）若配置了固定默认落点项目，优先于「最近活跃 lastOpenedAt」自动猜测
-    let default_project_id = if matches!(source_channel.as_str(), "wechat" | "feishu") {
+    let default_project_id = if source_channel == "feishu" {
         match crate::remote_hub::configured_default_project_id() {
             Some(custom) if known_project_ids.contains(&custom) && trusted_project_ids.contains(&custom) => Some(custom),
             _ => default_project_id,

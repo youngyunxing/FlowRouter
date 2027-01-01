@@ -305,7 +305,7 @@ export function useCollabWorkflow(args: UseCollabWorkflowArgs) {
     [],
   );
 
-  // 远程（微信/飞书）「给协同说…」指令：交给同一个 runner 总入口，处理完把回执发回原聊天
+  // 远程（飞书）「给协同说…」指令：交给同一个 runner 总入口，处理完把回执发回原聊天
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | null = null;

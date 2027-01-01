@@ -68,15 +68,6 @@ describe("精简设置与自动化默认（无成堆开关）", () => {
       if (cmd === "remote_hub_get_status") {
         return {
           mode: "unified-hub",
-          wechat: {
-            enabled: true,
-            hasToken: true,
-            connected: true,
-            state: "connected",
-            detail: "微信 iLink 长轮询已连接",
-            lastInboundAt: null,
-            lastError: null,
-          },
           feishu: {
             enabled: true,
             state: "connected",
@@ -84,7 +75,7 @@ describe("精简设置与自动化默认（无成堆开关）", () => {
             detail: "长连接在线",
             lastInboundAt: null,
           },
-          setup: { wechatAllowedUsersCount: 1, feishuHasAppId: true, feishuAllowedUsersCount: 1 },
+          setup: { feishuHasAppId: true, feishuAllowedUsersCount: 1 },
           pendingReplies: 0,
           inputRequiredCount: 0,
           activePeers30m: 0,
@@ -116,7 +107,7 @@ describe("精简设置与自动化默认（无成堆开关）", () => {
     expect(remoteNavBtn).toBeTruthy();
     fireEvent.click(remoteNavBtn);
     const container = await screen.findByTestId("settings-remote-panel");
-    await screen.findByTestId("rb-wechat-pill");
+    await screen.findByTestId("rb-feishu-pill");
     expect(container.querySelector('[data-testid="remote-bridge-panel"]')).toBeTruthy();
     expect(container.querySelectorAll("input").length).toBe(0);
   });

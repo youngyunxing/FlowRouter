@@ -133,7 +133,7 @@ mod tests {
         ts_fields.sort();
         assert_eq!(rust_keys, ts_fields, "RouteDecision Rust JSON keys must equal TS interface fields");
 
-        let map_with_tokens = build_decision_telemetry_map(&full, 12, Some("resident_hub"), Some("deepseek"), 2500, "wechat", Some(4560));
+        let map_with_tokens = build_decision_telemetry_map(&full, 12, Some("resident_hub"), Some("deepseek"), 2500, "feishu", Some(4560));
         assert_eq!(map_with_tokens.get("inputTokens").and_then(|v| v.as_u64()), Some(4560));
         assert_eq!(map_with_tokens.get("explicitRule").and_then(|v| v.as_str()), Some("resident_hub"));
         let map_local = build_decision_telemetry_map(&full, 0, Some("casual"), None, 1, "desktop", None);

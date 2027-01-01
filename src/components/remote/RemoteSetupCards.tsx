@@ -1,6 +1,5 @@
 import { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Loader2 } from "lucide-react";
 
 /**
  * 首次配置卡：只在对应通道「尚未配置凭证」时挂载显示；配置好并 0600 写入 ~/.nezha 后自动隐藏。
@@ -16,101 +15,6 @@ function bindWindowHint(exp?: number | null): string | null {
   if (!exp || exp <= Date.now()) return null;
   const mins = Math.max(1, Math.round((exp - Date.now()) / 60_000));
   return `本人锁定窗口已开启（约剩余 ${mins} 分钟）：请现在去给机器人发一条消息，系统会自动把你设为唯一授权用户。`;
-}
-
-export function WeChatSetupCard({ bindExpiresAt, onDone }: SetupCardProps) {
-  const [token, setToken] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState("");
-  const [error, setError] = useState("");
-
-  const saveToken = async () => {
-    if (!token.trim()) {
-      setError("请填写微信 iLink token（或点上方从 cc-connect 导入）。");
-      return;
-    }
-    setBusy(true);
-    setError("");
-    setMessage("");
-    try {
-      await invoke("wechat_save_config", { input: { token: token.trim() } });
-      setToken("");
-      setMessage("已保存到本机私有目录 ~/.nezha/channels/wechat/（0600）并启动长轮询。10 分钟内给机器人发一条微信即可自动锁定你为唯一授权用户。");
-      await onDone();
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const importCc = async () => {
-    setBusy(true);
-    setError("");
-    setMessage("");
-    try {
-      const r = await invoke<{ warning: string }>("wechat_import_from_cc_connect");
-      setMessage(r.warning);
-      await onDone();
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const hint = bindWindowHint(bindExpiresAt);
-
-  return (
-    <div className="rb-card" data-testid="wechat-setup-card">
-      <div className="rb-card-title">首次接入微信（粘贴 Token 或从 cc-connect 导入）</div>
-      <div className="rb-help">
-        凭证只保存在你电脑的 <code>~/.nezha/channels/wechat/</code>（0600），不会写入源码仓库或上传别处。
-      </div>
-      <div className="rb-form-actions">
-        <button
-          type="button"
-          className="rb-btn"
-          data-testid="wechat-import-cc-btn"
-          disabled={busy}
-          onClick={() => void importCc()}
-        >
-          {busy ? <Loader2 size={12} className="rb-spin" /> : null}
-          从本机 cc-connect 导入
-        </button>
-      </div>
-      <div className="rb-divider" />
-      <label className="rb-label">
-        iLink bot token
-        <input
-          className="rb-input"
-          type="password"
-          autoComplete="off"
-          data-testid="wechat-token-input"
-          placeholder="粘贴已有 iLink token"
-          value={token}
-          onChange={(e) => setToken(e.target.value)}
-        />
-      </label>
-      <div className="rb-form-actions">
-        <button
-          type="button"
-          className="rb-btn rb-btn-primary"
-          data-testid="wechat-save-btn"
-          disabled={busy}
-          onClick={() => void saveToken()}
-        >
-          保存并连接微信
-        </button>
-      </div>
-      <div className="rb-help">
-        留空白名单时开启 10 分钟「本人锁定」：窗口内第一个给机器人发消息的人会被自动设为唯一授权用户；若你自己用过 cc-connect 微信桥，直接点「从本机 cc-connect 导入」最省事。
-      </div>
-      {hint && <div className="rb-notice" data-testid="wechat-bind-hint">{hint}</div>}
-      {message && <div className="rb-help" data-testid="wechat-setup-message">{message}</div>}
-      {error && <div className="rb-error-text" role="alert">{error}</div>}
-    </div>
-  );
 }
 
 export function FeishuSetupCard({ bindExpiresAt, onDone }: SetupCardProps) {

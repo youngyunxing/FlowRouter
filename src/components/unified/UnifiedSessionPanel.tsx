@@ -400,7 +400,7 @@ export function UnifiedSessionPanel({
       >
         {rows.length === 0 ? (
           <div className="us-empty">
-            还没有对话。在下方直接说需求即可：驻留总控主会话（DeepSeek，连续记忆）会判断交给已有会话、新建任务会话还是启动协同，实际工作由对应会话完成后把回复带回到这里；微信/飞书发来的消息也由同一个总控判断。
+            还没有对话。在下方直接说需求即可：驻留总控主会话（DeepSeek，连续记忆）会判断交给已有会话、新建任务会话还是启动协同，实际工作由对应会话完成后把回复带回到这里；飞书发来的消息也由同一个总控判断。
           </div>
         ) : (
           rows.map((row) => {
@@ -729,7 +729,7 @@ export function UnifiedSessionPanel({
               <span className="us-hint">
                 {replyTarget
                   ? "回复模式锁定中 · 连发不打断 · 点上方 × 退出"
-                  : "Enter 发送 · Shift+Enter 换行 · 微信/飞书同一驻留总控"}
+                  : "Enter 发送 · Shift+Enter 换行 · 飞书远程同一驻留总控"}
               </span>
             </span>
             <button

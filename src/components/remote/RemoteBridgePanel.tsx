@@ -1,8 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { Loader2, MessageSquare, RefreshCw, Send, ShieldCheck } from "lucide-react";
-import type { WeChatStatusView } from "../../types";
-import { FeishuSetupCard, WeChatSetupCard } from "./RemoteSetupCards";
+import { FeishuSetupCard } from "./RemoteSetupCards";
 
 interface FeishuHubStatus {
   enabled: boolean;
@@ -14,16 +13,13 @@ interface FeishuHubStatus {
 
 interface RemoteSetupStatus {
   defaultProjectId?: string | null;
-  wechatAllowedUsersCount?: number;
   feishuHasAppId?: boolean;
   feishuAllowedUsersCount?: number;
-  wechatBindExpiresAt?: number | null;
   feishuBindExpiresAt?: number | null;
 }
 
 interface RemoteHubStatus {
   mode: string;
-  wechat: WeChatStatusView;
   feishu: FeishuHubStatus;
   setup?: RemoteSetupStatus;
   pendingReplies: number;
@@ -38,7 +34,7 @@ function formatTime(ts?: number | null): string {
 }
 
 /**
- * 远程入口面板：微信和飞书都原生直连 FlowRouter 统一入口（只对接 remote_hub 一个地方）。
+ * 远程入口面板：飞书原生直连 FlowRouter 统一入口（只对接 remote_hub 一个地方）。
  * 已配置时只展示实时连接状态（无开关、无输入框）；仅在对应通道未配置时显示首次配置表单。
  */
 export function RemoteBridgePanel() {
@@ -87,9 +83,9 @@ export function RemoteBridgePanel() {
     <div className="rb-panel" data-testid="remote-bridge-panel">
       <div className="rb-header">
         <div>
-          <div className="rb-title">远程入口（微信 + 飞书 → 统一入口）</div>
+          <div className="rb-title">远程入口（飞书 → 统一入口）</div>
           <div className="rb-subtitle">
-            微信和飞书都直接连到统一入口（共用同一个入口决策与会话体系），不经过 cc-connect 的独立会话，回复不带模型 token 尾注。
+            飞书直接连到统一入口（与桌面统一会话共用同一个入口决策与会话体系），回复不带模型 token 尾注。
           </div>
         </div>
         <button type="button" className="rb-btn" aria-label="刷新远程状态" data-testid="rb-refresh-btn" disabled={loading} onClick={() => void refresh()}>
@@ -105,31 +101,6 @@ export function RemoteBridgePanel() {
 
       {status && (
         <>
-          <div className="rb-card" data-testid="rb-wechat-card">
-            <div className="rb-card-title">微信通道（原生 iLink 长轮询）</div>
-            <div className="rb-badges">
-              <span className="rb-pill" data-tone={status.wechat.connected ? "ok" : "warn"} data-testid="rb-wechat-pill">
-                {status.wechat.connected ? "已连接（直连统一入口）" : status.wechat.state}
-              </span>
-              {status.wechat.hasToken && <span className="rb-pill">token 已就位</span>}
-            </div>
-            <div className="rb-help">{status.wechat.detail}</div>
-            {status.wechat.needsActivation && (
-              <div className="rb-help" data-testid="rb-wechat-needs-activation">
-                微信发送凭证待激活：在微信给机器人发任意一句话即可恢复；期间消息自动转飞书，不会漏。
-              </div>
-            )}
-            {status.wechat.lastError && <div className="rb-help">最近错误：{status.wechat.lastError}</div>}
-            <div className="rb-help">
-              发送者白名单：{(status.setup?.wechatAllowedUsersCount ?? 0) > 0 ? `已锁定 ${status.setup?.wechatAllowedUsersCount} 个用户` : "未限定（建议锁定本人）"}
-            </div>
-            <div className="rb-help">最近收到消息：{formatTime(status.wechat.lastInboundAt)}</div>
-          </div>
-
-          {(!status.wechat.hasToken || status.wechat.state === "disabled") && (
-            <WeChatSetupCard bindExpiresAt={status.setup?.wechatBindExpiresAt} onDone={refresh} />
-          )}
-
           <div className="rb-card" data-testid="rb-feishu-card">
             <div className="rb-card-title">飞书通道（机器人 WebSocket 长连接）</div>
             <div className="rb-badges">
@@ -151,7 +122,7 @@ export function RemoteBridgePanel() {
 
           <div className="rb-card" data-testid="rb-default-project-card">
             <div className="rb-card-title">默认新建落点项目（远程路由找不到合适会话要新建时）</div>
-            <div className="rb-help">未固定时优先按需求上下文推断，无上下文才落最近活跃项目；固定后不再乱跑目录。也可以直接在微信/飞书发「默认项目 项目名」设置。</div>
+            <div className="rb-help">未固定时优先按需求上下文推断，无上下文才落最近活跃项目；固定后不再乱跑目录。也可以直接在飞书发「默认项目 项目名」设置。</div>
             <div className="rb-row">
               <select
                 className="rb-input"
@@ -198,11 +169,11 @@ export function RemoteBridgePanel() {
           <div className="rb-card rb-help">
             <div className="rb-card-title">怎么用 & 远程权限审批</div>
             <ul>
-              <li>在飞书给你的机器人发消息、或在微信给机器人发消息（文字、图片、图文都行），都会进入<strong>同一个统一入口</strong>路由分流。</li>
+              <li>在飞书给你的机器人发消息（文字、图片、图文都行），都会进入<strong>同一个统一入口</strong>路由分流。</li>
               <li>会先收到一条简洁的「已转给哪个会话」受理回执；该会话回复结束后，答案自动发回原聊天（没有模型 token 尾注）。</li>
               <li><strong>完全授权模式（无需确认）</strong>：Claude 启动即完全授权、所有操作零弹窗直接执行；删文件（<code>rm</code>）由 Hook 自动改为<strong>移入废纸篓</strong>（可从废纸篓找回）。</li>
               <li>说「用 Kimi / 用 DeepSeek」指定模型、「提交」自动提交代码，规则和统一入口桌面输入框完全一致。</li>
-              <li>原生微信/飞书连接随本 App 运行：关窗最小化持续在线，`⌘Q` 完全退出期间暂停、重开自动恢复；不要与 cc-connect 用同一 token / 同一飞书应用同时收消息。</li>
+              <li>飞书连接随本 App 运行：关窗最小化持续在线，`⌘Q` 完全退出期间暂停、重开自动恢复；不要与 cc-connect 用同一飞书应用同时收消息。</li>
             </ul>
           </div>
           <div className="rb-actions">

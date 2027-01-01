@@ -354,18 +354,6 @@ export interface UnifiedSessionRecord {
   replyToRecordId?: string | null;
 }
 
-/** `wechat::WeChatStatusView` 微信通道状态视图（不含 token） */
-export interface WeChatStatusView {
-  enabled: boolean;
-  hasToken: boolean;
-  connected: boolean;
-  state: string;
-  detail: string;
-  lastInboundAt?: number | null;
-  lastError?: string | null;
-  needsActivation?: boolean;
-}
-
 /** `worktree_merge_to_workspace` 返回（对应后端 `worktree_sync::WorkspaceMergeReport`） */
 export interface WorkspaceMergeReport {
   applied: string[];

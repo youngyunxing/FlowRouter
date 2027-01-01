@@ -417,19 +417,10 @@ pub(crate) async fn send_text_message(cfg: &FeishuConfig, chat_id: &str, text: &
     send_text_message_with_type(cfg, "chat_id", chat_id, text).await
 }
 
-/// 发送纯文本到本人飞书 open_id（自动落到与该机器人的单聊，供微信凭证失效时兜底通知/回复）。
-pub(crate) async fn send_text_to_open_id(cfg: &FeishuConfig, open_id: &str, text: &str) -> Result<(), String> {
-    let oid = open_id.trim();
-    if oid.is_empty() || oid.chars().any(char::is_whitespace) {
-        return Err("飞书 open_id 为空或含非法空白字符".into());
-    }
-    send_text_message_with_type(cfg, "open_id", oid, text).await
-}
-
 async fn send_text_message_with_type(cfg: &FeishuConfig, receive_id_type: &str, receive_id: &str, text: &str) -> Result<(), String> {
     let domain = super::model::normalize_feishu_domain(&cfg.domain);
     let url = format!("{domain}/open-apis/im/v1/messages?receive_id_type={receive_id_type}");
-    let chunks = crate::wechat::split_text_chunks(text.trim(), 2800);
+    let chunks = split_text_chunks(text.trim(), 2800);
     for chunk in chunks {
         if chunk.trim().is_empty() {
             continue;
@@ -452,6 +443,24 @@ async fn send_text_message_with_type(cfg: &FeishuConfig, receive_id_type: &str, 
         tokio::time::sleep(Duration::from_millis(120)).await;
     }
     Ok(())
+}
+
+fn split_text_chunks(text: &str, max_chars: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for ch in text.chars() {
+        if cur.chars().count() >= max_chars && !cur.is_empty() {
+            out.push(std::mem::take(&mut cur));
+        }
+        cur.push(ch);
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
 }
 
 fn safe_resource_id(s: &str) -> bool {

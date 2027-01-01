@@ -136,7 +136,7 @@ export function useDispatcher(args: UseDispatcherArgs): UseDispatcherResult {
   const executor = useMemo(() => new DispatchExecutor(deps), [deps]);
   const snapshot = useSyncExternalStore(executor.subscribe, executor.getSnapshot);
 
-  // 外部入口（飞书 Step14 直连事件 / 微信+飞书 remote_hub 统一入口）由同一个 DispatchExecutor 单例执行，不重复路由、不跳屏
+  // 外部入口（飞书 remote_hub 统一入口）由同一个 DispatchExecutor 单例执行，不重复路由、不跳屏
   useEffect(() => {
     let disposed = false;
     const unlisteners: Array<() => void> = [];

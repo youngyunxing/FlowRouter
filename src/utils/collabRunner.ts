@@ -169,7 +169,7 @@ export interface CollabRunnerCallbacks {
   ): Promise<{ ok: boolean; modelId?: string; error?: string }>;
   interruptTask?(task: Task): Promise<void>;
   getLatestReplyExcerpt?(task: Task): Promise<string>;
-  /** 可选：真正需要本人确认/处理的例外（连续重试失败、自愈无效、等权限确认）主动通知（推送微信/飞书） */
+  /** 可选：真正需要本人确认/处理的例外（连续重试失败、自愈无效、等权限确认）主动通知（推送飞书） */
   notifyHumanNeeded?(reason: string, objective: string): void;
   cancelTask(task: Task): Promise<void>;
   /** 可选：对上下文过大的空闲子 Agent 执行 /compact（由外部 Hook 实现，runner 内 best-effort 调用） */
@@ -558,7 +558,7 @@ export class CollabRunner {
       }
     }
 
-    // 3 轮未通过：绝不强写主工作区，主动推送告知（微信失效时会自动转飞书）
+    // 3 轮未通过：绝不强写主工作区，主动推送告知（推送到飞书）
     const finalReason = lastReason || "自动解算超过最大轮次";
     this.patch(runId, null, (cur) =>
       cur.stage === "done"
@@ -646,7 +646,7 @@ export class CollabRunner {
     if (isCollabActiveStage(cur.stage) && this.ctrlMap.has(runId)) return true;
     if (cur.stage !== "paused" && cur.stage !== "failed" && cur.stage !== "done") return false;
 
-    // 每次从暂停/失败恢复都重置该 run 的「需人工确认已推送」去重键与自愈计数：本次人工处理完再出新问题时仍能再次收到微信/飞书提醒，并重新获得完整自动恢复预算
+    // 每次从暂停/失败恢复都重置该 run 的「需人工确认已推送」去重键与自愈计数：本次人工处理完再出新问题时仍能再次收到飞书提醒，并重新获得完整自动恢复预算
     for (const k of Array.from(this.humanNotifiedKeys)) {
       if (k.startsWith(`${runId}:`)) this.humanNotifiedKeys.delete(k);
     }
@@ -1573,7 +1573,7 @@ export class CollabRunner {
     })();
   }
 
-  /** 真正需要本人确认的例外：落暂停状态（不自动重试）并主动推送通知到微信/飞书提醒用户（同一阶段只通知一次）。 */
+  /** 真正需要本人确认的例外：落暂停状态（不自动重试）并主动推送通知到飞书提醒用户（同一阶段只通知一次）。 */
   private pauseForHumanConfirm(runId: string, ctrl: symbol, fromStage: string, reason: string) {
     const cur = this.getRun(runId);
     const fullReason = `需要确认：${reason}`;
@@ -1629,7 +1629,7 @@ export class CollabRunner {
   }
 
   private failRun(runId: string, ctrl: symbol, reason: string) {
-    // 全自动总纲红线：任何编排异常停机都绝不「静默标 failed 等人偶然发现」——统一转「需要确认」暂停并主动推送微信/飞书，error 详情同时保留
+    // 全自动总纲红线：任何编排异常停机都绝不「静默标 failed 等人偶然发现」——统一转「需要确认」暂停并主动推送飞书，error 详情同时保留
     const curBefore = this.getRun(runId);
     if (!curBefore) return;
     const fromStage = curBefore.stage === "failed" || curBefore.stage === "paused" ? "executing" : curBefore.stage;
@@ -2366,7 +2366,7 @@ export class CollabRunner {
 
         // 自动迭代自动完成：未通过审查绝不因轮次到顶而标 done！
         // 但防「原地打转死循环」：若连续 3 次审查 findings 指纹完全相同（说明已连修 2 轮问题纹丝未变、模型卡住），
-        // 这属于需要人给新思路的决策点 → 停下并主动推送微信/飞书（用户给句新思路或点按钮即可继续自动迭代）。
+        // 这属于需要人给新思路的决策点 → 停下并主动推送飞书（用户给句新思路或点按钮即可继续自动迭代）。
         const fp = reviewFindingsFingerprint(normalized);
         const lastTwo = curSnapshot.reviews.slice(-2);
         const spinningSameFindings =

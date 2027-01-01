@@ -27,7 +27,6 @@ mod storage;
 mod telemetry;
 mod unified_session;
 mod remote_hub;
-mod wechat;
 mod worktree_sync;
 mod collab_integration;
 mod unified_hub_session;
@@ -180,7 +179,6 @@ pub fn run() {
             crate::session_idle::init_idle_reaper(app.handle().clone());
             crate::session_archive::start_session_archive_worker();
             crate::remote_hub::init_remote_hub(app.handle().clone());
-            crate::wechat::init_wechat(app.handle().clone());
             // 纯同步文件操作：释放 flow-tool CLI、飞流 logo 固定副本与两个内置 Skills（失败绝不阻塞或 panic 启动）
             std::thread::spawn(|| {
                 crate::flow_tool::install_runtime_assets();
@@ -359,8 +357,6 @@ pub fn run() {
             remote_hub::remote_hub_collab_steer_reply,
             remote_hub::remote_hub_notify_peers,
             remote_hub::remote_hub_execution_result,
-            wechat::wechat_save_config,
-            wechat::wechat_import_from_cc_connect,
             unified_session::unified_session_list_records,
             unified_session::unified_session_record_activity,
             unified_session::unified_session_reconcile_queue,
@@ -384,7 +380,6 @@ pub fn run() {
             // CPU 和 API 额度。
             if let tauri::RunEvent::Exit = event {
                 crate::pty::mark_app_exiting();
-                crate::wechat::stop_wechat_loop();
                 crate::feishu::shutdown();
                 app_handle.state::<TaskManager>().kill_all_children();
                 crate::telemetry::flush_and_shutdown(std::time::Duration::from_secs(2));

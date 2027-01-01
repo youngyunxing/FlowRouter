@@ -32,7 +32,7 @@ pub struct DispatchRequest {
     pub prompt: String,
     #[serde(default)]
     pub project_id_hint: Option<String>,
-    /// 来源渠道（"desktop" / "wechat" / "feishu"），缺省按桌面处理；用于路由审计遥测与远程默认落点项目
+    /// 来源渠道（"desktop" / "feishu"），缺省按桌面处理；用于路由审计遥测与远程默认落点项目
     #[serde(default)]
     pub channel: Option<String>,
     /// 本聊天「上一条」上下文（由调用方按聊天隔离提供，仅窗口期内用于 LLM 判断承接上一条还是新话题）

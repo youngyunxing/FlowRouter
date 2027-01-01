@@ -1,6 +1,6 @@
 //! 内置本地工具 CLI（`flow-tool`）与运行时资产释放：
 //! - 作为独立进程供 Claude 会话用 Bash 调用（token/secret 只从 `~/.nezha` 0600 私有配置读取，绝不进命令行参数或 stdout）；
-//! - `send-file`：发送本地图片/视频/文件到微信、飞书或原路触发聊天，强制拦截私钥/凭证/配置敏感文件外发（解析 symlink 后判定）；
+//! - `send-file`：发送本地图片/视频/文件到飞书或原路飞书聊天，强制拦截私钥/凭证/配置敏感文件外发（解析 symlink 后判定）；
 //! - `audit-skill`：对会话内自造的 Skill 目录运行飞流 G0 静态安全扫描，硬拒绝非零退出；
 //! - `install_runtime_assets`：App 启动时纯同步文件操作释放 `flow-tool`、品牌 Logo 固定副本与内置两个 Skill 到 `~/.claude/skills/`。
 
@@ -17,7 +17,7 @@ const SKILL_MARKER_BODY: &str = "flow-router-builtin-v1\n";
 const HELP_TEXT: &str = r#"flow-tool — 飞流（FlowRouter）本地内置工具（供 Claude 会话 Bash 调用）
 
 用法：
-  flow-tool send-file --path <文件路径> [--channel wechat|feishu|both] [--to auto|origin|self|wechat:<id>|feishu:<chatId>|open_id:<ou_id>] [--caption <说明文字>] [--confirm-external]
+  flow-tool send-file --path <文件路径> [--channel feishu] [--to auto|origin|self|feishu:<chatId>|open_id:<ou_id>] [--caption <说明文字>] [--confirm-external]
   flow-tool audit-skill --dir <Skill目录>
 
 说明：
@@ -65,8 +65,8 @@ pub(crate) fn parse_args(args: &[String]) -> Result<ToolCommand, String> {
                     "--path" => path = Some(next_val()?),
                     "--channel" => {
                         let v = next_val()?;
-                        if !matches!(v.as_str(), "wechat" | "feishu" | "both") {
-                            return Err(format!("--channel 仅支持 wechat / feishu / both（收到 {v}）"));
+                        if v.as_str() != "feishu" {
+                            return Err(format!("--channel 仅支持 feishu（收到 {v}）"));
                         }
                         channel = Some(v);
                     }
@@ -157,49 +157,28 @@ pub(crate) enum TargetKind {
 pub(crate) struct ResolvedTarget {
     pub kind: TargetKind,
     pub label: String,
-    /// WeChat -> user_id；Feishu -> receive_id
+    /// 飞书 receive_id（chat_id 或 open_id）
     pub target_id: String,
     pub channel: String,
-    /// Feishu 专用：chat_id 或 open_id；WeChat 忽略
+    /// 飞书 receive_id_type：chat_id 或 open_id
     pub feishu_id_type: String,
 }
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SelfDefaults {
-    pub wechat_user: Option<String>,
     pub feishu_open_id: Option<String>,
 }
 
 fn origin_as_target(ch: &str, chat_key: &str) -> Option<ResolvedTarget> {
-    match ch {
-        "wechat" => Some(ResolvedTarget {
-            kind: TargetKind::OriginReply,
-            label: "来源微信聊天".into(),
-            target_id: chat_key.to_string(),
-            channel: "wechat".into(),
-            feishu_id_type: String::new(),
-        }),
-        "feishu" => Some(ResolvedTarget {
-            kind: TargetKind::OriginReply,
-            label: "来源飞书聊天".into(),
-            target_id: chat_key.to_string(),
-            channel: "feishu".into(),
-            feishu_id_type: "chat_id".into(),
-        }),
-        _ => None,
+    if ch != "feishu" {
+        return None;
     }
-}
-
-fn wechat_self_target(defaults: &SelfDefaults) -> Result<ResolvedTarget, String> {
-    let uid = defaults.wechat_user.as_deref().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| {
-        "微信本人目标未确定（未找到白名单用户或 context_token；请先在微信里给机器人发一条消息激活）".to_string()
-    })?;
-    Ok(ResolvedTarget {
-        kind: TargetKind::SelfDm,
-        label: "本人微信".into(),
-        target_id: uid.to_string(),
-        channel: "wechat".into(),
-        feishu_id_type: String::new(),
+    Some(ResolvedTarget {
+        kind: TargetKind::OriginReply,
+        label: "来源飞书聊天".into(),
+        target_id: chat_key.to_string(),
+        channel: "feishu".into(),
+        feishu_id_type: "chat_id".into(),
     })
 }
 
@@ -224,25 +203,11 @@ pub(crate) fn resolve_targets(
 ) -> Result<Vec<ResolvedTarget>, String> {
     let to = args.to.trim();
     if to == "origin" {
-        let (ch, key) = origin.ok_or_else(|| "未找到本会话关联的远程来源聊天（当前会话可能不是从微信/飞书发起的）；请改用 --channel wechat|feishu|both 发本人".to_string())?;
-        let t = origin_as_target(&ch, &key).ok_or_else(|| format!("未知来源渠道 {ch}"))?;
+        let (ch, key) = origin.ok_or_else(|| "未找到本会话关联的飞书来源聊天（当前会话可能不是从飞书发起的）；请改用 --channel feishu 发本人".to_string())?;
+        let t = origin_as_target(&ch, &key).ok_or_else(|| format!("不支持的来源渠道 {ch}（当前仅支持飞书）"))?;
         return Ok(vec![t]);
     }
     if to != "auto" && to != "self" {
-        if let Some(uid) = to.strip_prefix("wechat:") {
-            let uid = uid.trim();
-            if uid.is_empty() {
-                return Err("--to wechat:<user_id> 的 user_id 为空".into());
-            }
-            let is_self = defaults.wechat_user.as_deref() == Some(uid);
-            return Ok(vec![ResolvedTarget {
-                kind: if is_self { TargetKind::SelfDm } else { TargetKind::External },
-                label: if is_self { "本人微信".into() } else { "指定微信用户".into() },
-                target_id: uid.to_string(),
-                channel: "wechat".into(),
-                feishu_id_type: String::new(),
-            }]);
-        }
         if let Some(cid) = to.strip_prefix("feishu:") {
             let cid = cid.trim();
             if cid.is_empty() {
@@ -270,56 +235,20 @@ pub(crate) fn resolve_targets(
                 feishu_id_type: "open_id".into(),
             }]);
         }
-        return Err(format!("无法识别 --to {to}；支持 origin / self / wechat:<id> / feishu:<chatId> / open_id:<ou_id>"));
+        return Err(format!("无法识别 --to {to}；支持 origin / self / feishu:<chatId> / open_id:<ou_id>"));
     }
 
-    // self 或 auto：若显式给了 --channel，按 --channel 发本人；auto 且未给 --channel 时优先原路，兜底本人两端
-    if let Some(ch) = args.channel.as_deref() {
-        return match ch {
-            "wechat" => Ok(vec![wechat_self_target(defaults)?]),
-            "feishu" => Ok(vec![feishu_self_target(defaults)?]),
-            "both" | _ => {
-                let mut v = Vec::new();
-                let mut errs = Vec::new();
-                match wechat_self_target(defaults) {
-                    Ok(t) => v.push(t),
-                    Err(e) => errs.push(e),
-                }
-                match feishu_self_target(defaults) {
-                    Ok(t) => v.push(t),
-                    Err(e) => errs.push(e),
-                }
-                if v.is_empty() {
-                    return Err(format!("双端本人目标均不可用：{}", errs.join("；")));
-                }
-                Ok(v)
-            }
-        };
+    if args.channel.as_deref() == Some("feishu") || to == "self" {
+        return Ok(vec![feishu_self_target(defaults)?]);
     }
 
-    if to == "self" {
-        let mut v = Vec::new();
-        if let Ok(t) = wechat_self_target(defaults) { v.push(t); }
-        if let Ok(t) = feishu_self_target(defaults) { v.push(t); }
-        if v.is_empty() {
-            return Err("微信与飞书本人目标都未确定".into());
-        }
-        return Ok(v);
-    }
-
-    // auto 且无 channel：有来源原路发回，否则发本人可用渠道
+    // auto 且无 channel：有飞书来源原路发回，否则发本人飞书私聊
     if let Some((ch, key)) = origin {
         if let Some(t) = origin_as_target(&ch, &key) {
             return Ok(vec![t]);
         }
     }
-    let mut v = Vec::new();
-    if let Ok(t) = wechat_self_target(defaults) { v.push(t); }
-    if let Ok(t) = feishu_self_target(defaults) { v.push(t); }
-    if v.is_empty() {
-        return Err("未找到远程来源，且微信/飞书本人默认目标均未配置".into());
-    }
-    Ok(v)
+    Ok(vec![feishu_self_target(defaults)?])
 }
 
 async fn execute_send_file(args: &SendFileArgs) -> (i32, Value) {
@@ -348,7 +277,6 @@ async fn execute_send_file(args: &SendFileArgs) -> (i32, Value) {
     };
     let origin = env_origin.or_else(|| task_id.as_deref().and_then(crate::remote_hub::lookup_task_origin_for_env));
     let defaults = SelfDefaults {
-        wechat_user: crate::wechat::media::default_self_wechat_user(),
         feishu_open_id: crate::feishu::default_self_feishu_open_id(),
     };
 
@@ -371,51 +299,7 @@ async fn execute_send_file(args: &SendFileArgs) -> (i32, Value) {
     let mut results: Vec<Value> = Vec::new();
     let mut all_ok = true;
     for t in &targets {
-        let r = match t.channel.as_str() {
-            "wechat" => match crate::wechat::media::send_wechat_media(&t.target_id, &canon_str, args.caption.as_deref()).await {
-                Ok(detail) => Ok(detail),
-                Err(e) => {
-                    let self_user = crate::wechat::media::default_self_wechat_user();
-                    let is_self_wx = t.kind == TargetKind::SelfDm
-                        || self_user.as_deref().map(str::trim) == Some(t.target_id.trim());
-                    if is_self_wx && crate::wechat::is_wechat_activation_err(&e) {
-                        // 微信凭证需用户发消息激活（非限流），绝不重试微信；自动把同一文件/caption 转飞书本人私聊
-                        crate::wechat::note_activation_failure();
-                        if crate::wechat::claim_activation_notice_once() {
-                            let _ = crate::feishu::send_feishu_self_text(
-                                "【飞流提醒】微信主动发送凭证已失效：请在微信里给飞流机器人发任意一句话重新激活；激活前发给你的文件会自动转飞书。",
-                            )
-                            .await;
-                        }
-                        if let Some(oid) = defaults.feishu_open_id.as_deref().filter(|s| !s.trim().is_empty()) {
-                            let cap_note = match args.caption.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                                Some(c) => format!("[微信发送凭证已失效自动转飞书]\n{c}"),
-                                None => "微信发送凭证已失效，本文件已自动从微信转飞书送达（在微信给机器人发条消息可恢复微信）".to_string(),
-                            };
-                            match crate::feishu::send_feishu_media_for_tool("open_id", oid, &canon_str, Some(&cap_note)).await {
-                                Ok(detail) => {
-                                    results.push(json!({
-                                        "channel": "feishu",
-                                        "fallbackFrom": "wechat",
-                                        "targetLabel": "本人飞书单聊（微信待激活自动转飞书）",
-                                        "ok": true,
-                                        "detail": detail,
-                                    }));
-                                    continue;
-                                }
-                                Err(fe_err) => Err(format!("{e}；自动转飞书也失败：{fe_err}")),
-                            }
-                        } else {
-                            Err(e)
-                        }
-                    } else {
-                        Err(e)
-                    }
-                }
-            },
-            "feishu" => crate::feishu::send_feishu_media_for_tool(&t.feishu_id_type, &t.target_id, &canon_str, args.caption.as_deref()).await,
-            other => Err(format!("未知渠道 {other}")),
-        };
+        let r = crate::feishu::send_feishu_media_for_tool(&t.feishu_id_type, &t.target_id, &canon_str, args.caption.as_deref()).await;
         match r {
             Ok(detail) => results.push(json!({ "channel": t.channel, "targetLabel": t.label, "ok": true, "detail": detail })),
             Err(e) => {
@@ -673,17 +557,18 @@ mod tests {
 
     #[test]
     fn parse_args_valid_and_invalid_flags() {
-        let a = vec!["send-file".into(), "--path".into(), "/tmp/a.png".into(), "--channel".into(), "both".into(), "--confirm-external".into()];
+        let a = vec!["send-file".into(), "--path".into(), "/tmp/a.png".into(), "--channel".into(), "feishu".into(), "--confirm-external".into()];
         match parse_args(&a).unwrap() {
             ToolCommand::SendFile(s) => {
                 assert_eq!(s.path, "/tmp/a.png");
-                assert_eq!(s.channel.as_deref(), Some("both"));
+                assert_eq!(s.channel.as_deref(), Some("feishu"));
                 assert!(s.confirm_external);
                 assert_eq!(s.to, "auto");
             }
             _ => panic!("expected send-file"),
         }
         assert!(parse_args(&["send-file".into(), "--channel".into(), "slack".into()]).is_err());
+        assert!(parse_args(&["send-file".into(), "--channel".into(), "wechat".into()]).is_err());
         assert!(parse_args(&["send-file".into()]).is_err());
         assert_eq!(parse_args(&[]).unwrap(), ToolCommand::Help);
         assert_eq!(parse_args(&["audit-skill".into(), "--dir".into(), "/tmp/x".into()]).unwrap(), ToolCommand::AuditSkill { dir: "/tmp/x".into() });
@@ -717,22 +602,23 @@ mod tests {
 
     #[test]
     fn target_resolution_origin_self_and_external_confirm_gate() {
-        let defaults = SelfDefaults { wechat_user: Some("wx_me".into()), feishu_open_id: Some("ou_me".into()) };
-        let origin = Some(("wechat".to_string(), "wx_chat_1".to_string()));
+        let defaults = SelfDefaults { feishu_open_id: Some("ou_me".into()) };
+        let origin = Some(("feishu".to_string(), "oc_chat_1".to_string()));
 
-        // auto 无 channel + 有来源 → 原路发回微信来源
+        // auto 无 channel + 有来源 → 原路发回飞书来源
         let t = resolve_targets(&sargs("a.png"), origin.clone(), &defaults).unwrap();
         assert_eq!(t.len(), 1);
         assert_eq!(t[0].kind, TargetKind::OriginReply);
-        assert_eq!(t[0].target_id, "wx_chat_1");
+        assert_eq!(t[0].target_id, "oc_chat_1");
 
-        // channel=both → 本人微信 + 本人飞书 open_id
-        let mut a_both = sargs("a.png");
-        a_both.channel = Some("both".into());
-        let tb = resolve_targets(&a_both, origin.clone(), &defaults).unwrap();
-        assert_eq!(tb.len(), 2);
-        assert!(tb.iter().all(|x| x.kind == TargetKind::SelfDm));
-        assert_eq!(tb[1].feishu_id_type, "open_id");
+        // channel=feishu → 本人飞书 open_id
+        let mut a_feishu = sargs("a.png");
+        a_feishu.channel = Some("feishu".into());
+        let tb = resolve_targets(&a_feishu, origin.clone(), &defaults).unwrap();
+        assert_eq!(tb.len(), 1);
+        assert_eq!(tb[0].kind, TargetKind::SelfDm);
+        assert_eq!(tb[0].feishu_id_type, "open_id");
+        assert_eq!(resolve_targets(&a_feishu, origin.clone(), &defaults).unwrap(), tb);
 
         // 显式他人 open_id → External 需 --confirm-external；本人 open_id 视为 SelfDm
         let a_ext = SendFileArgs { to: "open_id:ou_someone_else".into(), ..sargs("a.png") };
@@ -758,22 +644,6 @@ mod tests {
             assert!(!scan.hard_reject && scan.findings.is_empty(), "builtin skill {name} must pass G0 with 0 findings: {:?}", scan.findings.iter().map(|f| (&f.rule_id, &f.rationale)).collect::<Vec<_>>());
         }
         let _ = std::fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn activation_media_fallback_policy_never_redirects_external_targets() {
-        // 用与 execute_send_file 完全一致的判定式验证
-        let self_user = Some("wx-self");
-        let check = |kind: TargetKind, tid: &str, err: &str| {
-            let is_self_wx = kind == TargetKind::SelfDm || self_user.map(str::trim) == Some(tid.trim());
-            is_self_wx && crate::wechat::is_wechat_activation_err(err)
-        };
-        let act_err = "微信发送凭证已失效（WECHAT_NEEDS_ACTIVATION）";
-        assert!(check(TargetKind::SelfDm, "wx-self", act_err));
-        assert!(check(TargetKind::OriginReply, "wx-self", act_err));
-        assert!(!check(TargetKind::External, "wx-other", act_err), "外部联系人绝不自动转到本人飞书");
-        assert!(!check(TargetKind::OriginReply, "wx-group-other", act_err));
-        assert!(!check(TargetKind::SelfDm, "wx-self", "微信 iLink 发送限流（ret=-2）"), "限流不转飞书乱发");
     }
 
 }

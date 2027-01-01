@@ -579,7 +579,11 @@ interface RouteDecision {
 
 ## 9. Feishu 后续接入
 
-### 9.0 微信与飞书统一远程通道（2026-12-25 下午最终拍板：都直连 Flow Router 统一入口，只对接一个地方；cc-connect 仅保留其他 bot 与 cron）
+### 9.0 远程通道（当前仅飞书；微信通道已于 2027-01-01 移除）
+
+> **2027-01-01 现状更新（以此为准）**：微信 iLink 通道已按用户拍板整体下线——删除 `src-tauri/src/wechat/`、桌面「设置 → 远程入口」微信卡片与 `WeChatSetupCard`、`wechat_save_config`/`wechat_import_from_cc_connect` 命令、`flow-tool` 的 `wechat`/`both` 目标与微信凭证失效自动转飞书逻辑；`remote_hub` 发送与告警只支持飞书，并在读/写状态时一次性剔除历史微信 peers/待回复/澄清/权限推送/绑定窗口。本节下文凡涉及微信的内容仅为历史设计记录，不再生效。
+
+（2026-12-25 下午最终拍板：都直连 Flow Router 统一入口，只对接一个地方；cc-connect 仅保留其他 bot 与 cron）
 
 用户在微信实测发现回复是 `你好！… *ccs-claude-kimi--k3.2-flash[1m] · out 40 · in 52.6k … ~/Downloads/ClaudeWorkWeixin*`，明确指出这是 **cc-connect 自己在 `ClaudeWorkWeixin` 目录里跑的一个独立 Claude 会话**，绕过了 Flow Router 统一入口与模型/会话/规则体系。据此拍板：**微信和飞书都对接到统一入口、只对接一个地方，原 cc-connect 对微信与飞流这两个通道的 Agent 对接不要了**；cc-connect 进程本身保留运行（其余 6 个飞书 bot 与 10 个定时任务全部在 `claude-cron` 等别的项目下，完全不受影响）。
 

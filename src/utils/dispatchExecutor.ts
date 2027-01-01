@@ -150,7 +150,7 @@ export interface DispatcherDeps {
     instruction: string,
     opts?: { displayPrompt?: string; replyToRecordId?: string | null },
   ) => Promise<{ ok: boolean; error?: string; replyText?: string }>;
-  /** 远程统一入口（微信/飞书）执行结果回报（由后端 remote_hub 回执与跟踪回复） */
+  /** 远程统一入口（飞书）执行结果回报（由后端 remote_hub 回执与跟踪回复） */
   reportRemoteResult?: (report: RemoteExecReport) => void;
   /** 统一会话记录活动（排队 / 已发送 / 等待回复 / 自动协同），旁路写后端持久化时间线 */
   onDispatchActivity?: (ev: {
@@ -533,7 +533,7 @@ export class DispatchExecutor {
     }
   }
 
-  /** 微信/飞书远程统一入口预决策执行：走同一 runRoute，不跳屏不改桌面状态，并把下发结果回报给 remote_hub */
+  /** 飞书远程统一入口预决策执行：走同一 runRoute，不跳屏不改桌面状态，并把下发结果回报给 remote_hub */
   async executeRemotePrecomputedDecision(d: RouteDecision, rawPrompt: string, remote: RemoteExecContext): Promise<void> {
     if (this.disposed || !d?.requestId || !remote) return;
     const clean = (d.cleanPrompt ?? "").trim() || rawPrompt.trim();
@@ -546,7 +546,7 @@ export class DispatchExecutor {
         startEpoch: this.deps.getUserNavEpoch(),
         prevView: this.deps.getCurrentView(),
         userConfirmed: true,
-        channel: remote.channel === "wechat" ? "wechat" : "feishu",
+        channel: "feishu",
         origin: "route_llm",
         remote,
       });

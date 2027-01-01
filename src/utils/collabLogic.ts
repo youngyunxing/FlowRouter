@@ -469,7 +469,7 @@ export function pickCollabTargetForExplicitSteer(
   return pickCollabRunForRemoteSteer(runsForProject);
 }
 
-/** 远程（微信/飞书）「给协同说…」要对话的协同 run：优先最近活跃的（活跃/暂停/失败），没有活跃则取最近一条未取消记录（done 也可继续指挥）。 */
+/** 远程（飞书）「给协同说…」要对话的协同 run：优先最近活跃的（活跃/暂停/失败），没有活跃则取最近一条未取消记录（done 也可继续指挥）。 */
 export function pickCollabRunForRemoteSteer(runs: readonly CollabRunRecord[]): CollabRunRecord | null {
   const candidates = runs.filter((r) => r.stage !== "cancelled");
   if (candidates.length === 0) return null;
