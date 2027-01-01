@@ -761,6 +761,15 @@ pub(crate) fn screen_tail_has_permission_dialog(raw_tail: &str) -> bool {
     compact_tail_has_permission_dialog(&strip_ansi_and_whitespace(raw_tail))
 }
 
+/// 纯函数：判断压缩尾帧里 AskUserQuestion 选项菜单是否仍显示。
+/// 真实菜单页脚为 `Enter to select · ↑/↓ to navigate · Esc to cancel`，但 TUI 在原始字节流里
+/// 常用 `\x1b[<col>G` 光标跳转把 `Esc to cancel` 拆成 `Esc to ... ancel`（2027-01-01 实测 compact 为
+/// `esctoancel`），因此以稳定的 `Enter to select` + `to navigate` / `Type something.` 组合识别。
+pub(crate) fn compact_tail_has_question_dialog(compact: &str) -> bool {
+    compact.contains("entertoselect")
+        && (compact.contains("tonavigate") || compact.contains("typesomething"))
+}
+
 /// 纯函数：判断压缩尾帧末尾是否已回到空闲输入框（最后一个 `❯` 后不是数字序号——排除权限菜单里的 `❯1.Yes` 选项光标）。
 pub(crate) fn compact_tail_shows_idle_prompt(compact: &str) -> bool {
     let chars: Vec<char> = compact.chars().collect();
@@ -1443,6 +1452,38 @@ fn find_task_record(task_id: &str) -> Option<(String, crate::storage::Task)> {
     None
 }
 
+/// 纯函数：判断 `input_required` 是否属于可复位的僵尸状态（供 `reconcile_stale_attention_task` 调用并单测）。
+/// 红线：活 PTY 上的提问菜单绝不按超时或 `❯` 光标猜测复位——提问合法等待可达数小时（实测 2h26m），
+/// 误清成 `awaiting_review` 会解除 Dispatcher `input_required` 禁写门（后续消息可能写进菜单）、让 24h 空闲休眠 `/exit`
+/// 掉仍在提问的会话，并 drain `pendingReplies`、关闭统一会话等待卡。用户作答会由 `PostToolUse` / `UserPromptSubmit`
+/// 自然切回 `running`；进程不在本进程存活时仍按宽限期复位为 `interrupted` 以便 `--resume`。
+pub(crate) fn stale_attention_should_clear(
+    kind: &str,
+    live_terminal: bool,
+    aggressive: bool,
+    age_ms: i64,
+    quiet_ok: bool,
+    compact: &str,
+) -> bool {
+    if !live_terminal {
+        // 本进程已不持有该终端/子进程（如重启前残留的 input_required）：标为 interrupted，后续微信一句话即可 --resume 唤醒
+        return age_ms > if aggressive { 2_000 } else { 30_000 };
+    }
+    if compact_tail_has_permission_dialog(compact) || compact_tail_has_question_dialog(compact) {
+        // 权限框或提问菜单仍在尾帧中：绝不清理（即便 kind 因旧持久化/重启恢复被标成 permission_prompt）
+        return false;
+    }
+    if kind == "elicitation_dialog" {
+        // 提问非权限框，活进程上只随真实 hook（PostToolUse / UserPromptSubmit）离开，不做超时强清
+        return false;
+    }
+    let min_age = if aggressive { 2_000 } else { 20_000 };
+    // 权限类也不再用 `age_ms > 120_000` 纯时长兜底，必须看到真实空闲输入框或中断标记
+    age_ms > min_age
+        && quiet_ok
+        && (compact_tail_shows_idle_prompt(compact) || compact.contains("interrupted"))
+}
+
 /// 定时/手动对账核心：检测「标记为 input_required，但屏幕上权限框早已不在、且终端已安静回到输入框（或被中断停下）」的僵尸状态并复位，
 /// 同时结算挂在该任务上的远程期望回复与统一会话等待卡片。
 pub(crate) fn reconcile_stale_attention_task(app: &AppHandle, task_id: &str, aggressive: bool) -> bool {
@@ -1470,23 +1511,14 @@ pub(crate) fn reconcile_stale_attention_task(app: &AppHandle, task_id: &str, agg
     let quiet_ok = crate::pty::pty_output_quiet_for(task_id)
         .map(|d| d.as_millis() >= quiet_req_ms)
         .unwrap_or(age_ms > 60_000 && !raw_tail.is_empty());
-    let dialog_open = compact_tail_has_permission_dialog(&compact);
-
-    let is_stale = if !live_terminal {
-        // 本进程已不持有该终端/子进程（如重启前残留的 input_required）：标为 interrupted，后续微信一句话即可 --resume 唤醒，不再被硬门拦截
-        age_ms > if aggressive { 2_000 } else { 30_000 }
-    } else if dialog_open {
-        // 权限框确实还在屏幕上：绝不清理
-        false
-    } else if kind == "elicitation_dialog" {
-        // 提问菜单非权限框，保守起见只在明确已中断/完成或长时间静止后复位
-        age_ms > 180_000 && quiet_ok && (compact_tail_shows_idle_prompt(&compact) || compact.contains("interrupted"))
-    } else {
-        let min_age = if aggressive { 2_000 } else { 20_000 };
-        age_ms > min_age
-            && quiet_ok
-            && (compact_tail_shows_idle_prompt(&compact) || compact.contains("interrupted") || age_ms > 120_000)
-    };
+    let is_stale = stale_attention_should_clear(
+        &kind,
+        live_terminal,
+        aggressive,
+        age_ms,
+        quiet_ok,
+        &compact,
+    );
 
     if !is_stale {
         return false;
@@ -1957,6 +1989,80 @@ mod tests {
         // 继续执行 spinner 在权限文字后面时也不是弹窗中
         let running_after = "Do you want to proceed?\n1.Yes\n2.No\nBash(rm ...)\n✶ Clauding… (54s · esc to interrupt)";
         assert!(!screen_tail_has_permission_dialog(running_after));
+    }
+
+    #[test]
+    fn open_ask_user_question_with_broken_footer_and_option_cursor_is_never_stale_cleared() {
+        // 复刻 2027-01-01 真实 AskUserQuestion 尾帧字节：
+        // 1) 选项光标 `❯` 经 `\x1b[6G` 跳到第 6 列写文本 → compact 为 `❯剔除…`（非数字）会被旧 `compact_tail_shows_idle_prompt` 误判空闲；
+        // 2) 页脚 `Esc to cancel` 被 `\x1b[45G` 拆成 `esctoancel` → 旧 `doyouwanttoproceed` 与 `esctocancel` 检查全落空；
+        // 3) `Notification` 上报 `permission_prompt` → kind 为 permission_prompt，134s 时被 housekeeping 误清成 awaiting_review。
+        let raw_tail = concat!(
+            "  ☐ ST 处理\r\n是否现在启用 ST 剔除？\r\n",
+            "\x1b[38;2;177;185;249m❯\x1b[6G剔除并立即清仓 ST\x1b[39m\r\n",
+            "  5. Type something.\r\n",
+            "Enter to select · ↑/↓ to navigate · Esc to \x1b[45Gancel\x1b[39m\x1b[K\r\n"
+        );
+        let compact = strip_ansi_and_whitespace(raw_tail);
+        assert!(!compact.contains("esctocancel"), "fixture 必须复现 Esc to cancel 被光标跳转切碎");
+        assert!(!compact_tail_has_permission_dialog(&compact), "提问框本就没有 Do you want to proceed");
+        assert!(compact_tail_shows_idle_prompt(&compact), "fixture 必须复现旧启发式把 ❯选项 误判为空闲输入框");
+
+        // 新判据：识别提问菜单且绝不强清（覆盖 permission_prompt / elicitation_dialog / aggressive 全组合）
+        assert!(compact_tail_has_question_dialog(&compact));
+        for kind in ["permission_prompt", "elicitation_dialog", "unknown"] {
+            for aggressive in [false, true] {
+                for age in [30_000_i64, 134_000, 600_000] {
+                    assert!(
+                        !stale_attention_should_clear(kind, true, aggressive, age, true, &compact),
+                        "打开中的提问菜单绝不强清 kind={kind} aggressive={aggressive} age={age}"
+                    );
+                }
+            }
+        }
+
+        // 即使提问页脚滚出 32KB 尾帧，只要 kind 已正确归为 elicitation_dialog 且活进程，也不按超时强清
+        assert!(!stale_attention_should_clear(
+            "elicitation_dialog",
+            true,
+            false,
+            900_000,
+            true,
+            "quiet redraw without footer"
+        ));
+
+        // 去掉 `|| age_ms > 120_000` 纯时长兜底：无权限框、无 ❯、无 interrupted 但超 120s 仍不强清活权限任务
+        assert!(!stale_attention_should_clear(
+            "permission_prompt",
+            true,
+            false,
+            180_000,
+            true,
+            "redrawingwithoutprompt"
+        ));
+    }
+
+    #[test]
+    fn stale_permission_reconcile_still_handles_esc_and_dead_terminal() {
+        // 打开中的真实权限框：绝不清理
+        let open_perm = strip_ansi_and_whitespace(
+            "Do you want to proceed?\n❯ 1. Yes\n  2. No\nEsc to cancel · Tab to amend",
+        );
+        assert!(!stale_attention_should_clear("permission_prompt", true, false, 600_000, true, &open_perm));
+        assert!(!compact_tail_has_question_dialog(&open_perm), "权限菜单不得误判为提问菜单");
+
+        // ESC 中断后的权限任务：回到空闲输入框 → 复位 awaiting_review
+        let after_esc = strip_ansi_and_whitespace(
+            "Do you want to proceed?\n❯1.Yes\n2.No\nEsc to cancel\n\nInterrupted · What should Claude do instead?\n❯ \n",
+        );
+        assert!(stale_attention_should_clear("permission_prompt", true, false, 30_000, true, &after_esc));
+
+        // 进程已不在本进程管理下（含提问菜单残留）：宽限期后复位 interrupted 供 --resume
+        let question_compact = strip_ansi_and_whitespace("Enter to select · ↑/↓ to navigate · Type something.");
+        assert!(compact_tail_has_question_dialog(&question_compact));
+        assert!(stale_attention_should_clear("elicitation_dialog", false, false, 31_000, false, &question_compact));
+        assert!(!stale_attention_should_clear("elicitation_dialog", false, false, 10_000, false, &question_compact));
+        assert!(stale_attention_should_clear("permission_prompt", false, true, 3_000, false, ""));
     }
 
     #[test]

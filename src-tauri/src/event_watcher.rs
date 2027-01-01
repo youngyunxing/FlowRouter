@@ -88,6 +88,8 @@ struct HookEvent {
     #[serde(default)]
     notification_type: String,
     #[serde(default)]
+    tool_name: String,
+    #[serde(default)]
     prompt_chars: u64,
     #[serde(default)]
     cwd: String,
@@ -296,7 +298,10 @@ fn dispatch(app: &AppHandle, ev: &HookEvent) {
         return;
     }
     match ev.event.as_str() {
-        "SessionStart" => handle_session_start(app, ev),
+        "SessionStart" => {
+            last_pre_tool_name().lock().remove(&ev.task_id);
+            handle_session_start(app, ev);
+        }
         // Claude 的 Notification 包含多种类型:permission_prompt / elicitation_dialog
         // 才是真正需要用户介入;idle_prompt 只是 Stop 后等待下一条 prompt 的延迟通知,
         // 不能覆盖 Stop 已经发出的 awaiting_review。
@@ -311,6 +316,7 @@ fn dispatch(app: &AppHandle, ev: &HookEvent) {
         // - PostToolUse:工具执行成功后触发(ask 模式下即审批通过后)。工具审批
         //   不会触发 UserPromptSubmit,必须靠 PostToolUse 才能把 input_required 复位。
         "UserPromptSubmit" => {
+            last_pre_tool_name().lock().remove(&ev.task_id);
             bump_activity_epoch(&ev.task_id);
             crate::telemetry::emit(
                 crate::telemetry::catalog::kind::TASK_PROMPT_SUBMITTED,
@@ -323,7 +329,13 @@ fn dispatch(app: &AppHandle, ev: &HookEvent) {
             crate::remote_hub::touch_pending_reply_activity(&ev.task_id);
             emit_active_status(app, ev, "running");
         }
+        // 记录最近一次 PreToolUse 的 tool_name：Claude 的 AskUserQuestion 随后发出的
+        // Notification 仍是 permission_prompt，需据此识别为提问而非权限审批。
+        "PreToolUse" => {
+            last_pre_tool_name().lock().insert(ev.task_id.clone(), ev.tool_name.clone());
+        }
         "PostToolUse" => {
+            last_pre_tool_name().lock().remove(&ev.task_id);
             bump_activity_epoch(&ev.task_id);
             crate::remote_hub::touch_pending_reply_activity(&ev.task_id);
             emit_active_status(app, ev, "running");
@@ -336,7 +348,10 @@ fn dispatch(app: &AppHandle, ev: &HookEvent) {
         // +60s),会让角标晚整整一分钟才出现。需要工具审批时的 Notification 才是即时触发的
         // (即 ask 模式很快的原因)。emit_active_status 的 child_handles 存活守卫确保进程
         // 真正退出后不会误发,真正退出仍交给 PTY exit monitor 覆写为 done/failed。
-        "Stop" => handle_stop_after_output_quiet(app, ev),
+        "Stop" => {
+            last_pre_tool_name().lock().remove(&ev.task_id);
+            handle_stop_after_output_quiet(app, ev);
+        }
         // SessionEnd：会话结束旁路触发 worklog 入队；不改 task-status（进程终态仍由 PTY exit monitor 判定）。
         "SessionEnd" => {
             bump_activity_epoch(&ev.task_id);
@@ -449,8 +464,16 @@ fn handle_session_start(app: &AppHandle, ev: &HookEvent) {
 /// 高频触发,若每次都 emit `running` 会导致前端无谓的 setState/重渲染,这里做去重。
 static LAST_STATUS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 
+/// 每个任务最近一次尚未收到 PostToolUse 收尾的 PreToolUse tool_name。
+/// 用于区分同为 `permission_prompt` 通知的真权限审批与 `AskUserQuestion` 提问。
+static LAST_PRE_TOOL_NAME: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+
 pub(crate) fn last_status() -> &'static Mutex<HashMap<String, String>> {
     LAST_STATUS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn last_pre_tool_name() -> &'static Mutex<HashMap<String, String>> {
+    LAST_PRE_TOOL_NAME.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// 记录每个 task 当前 `input_required` 的具体类型：`permission_prompt`（权限审批）或 `elicitation_dialog`（提问/选项）。
@@ -467,6 +490,18 @@ pub(crate) fn normalize_attention_kind(raw: &str) -> &str {
         "permission_prompt"
     } else {
         raw
+    }
+}
+
+/// 纯函数：Claude 的 `AskUserQuestion` 也会发 `Notification(notification_type="permission_prompt")`
+/// （2027-01-01 18:13:56 PreToolUse AskUserQuestion → 18:14:02 Notification permission_prompt 实测）。
+/// 结合最近一次未收尾的 PreToolUse `tool_name` 把提问归一为 `elicitation_dialog`，
+/// 防止误推「允许/拒绝」审批文案、误建 `permPushes` 绑定或被僵尸权限对账按超时强清。
+pub(crate) fn resolve_notification_attention_kind(notification_type: &str, last_pre_tool: &str) -> String {
+    if notification_type == "elicitation_dialog" || last_pre_tool == "AskUserQuestion" {
+        "elicitation_dialog".to_string()
+    } else {
+        normalize_attention_kind(notification_type).to_string()
     }
 }
 
@@ -504,9 +539,15 @@ fn emit_active_status(app: &AppHandle, ev: &HookEvent, status: &str) {
     }
     // 先刷新 attention_kind 再走同状态去重早退：连续两条 input_required（如先提问后权限）也要更新类型
     if status == "input_required" {
-        attention_kind()
+        let last_tool = last_pre_tool_name()
             .lock()
-            .insert(ev.task_id.clone(), normalize_attention_kind(&ev.notification_type).to_string());
+            .get(&ev.task_id)
+            .cloned()
+            .unwrap_or_default();
+        attention_kind().lock().insert(
+            ev.task_id.clone(),
+            resolve_notification_attention_kind(&ev.notification_type, &last_tool),
+        );
     } else {
         attention_kind().lock().remove(&ev.task_id);
     }
@@ -549,6 +590,7 @@ pub(crate) fn reconcile_clear_input_required(app: &AppHandle, task_id: &str, nex
     }
     bump_activity_epoch(task_id);
     attention_kind().lock().remove(task_id);
+    last_pre_tool_name().lock().remove(task_id);
     let prev = {
         let mut last = last_status().lock();
         last.insert(task_id.to_string(), next_status.to_string())
@@ -572,6 +614,7 @@ pub(crate) fn reconcile_clear_input_required(app: &AppHandle, task_id: &str, nex
 pub fn cleanup_task_events(task_id: &str) {
     last_status().lock().remove(task_id);
     attention_kind().lock().remove(task_id);
+    last_pre_tool_name().lock().remove(task_id);
     // 代次 +1 而非删除回 0：正在等待输出安静的 Stop 线程拿着旧代次（≥1），
     // 若直接删成 0 会立即判过期返回（丢掉退出前最后一轮回复），若未来复用旧键也可能撞代次。
     invalidate_task_epoch(task_id);
@@ -593,9 +636,45 @@ mod tests {
             session_id: String::new(),
             transcript_path: String::new(),
             notification_type: String::new(),
+            tool_name: String::new(),
             prompt_chars: 0,
             cwd: String::new(),
         }
+    }
+
+    #[test]
+    fn ask_user_question_pre_tool_classifies_permission_notification_as_question() {
+        // 真实场景：PreToolUse(tool_name=AskUserQuestion) → Notification(permission_prompt) → 用户 146.6 分钟后作答。
+        assert_eq!(
+            resolve_notification_attention_kind("permission_prompt", "AskUserQuestion"),
+            "elicitation_dialog",
+            "AskUserQuestion 的 permission_prompt 通知必须归为提问，不走权限审批"
+        );
+        assert_eq!(
+            resolve_notification_attention_kind("permission_prompt", "Bash"),
+            "permission_prompt"
+        );
+        assert_eq!(
+            resolve_notification_attention_kind("permission_prompt", ""),
+            "permission_prompt",
+            "无 PreToolUse 记录时保留原权限类型"
+        );
+        assert_eq!(
+            resolve_notification_attention_kind("elicitation_dialog", ""),
+            "elicitation_dialog"
+        );
+        assert_eq!(
+            resolve_notification_attention_kind("", "Bash"),
+            "permission_prompt",
+            "旧 bridge 空 notification_type 仍归 permission_prompt"
+        );
+        // 真实 events.jsonl 字段形状反序列化携带 tool_name
+        let ev: HookEvent = serde_json::from_str(
+            r#"{"event":"PreToolUse","tool_name":"AskUserQuestion","task_id":"t1","notification_type":""}"#,
+        )
+        .unwrap();
+        assert_eq!(ev.tool_name, "AskUserQuestion");
+        assert_eq!(ev.notification_type, "");
     }
 
     #[test]
