@@ -172,6 +172,11 @@ fn run_loop(app: AppHandle) {
                         .to_string();
                     let mut all_hits: Vec<String> = Vec::new();
                     for rec in &records {
+                        // 仅踩坑/上下文注入（无匹配规则）ruleIds 为空：不记 rule.injected 遥测也不累加 hits，
+                        // 但 offset 仍照常推进（在 drain_inject_log_file 内完成），绝不重读卡死。
+                        if !is_rule_injection_record(rec) {
+                            continue;
+                        }
                         crate::telemetry::emit(
                             "rule.injected",
                             if task_dir_id.is_empty() { None } else { Some(&task_dir_id) },
@@ -216,6 +221,13 @@ struct InjectLogRecord {
     chars: u64,
     #[serde(default, rename = "sessionId")]
     session_id: String,
+}
+
+/// 纯函数：该条注入记录是否计入 `rule.injected` 遥测与规则命中统计。
+/// Hook `selectContext` 在「无规则命中但有踩坑/上下文内容」时也会写 `inject-log.jsonl` 且 `ruleIds: []`，
+/// 这类记录不能计入「规则注入次数」（曾污染近 24h 遥测出现 `ruleIds: []` 的 `rule.injected`）。
+fn is_rule_injection_record(rec: &InjectLogRecord) -> bool {
+    !rec.rule_ids.is_empty()
 }
 
 /// 增量读取 `inject-log.jsonl`（纯 IO 解析，不发事件、不改 stats，便于 temp 文件单测）：
@@ -698,6 +710,34 @@ mod tests {
         assert_eq!(normalize_attention_kind(""), "permission_prompt");
         assert_eq!(normalize_attention_kind("permission_prompt"), "permission_prompt");
         assert_eq!(normalize_attention_kind("elicitation_dialog"), "elicitation_dialog");
+    }
+
+    #[test]
+    fn empty_rule_ids_context_injection_not_counted_but_offset_advances() {
+        let only_pitfall = InjectLogRecord { rule_ids: vec![], chars: 180, session_id: "s1".into() };
+        let real_rule = InjectLogRecord { rule_ids: vec!["r_1".into()], chars: 40, session_id: "s1".into() };
+        assert!(!is_rule_injection_record(&only_pitfall));
+        assert!(is_rule_injection_record(&real_rule));
+
+        // offset 仍必须跨过 ruleIds 为空的行继续消费后续记录，不漏规则也不重读死循环
+        let tmp = crate::autonomy::store::test_support::temp_dir("inject-empty-ruleids");
+        let p = tmp.path.join("inject-log.jsonl");
+        let content = format!(
+            "{}\n{}\n",
+            serde_json::json!({"ruleIds": [], "chars": 180, "sessionId": "s1"}),
+            serde_json::json!({"ruleIds": ["r_real"], "chars": 30, "sessionId": "s1"}),
+        );
+        fs::write(&p, &content).unwrap();
+        let (off, recs, bad) = drain_inject_log_file(&p, 0).unwrap();
+        assert_eq!(off as usize, content.len(), "空 ruleIds 行也必须推进 byte offset");
+        assert_eq!(bad, 0);
+        assert_eq!(recs.len(), 2);
+        assert!(!is_rule_injection_record(&recs[0]));
+        assert!(is_rule_injection_record(&recs[1]));
+        // 再次从该 offset 读取返回空增量
+        let (off2, recs2, _) = drain_inject_log_file(&p, off).unwrap();
+        assert_eq!(off2, off);
+        assert!(recs2.is_empty());
     }
 
     #[test]
