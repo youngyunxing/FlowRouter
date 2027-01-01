@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Emitter, Manager, State};
 
+use crate::pty_screen::PtyScreenGrid;
 use crate::session::{spawn_resume_session_watcher, spawn_status_session_watcher};
 use crate::TaskManager;
 
@@ -34,8 +35,16 @@ static LAST_PTY_OUTPUT: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::ne
 const PTY_TAIL_CAP_BYTES: usize = 32 * 1024;
 static PTY_TAIL: OnceLock<Mutex<HashMap<String, Vec<u8>>>> = OnceLock::new();
 
+/// 每个任务的轻量 VT100 可见屏幕网格：按屏幕行列还原真实画面（不受原始字节里光标跳列/重绘乱序影响），
+/// 供 remote_hub 权限弹窗在屏硬门与僵尸 input_required 对账使用。
+static PTY_SCREENS: OnceLock<Mutex<HashMap<String, PtyScreenGrid>>> = OnceLock::new();
+
 fn pty_tail() -> &'static Mutex<HashMap<String, Vec<u8>>> {
     PTY_TAIL.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn pty_screens() -> &'static Mutex<HashMap<String, PtyScreenGrid>> {
+    PTY_SCREENS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn last_pty_output() -> &'static Mutex<HashMap<String, Instant>> {
@@ -62,6 +71,12 @@ fn note_pty_tail(task_id: &str, bytes: &[u8]) {
         let excess = entry.len() - PTY_TAIL_CAP_BYTES;
         entry.drain(..excess);
     }
+    drop(map);
+
+    let mut screens = pty_screens().lock();
+    if screens.len() < 256 || screens.contains_key(task_id) {
+        screens.entry(task_id.to_string()).or_default().feed(bytes);
+    }
 }
 
 /// 取该任务最近 32KB 原始 PTY 输出（宽松 UTF-8 解码）；未记录过返回 None。
@@ -72,6 +87,18 @@ pub(crate) fn recent_pty_tail_text(task_id: &str) -> Option<String> {
         .map(|v| String::from_utf8_lossy(v).into_owned())
 }
 
+/// 取该任务当前可见屏幕网格文本（非空行按视觉顺序拼接）；从未记录过输出返回 None。
+/// 注意：已记录但当前是空屏时返回 `Some("")`，调用方不得拿旧原始尾帧回填冒充在屏弹窗。
+pub(crate) fn recent_pty_screen_text(task_id: &str) -> Option<String> {
+    pty_screens().lock().get(task_id).map(PtyScreenGrid::text)
+}
+
+fn note_pty_screen_resize(task_id: &str, cols: u16, rows: u16) {
+    if let Some(grid) = pty_screens().lock().get_mut(task_id) {
+        grid.resize(cols, rows);
+    }
+}
+
 /// 距离最后一次 PTY 输出过去了多久；从未记录过输出时返回 None。
 pub(crate) fn pty_output_quiet_for(task_id: &str) -> Option<Duration> {
     last_pty_output().lock().get(task_id).map(Instant::elapsed)
@@ -80,6 +107,7 @@ pub(crate) fn pty_output_quiet_for(task_id: &str) -> Option<Duration> {
 pub(crate) fn clear_pty_output_state(task_id: &str) {
     last_pty_output().lock().remove(task_id);
     pty_tail().lock().remove(task_id);
+    pty_screens().lock().remove(task_id);
 }
 
 fn task_attachments_dir(project_path: &str, task_id: &str) -> std::path::PathBuf {
@@ -2078,6 +2106,7 @@ fn apply_pty_resize_now(task_manager: &TaskManager, task_id: &str, next: (u16, u
                 .pty_sizes
                 .lock()
                 .insert(task_id.to_string(), next);
+            note_pty_screen_resize(task_id, cols, rows);
             record_pty_resize(task_id, current, next, true, source, "applied");
         }
         Err(error) => {
@@ -2450,5 +2479,42 @@ mod pty_reregister_tests {
         assert!(!Arc::ptr_eq(&arc1, &arc2), "旧退出监视器手里的 Arc 必须与新 Arc 不等，从而被 ptr_eq 护栏拦截");
         let map_arc = tm.child_handles.lock().get("task_x").cloned().unwrap();
         assert!(Arc::ptr_eq(&map_arc, &arc2));
+    }
+}
+
+#[cfg(test)]
+mod pty_screen_registry_tests {
+    use super::*;
+
+    #[test]
+    fn screen_registry_preserves_cell_under_cursor_jump_and_cleans_up() {
+        let tid = "test-screen-grid-wiring-unique-20270101";
+        clear_pty_output_state(tid);
+        assert!(recent_pty_screen_text(tid).is_none(), "未记录前必须返回 None（便于上层兼容回退）");
+
+        let prefix = "Enter to select · ↑/↓ to navigate · Esc to ";
+        // 完整首帧已在屏幕上写下字母 c；下一帧差量重绘跳过 c 所在列直接写 ancel（复刻真实 \x1b[45Gancel 现象）
+        let prefix_cols: usize = prefix.chars().map(|ch| {
+            let u = ch as u32;
+            if u >= 0x2e80 && u <= 0xa4cf { 2 } else { 1 }
+        }).sum();
+        let first = format!("\x1b[2J\x1b[1;1H ☐ ST 处理\r\n{prefix}cancel");
+        note_pty_tail(tid, first.as_bytes());
+        // 光标跳到的 CHA 列号（1-indexed）恰好落在已有 c 之后一列写 ancel，c 本身被跳过重写
+        let diff = format!("\r{prefix}\x1b[{}Gancel", prefix_cols + 2);
+        note_pty_tail(tid, diff.as_bytes());
+        // 确认 diff 片段里原字节确实不含连续 "Esc to cancel"（存在 ESC 跳列序列）
+        assert!(!String::from_utf8_lossy(diff.as_bytes()).contains("Esc to cancel"));
+
+        let screen = recent_pty_screen_text(tid).expect("screen recorded");
+        assert!(
+            screen.contains("Enter to select · ↑/↓ to navigate · Esc to cancel"),
+            "屏幕网格应保留已有 c 拼出完整页脚，实际：{screen}"
+        );
+
+        note_pty_screen_resize(tid, 100, 30);
+        assert!(recent_pty_screen_text(tid).unwrap().contains("Esc to cancel"));
+        clear_pty_output_state(tid);
+        assert!(recent_pty_screen_text(tid).is_none(), "clear_pty_output_state 必须同步清掉屏幕网格");
     }
 }

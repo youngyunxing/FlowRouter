@@ -722,6 +722,20 @@ pub(crate) fn screen_tail_has_permission_dialog(raw_tail: &str) -> bool {
     compact_tail_has_permission_dialog(&strip_ansi_and_whitespace(raw_tail))
 }
 
+/// 纯函数：远程审批写键前的屏幕硬门（优先可见屏幕网格文本）。
+/// - 网格已记录（`Some`）：只看当前可见屏幕——即使屏幕是空的也不回退去翻旧原始尾帧（防把历史弹窗当在屏）；
+/// - 网格从未记录（`None`，极端兼容场景）：才退回原始尾帧匹配。
+pub(crate) fn screen_gate_has_permission_dialog(screen: Option<&str>, raw_tail: Option<&str>) -> bool {
+    match screen {
+        Some(s) if !s.trim().is_empty() => screen_tail_has_permission_dialog(s),
+        Some(_) => false,
+        None => match raw_tail {
+            Some(t) if !t.trim().is_empty() => screen_tail_has_permission_dialog(t),
+            _ => false,
+        },
+    }
+}
+
 /// 纯函数：判断压缩尾帧里 AskUserQuestion 选项菜单是否仍显示。
 /// 真实菜单页脚为 `Enter to select · ↑/↓ to navigate · Esc to cancel`，但 TUI 在原始字节流里
 /// 常用 `\x1b[<col>G` 光标跳转把 `Esc to cancel` 拆成 `Esc to ... ancel`（2027-01-01 实测 compact 为
@@ -828,11 +842,10 @@ fn task_is_still_permission_prompt(task_id: &str) -> bool {
     if !still_ir || task_attention_kind(task_id) != "permission_prompt" {
         return false;
     }
-    // 屏幕硬门：后端 PTY 尾帧必须仍含权限确认框（僵尸 input_required / 桌面已处理绝不写审批键）
-    match crate::pty::recent_pty_tail_text(task_id) {
-        Some(tail) if !tail.trim().is_empty() => screen_tail_has_permission_dialog(&tail),
-        _ => false,
-    }
+    // 屏幕硬门：后端 VT100 可见屏幕网格必须仍含权限确认框（僵尸 input_required / 桌面已处理绝不写审批键）
+    let screen = crate::pty::recent_pty_screen_text(task_id);
+    let raw_tail = crate::pty::recent_pty_tail_text(task_id);
+    screen_gate_has_permission_dialog(screen.as_deref(), raw_tail.as_deref())
 }
 
 fn write_pty_approval_bytes(app: &AppHandle, task_id: &str, bytes: &[u8]) -> bool {
@@ -872,6 +885,142 @@ fn last_tool_target_hint(task_id: &str) -> Option<String> {
     let last = facts.tool_calls.last()?;
     let s = format!("{} {}", last.name, last.target).trim().to_string();
     if s.is_empty() { None } else { Some(truncate_chars(&s, 120).0) }
+}
+
+/// 只从 transcript 末尾读这么多字节提取未答提问（防止 100MB+ 大会话整读撑爆内存/阻塞）。
+const QUESTION_SUMMARY_READ_BYTES: u64 = 2 * 1024 * 1024;
+
+fn clean_question_fragment(raw: &str, max_chars: usize) -> String {
+    static TOKEN_RE: OnceLock<regex::Regex> = OnceLock::new();
+    static KV_RE: OnceLock<regex::Regex> = OnceLock::new();
+    let token_re = TOKEN_RE.get_or_init(|| regex::Regex::new(r"[A-Za-z0-9_-]{32,}").expect("valid token regex"));
+    let kv_re = KV_RE.get_or_init(|| {
+        regex::Regex::new(r"(?i)(token|secret|password)\s*=\s*[^\s&]+").expect("valid kv redact regex")
+    });
+    let collapsed: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let no_kv = kv_re.replace_all(&collapsed, "$1=<已省略>").into_owned();
+    let no_token = token_re.replace_all(&no_kv, "<长串已省略>").into_owned();
+    truncate_chars(&no_token, max_chars).0
+}
+
+/// 纯函数：从 Claude 会话 JSONL 文本里找**最新一个尚无 `tool_result` 收尾**的 `AskUserQuestion`，
+/// 渲染「题干 + 选项 label 摘要」（只读展示，绝不生成按键输入或代选）。无未答提问返回 None。
+pub(crate) fn extract_pending_question_summary_from_jsonl(jsonl: &str) -> Option<String> {
+    let mut pending: Vec<(String, Value)> = Vec::new();
+    for line in jsonl.lines() {
+        if line.is_empty() || line.len() > 1024 * 1024 {
+            continue;
+        }
+        // 快速预筛：与提问 tool_use 无关的行不解析 JSON
+        if !line.contains("AskUserQuestion") && !line.contains("tool_result") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
+        let Some(items) = v.get("message").and_then(|m| m.get("content")).and_then(Value::as_array) else { continue };
+        for item in items {
+            let Some(obj) = item.as_object() else { continue };
+            match obj.get("type").and_then(Value::as_str) {
+                Some("tool_result") => {
+                    if let Some(tid) = obj.get("tool_use_id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                        pending.retain(|(id, _)| id != tid);
+                    }
+                }
+                Some("tool_use") if obj.get("name").and_then(Value::as_str) == Some("AskUserQuestion") => {
+                    if let Some(id) = obj.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                        pending.retain(|(pid, _)| pid != id);
+                        let input = obj.get("input").cloned().unwrap_or(Value::Null);
+                        pending.push((id.to_string(), input));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let (_, input) = pending.last()?;
+    let questions = input.get("questions").and_then(Value::as_array)?;
+    if questions.is_empty() {
+        return None;
+    }
+    let total_q = questions.len();
+    let mut out_lines: Vec<String> = Vec::new();
+    for (idx, q) in questions.iter().take(3).enumerate() {
+        let q_raw = q
+            .get("question")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| q.get("header").and_then(Value::as_str))
+            .unwrap_or("（未提供题干）");
+        let q_text = clean_question_fragment(q_raw, 90);
+        let mut labels: Vec<String> = Vec::new();
+        if let Some(opts) = q.get("options").and_then(Value::as_array) {
+            for o in opts {
+                if let Some(lbl) = o.get("label").and_then(Value::as_str) {
+                    let c = clean_question_fragment(lbl, 28);
+                    if !c.is_empty() {
+                        labels.push(c);
+                    }
+                }
+            }
+        }
+        let opt_total = labels.len();
+        let shown: Vec<String> = labels.into_iter().take(4).collect();
+        let mut opt_line = if shown.is_empty() { "（选项请见桌面窗口）".to_string() } else { shown.join(" / ") };
+        if opt_total > 4 {
+            opt_line.push_str(&format!(" 等 {opt_total} 项"));
+        }
+        out_lines.push(format!("{}）{q_text}\n   选项：{opt_line}", idx + 1));
+    }
+    if total_q > 3 {
+        out_lines.push(format!("（另有 {} 道题未在摘要中列出）", total_q - 3));
+    }
+    Some(truncate_chars(&out_lines.join("\n"), 700).0)
+}
+
+fn pending_question_summary_for_task(task_id: &str) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let path = find_task_record(task_id).and_then(|(_, t)| t.claude_session_path)?;
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let start = len.saturating_sub(QUESTION_SUMMARY_READ_BYTES);
+    f.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf).ok()?;
+    let cap = (QUESTION_SUMMARY_READ_BYTES * 2) as usize;
+    let slice = if buf.len() > cap { &buf[buf.len() - cap..] } else { &buf[..] };
+    let text = String::from_utf8_lossy(slice);
+    // 从文件中部截读时，第一行大概率是半行 JSON：丢掉首个换行之前的内容
+    let body = if start > 0 {
+        match text.find('\n') {
+            Some(pos) => &text[pos + 1..],
+            None => "",
+        }
+    } else {
+        &text[..]
+    };
+    extract_pending_question_summary_from_jsonl(body)
+}
+
+/// 纯函数：按 attention kind 选择提醒接收目标（供 `on_task_input_required` 调用并单测）。
+/// - `permission_prompt`：保持仅推近 30 分钟活跃飞书聊天（防权限请求广撒网）；
+/// - `elicitation_dialog`（提问）：不按 30 分钟截断，复用跨天告警目标 `select_human_notify_targets`
+///   （只推已绑定飞书聊天、去重、跳过空 key、封顶 50）。
+pub(crate) fn select_attention_notify_targets_in(st: &RemoteHubState, kind: &str, now_ms: i64) -> Vec<RemotePeer> {
+    if kind == "elicitation_dialog" {
+        select_human_notify_targets(&st.peers)
+    } else {
+        st.peers
+            .iter()
+            .filter(|p| p.channel == "feishu" && !p.chat_key.trim().is_empty())
+            .filter(|p| now_ms.saturating_sub(p.updated_at) < PERM_PEER_RECENT_MS)
+            .cloned()
+            .collect()
+    }
 }
 
 pub(crate) async fn handle_incoming(
@@ -1257,11 +1406,10 @@ pub(crate) fn on_task_input_required(task_id: &str) {
     // 持久化 attention kind + 给 30 分钟内活跃聊天的权限推送建立「聊天→任务」绑定（即便本次文案在 10min 去重期内不重发也要登记绑定）
     let (should_notify, peers) = mutate_state(|st| {
         st.attention_kinds.insert(task_id.to_string(), kind.clone());
-        // 注意：绝不按 24.5h 删除 st.peers！st.peers 是跨天告警（remote_hub_notify_peers）的唯一持久化目标表之一，
-        // upsert_peer 已按最近活跃排序截断 50 条；下方 recent_peers 仅用于本次「权限/提问提醒」的近 30min 过滤。
-        let recent_peers: Vec<RemotePeer> = st.peers.iter().filter(|p| now.saturating_sub(p.updated_at) < PERM_PEER_RECENT_MS).cloned().collect();
+        // 权限提醒只对近 30min 活跃聊天建 permPushes；提问提醒（elicitation_dialog）不按 30min 截断且绝不记 permPushes。
+        let targets = select_attention_notify_targets_in(st, &kind, now);
         if kind == "permission_prompt" {
-            for p in &recent_peers {
+            for p in &targets {
                 record_perm_push_in(st, task_id, &p.channel, &p.chat_key, "permission_prompt", now);
             }
         }
@@ -1269,7 +1417,7 @@ pub(crate) fn on_task_input_required(task_id: &str) {
         if !dedup {
             st.perm_notified.insert(task_id.to_string(), now);
         }
-        (!dedup, recent_peers)
+        (!dedup, targets)
     })
     .unwrap_or((false, Vec::new()));
     if !should_notify {
@@ -1291,11 +1439,24 @@ pub(crate) fn on_task_input_required(task_id: &str) {
             .flatten()
             .unwrap_or_else(|| "需确认的命令或操作".to_string());
             format!(
-                "🔒 权限确认请求（智能放权下 rm 已自动入废纸篓，这类提醒通常来自非放权会话或特殊规则）。\n「{label}」待处理：{hint}\n\n\
+                "🔒 权限确认请求（完全授权下普通权限与 rm 入废纸篓已由 Hook 放行；本弹窗来自未开完全授权的会话或原生交互确认）。\n「{label}」待处理：{hint}\n\n\
                  直接回复文字即可远程审批：\n• 允许（批准本次）\n• 全部允许（后续同类放行）\n• 拒绝（取消本次操作）"
             )
         } else if kind == "elicitation_dialog" {
-            format!("❓ 提问待回答（非权限审批）\n「{label}」正在向你提问/等你选择选项。\n为避免远程误选菜单，请打开飞流桌面窗口选择选项；选择后任务会继续执行。")
+            let summary = tokio::task::spawn_blocking({
+                let tid = task_id.clone();
+                move || pending_question_summary_for_task(&tid)
+            })
+            .await
+            .ok()
+            .flatten();
+            match summary {
+                Some(s) => format!(
+                    "❓ 提问待回答（非权限审批）\n「{label}」正在等你选择：\n{s}\n\n\
+                     为避免远程误选菜单，请打开飞流桌面窗口选择选项；选择后任务会继续执行（若你已在桌面作答可忽略本条）。"
+                ),
+                None => format!("❓ 提问待回答（非权限审批）\n「{label}」正在向你提问/等你选择选项。\n为避免远程误选菜单，请打开飞流桌面窗口选择选项；选择后任务会继续执行。"),
+            }
         } else {
             format!("ℹ️ 会话「{label}」等待输入确认。回复「允许」仅在屏幕上存在权限确认框时生效；提问/选项请到桌面窗口选择。")
         };
@@ -1426,7 +1587,7 @@ pub(crate) fn stale_attention_should_clear(
     compact: &str,
 ) -> bool {
     if !live_terminal {
-        // 本进程已不持有该终端/子进程（如重启前残留的 input_required）：标为 interrupted，后续微信一句话即可 --resume 唤醒
+        // 本进程已不持有该终端/子进程（如重启前残留的 input_required）：标为 interrupted，后续飞书一句话即可 --resume 唤醒
         return age_ms > if aggressive { 2_000 } else { 30_000 };
     }
     if compact_tail_has_permission_dialog(compact) || compact_tail_has_question_dialog(compact) {
@@ -1465,8 +1626,14 @@ pub(crate) fn reconcile_stale_attention_task(app: &AppHandle, task_id: &str, agg
     let live_terminal = tm.child_handles.lock().contains_key(task_id) || tm.pty_writers.lock().contains_key(task_id);
 
     let kind = task_attention_kind(task_id);
+    // 优先使用 VT100 可见屏幕网格（按视觉行列还原，无历史 scrollback/跳列拼接噪声）；
+    // 网格从未记录（None）才退回原始 32KB 尾帧；网格已记录且为空屏时 compact 为空串，绝不回翻旧字节。
+    let screen_text = crate::pty::recent_pty_screen_text(task_id);
     let raw_tail = crate::pty::recent_pty_tail_text(task_id).unwrap_or_default();
-    let compact = strip_ansi_and_whitespace(&raw_tail);
+    let compact = match &screen_text {
+        Some(s) => strip_ansi_and_whitespace(s),
+        None => strip_ansi_and_whitespace(&raw_tail),
+    };
     let quiet_req_ms = if aggressive { 1500_u128 } else { 8000_u128 };
     let quiet_ok = crate::pty::pty_output_quiet_for(task_id)
         .map(|d| d.as_millis() >= quiet_req_ms)
@@ -2290,5 +2457,114 @@ mod tests {
         assert!(st.owner_bind_windows.is_empty());
         assert_eq!(st.last_turns.len(), 1);
         assert!(st.last_turns.contains_key("feishu\nfs"));
+    }
+
+    #[test]
+    fn permission_gate_prefers_visible_screen_grid_and_ignores_stale_raw_tail() {
+        use crate::pty_screen::PtyScreenGrid;
+        let mut g = PtyScreenGrid::new(100, 30);
+        g.feed(b"\x1b[2J\x1b[1;1HDo you want to proceed?\r\n\xe2\x9d\xaf 1. Yes\r\n  2. No\r\nEsc to cancel \xc2\xb7 Tab to amend");
+        let open_screen = g.text();
+        let stale_raw = "Do you want to proceed? ❯1.Yes 2.No Esc to cancel";
+        assert!(screen_gate_has_permission_dialog(Some(&open_screen), Some(stale_raw)));
+
+        // 桌面已 ESC 处理：可见屏幕已是空闲输入框，而旧 32KB raw 尾帧仍残留权限字样 → 硬门必须放行返回 false（拒绝写键）
+        g.feed("\x1b[2J\x1b[1;1H✻ Worked for 5s\r\n❯ \r\n⏵⏵ bypass permissions on".as_bytes());
+        let idle_screen = g.text();
+        assert!(!screen_gate_has_permission_dialog(Some(&idle_screen), Some(stale_raw)));
+        assert!(!screen_gate_has_permission_dialog(Some(""), Some(stale_raw)), "已记录的空屏绝不回翻旧原始字节");
+        assert!(screen_gate_has_permission_dialog(None, Some(stale_raw)), "网格未记录时才兼容回退原始尾帧");
+    }
+
+    #[test]
+    fn question_summary_extracts_latest_unanswered_with_redaction_and_truncation() {
+        let line = |v: Value| serde_json::to_string(&v).unwrap();
+        let old_use = line(json!({
+            "type": "assistant",
+            "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "t_old", "name": "AskUserQuestion", "input": {"questions": [{"question": "旧问题：是否继续？", "options": [{"label": "旧选项A"}]}]}}]}
+        }));
+        let old_result = line(json!({
+            "type": "user",
+            "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t_old", "content": "answered"}]}
+        }));
+        assert!(extract_pending_question_summary_from_jsonl(&format!("{old_use}\n{old_result}\n")).is_none(), "已作答提问不再提醒");
+
+        let bash_only = line(json!({
+            "type": "assistant",
+            "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "t_bash", "name": "Bash", "input": {"command": "ls"}}]}
+        }));
+        assert!(extract_pending_question_summary_from_jsonl(&bash_only).is_none(), "普通工具不是提问");
+
+        let long_tok = "ab12".repeat(20); // 80 字符 token 形态字符串
+        let new_use = line(json!({
+            "type": "assistant",
+            "message": {
+                "role": "assistant",
+                "content": [{
+                    "type": "tool_use",
+                    "id": "t_new",
+                    "name": "AskUserQuestion",
+                    "input": {
+                        "questions": [
+                            {
+                                "question": "是否现在启用 ST 剔除？\n请选一项",
+                                "options": [
+                                    {"label": "剔除并立即清仓 ST"},
+                                    {"label": long_tok},
+                                    {"label": "只剔后续信号"},
+                                    {"label": "保持现状"},
+                                    {"label": "选项五"},
+                                    {"label": "选项六"}
+                                ]
+                            },
+                            {"question": "第二题：剔除顺序？", "options": [{"label": "先取 TopK 再剔 ST"}]}
+                        ]
+                    }
+                }]
+            }
+        }));
+        let jsonl = format!("{old_use}\n{old_result}\n{{broken line\n{bash_only}\n{new_use}\n");
+        let summary = extract_pending_question_summary_from_jsonl(&jsonl).expect("有未答提问应给出摘要");
+        assert!(summary.contains("是否现在启用 ST 剔除？ 请选一项"), "控制换行被压成空格：{summary}");
+        assert!(summary.contains("剔除并立即清仓 ST"));
+        assert!(summary.contains("等 6 项"), "超过 4 个选项提示总数：{summary}");
+        assert!(summary.contains("2）第二题：剔除顺序？"), "实际摘要：{summary}");
+        assert!(summary.contains("<长串已省略>"), "长 token 形态 label 必须脱敏：{summary}");
+        assert!(!summary.contains("ab12ab12ab12ab12"), "不得泄露原始长 token");
+        assert!(!summary.contains("旧问题") && !summary.contains("旧选项A"), "不展示已作答的旧问题：{summary}");
+
+        // 新提问也已作答后返回 None
+        let new_result = line(json!({
+            "type": "user",
+            "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t_new", "content": "done"}]}
+        }));
+        assert!(extract_pending_question_summary_from_jsonl(&format!("{jsonl}{new_result}\n")).is_none());
+    }
+
+    #[test]
+    fn elicitation_dialog_notify_targets_skip_30min_filter_and_permission_keeps_it() {
+        let now = 10_000_000_000i64;
+        let peer = |ch: &str, key: &str, age_ms: i64| RemotePeer {
+            channel: ch.into(),
+            chat_key: key.into(),
+            updated_at: now - age_ms,
+        };
+        let st = RemoteHubState {
+            peers: vec![
+                peer("feishu", "fs-old", 5 * 3600 * 1000), // 5h 未入站：权限不推，提问要推
+                peer("feishu", "fs-recent", 60_000),
+                peer("feishu", "fs-old", 3 * 3600 * 1000), // 重复 fs-old（仍超 30min），提问分支应去重
+                peer("feishu", "   ", 1_000),
+                peer("wechat", "wx", 1_000),
+            ],
+            ..Default::default()
+        };
+        let perm_targets = select_attention_notify_targets_in(&st, "permission_prompt", now);
+        let perm_keys: Vec<&str> = perm_targets.iter().map(|p| p.chat_key.as_str()).collect();
+        assert_eq!(perm_keys, vec!["fs-recent"], "权限审批提醒仍只推近 30 分钟活跃聊天");
+
+        let ask_targets = select_attention_notify_targets_in(&st, "elicitation_dialog", now);
+        let ask_keys: Vec<&str> = ask_targets.iter().map(|p| p.chat_key.as_str()).collect();
+        assert_eq!(ask_keys, vec!["fs-old", "fs-recent"], "提问提醒不按 30 分钟截断、仅飞书且去重");
     }
 }

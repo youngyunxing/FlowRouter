@@ -20,6 +20,7 @@ mod hooks;
 mod model_provider;
 mod platform;
 mod pty;
+mod pty_screen;
 mod session;
 mod session_archive;
 mod session_idle;
